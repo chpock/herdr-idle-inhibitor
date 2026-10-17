@@ -84,6 +84,14 @@ Checks run in the existing monitor loop without an OS file-watcher service or ad
 
 The application replaces configuration through a temporary file in the same directory. Unix configuration directories/files are user-private. No database or native ownership flag is persisted.
 
+## Popup appearance
+
+The popup background follows Herdr 0.9.3: `[theme.custom] panel_bg` takes precedence over the background of `[theme] name` (Catppuccin by default). Only this background is inherited; text and highlight colors remain the plugin's own. The entire popup interior, including blank space, uses that background.
+
+The UI reads Herdr's configuration once when opened, honoring `HERDR_CONFIG_PATH` or Herdr's standard configuration location. It never writes that file or watches it. Reopen the popup after changing the Herdr theme. Missing configuration uses Herdr's default background. Read errors, invalid TOML syntax or wrong field types show a notice and use terminal defaults. Unknown theme names and invalid custom colors use Herdr's own fallbacks (Catppuccin and cyan, respectively), also with a notice.
+
+Herdr's `auto_switch` does not expose the active client palette to plugins. With it enabled, the popup uses the manually named theme and shared `panel_bg` override, shows a warning, and may not match the active light/dark variant. Appearance-specific overrides are not applied. There is no separate plugin theme setting.
+
 ## Path overrides
 
 Advanced environments may set these before starting the first monitor:

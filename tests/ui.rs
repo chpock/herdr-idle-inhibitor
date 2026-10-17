@@ -17,6 +17,7 @@ fn tiny_and_normal_render_and_escape_sanitization() {
                         view,
                         0,
                         "notice\x1b[2J",
+                        (ratatui::style::Color::Reset, ""),
                     )
                 })
                 .unwrap();
@@ -90,7 +91,17 @@ fn every_supported_focus_is_visible_and_unsaved_pause_warning_survives_reopen_an
                         ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
                             .unwrap();
                     terminal
-                        .draw(|f| draw(f, &status, Some(&details), view, focus, notice))
+                        .draw(|f| {
+                            draw(
+                                f,
+                                &status,
+                                Some(&details),
+                                view,
+                                focus,
+                                notice,
+                                (ratatui::style::Color::Reset, ""),
+                            )
+                        })
                         .unwrap();
                     let screen: String = terminal
                         .backend()
@@ -161,7 +172,17 @@ fn unavailable_ui_labels_bootstrap_as_an_explicit_start_control() {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|f| draw(f, &status, None, View::Main, 0, ""))
+            .draw(|f| {
+                draw(
+                    f,
+                    &status,
+                    None,
+                    View::Main,
+                    0,
+                    "",
+                    (ratatui::style::Color::Reset, ""),
+                )
+            })
             .unwrap();
         let screen: String = terminal
             .backend()
@@ -172,5 +193,127 @@ fn unavailable_ui_labels_bootstrap_as_an_explicit_start_control() {
             .collect();
         assert!(screen.contains("[Start monitoring]"), "{screen}");
         assert!(!screen.contains("activate"), "{screen}");
+    }
+}
+
+#[test]
+fn popup_background_covers_every_cell_in_all_views_including_resize_mode() {
+    use herdr_idle_inhibitor::runtime::{config::Config, ipc::Details};
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
+    let status = paused_unsaved();
+    let details = Details {
+        config: Config::default(),
+        config_path: "test".into(),
+        servers: vec![],
+        runtime: None,
+    };
+    for background in [
+        Color::Rgb(40, 40, 40),
+        Color::Rgb(239, 241, 245),
+        Color::Reset,
+    ] {
+        let mut terminal = Terminal::new(TestBackend::new(80, 22)).unwrap();
+        for (width, height) in [(80, 22), (8, 3), (50, 10), (100, 35)] {
+            terminal.backend_mut().resize(width, height);
+            terminal
+                .resize(ratatui::layout::Rect::new(0, 0, width, height))
+                .unwrap();
+            for view in [View::Main, View::Settings, View::Details] {
+                terminal
+                    .draw(|f| {
+                        draw(
+                            f,
+                            &status,
+                            Some(&details),
+                            view,
+                            0,
+                            "Applied",
+                            (background, ""),
+                        )
+                    })
+                    .unwrap();
+                for (index, cell) in terminal.backend().buffer().content.iter().enumerate() {
+                    assert_eq!(
+                        cell.bg, background,
+                        "unpainted cell {index} at {width}x{height}"
+                    );
+                }
+                let cells = &terminal.backend().buffer().content;
+                assert!(
+                    cells.iter().any(|cell| cell.symbol() == " "),
+                    "must exercise blank space too"
+                );
+                if width >= 50 && height >= 10 {
+                    if view != View::Details {
+                        assert!(
+                            cells.iter().any(|cell| cell.fg == Color::Cyan),
+                            "foreground styling changed"
+                        );
+                    }
+                    assert!(
+                        cells.iter().any(|cell| cell.fg == Color::Yellow),
+                        "warning styling changed"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn appearance_warning_never_competes_with_control_errors_or_unsaved_pause() {
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
+    for (width, height) in [(50, 10), (80, 22)] {
+        for unsaved in [false, true] {
+            let mut status = paused_unsaved();
+            status.control.as_mut().unwrap().pause_persisted = !unsaved;
+            for appearance in [
+                "Herdr theme unreadable; terminal background",
+                "Herdr theme invalid; terminal background",
+                "Unknown Herdr theme; Catppuccin background",
+                "Unknown panel_bg; using cyan background",
+                "Herdr auto_switch: background may differ",
+                "Herdr theme fallback; auto_switch may differ",
+            ] {
+                for view in [View::Main, View::Settings, View::Details] {
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal
+                        .draw(|f| {
+                            draw(
+                                f,
+                                &status,
+                                None,
+                                view,
+                                0,
+                                "Operation failed",
+                                (Color::Rgb(40, 40, 40), appearance),
+                            )
+                        })
+                        .unwrap();
+                    let screen: String = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .iter()
+                        .map(|c| c.symbol())
+                        .collect();
+                    assert!(
+                        screen.contains(appearance),
+                        "appearance warning hidden at {width}x{height}: {screen}"
+                    );
+                    if unsaved {
+                        assert!(
+                            screen.contains("PAUSE NOT SAVED"),
+                            "unsaved Pause hidden: {screen}"
+                        );
+                    } else {
+                        assert!(
+                            screen.contains("Operation failed"),
+                            "control failure hidden: {screen}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

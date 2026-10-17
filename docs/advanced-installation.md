@@ -55,7 +55,7 @@ Linux CI binaries use **glibc 2.39**; older libc compatibility is not promised. 
 6. Monitoring starts automatically at the next agent detection or status change, or when a Herdr server starts. Linking a bundle into an already-running session does not run startup hooks immediately. If you want monitoring to begin now, the [manual start command](../README.md#optional-manual-start) is optional and preserves Pause.
 7. Inspect status and the native request using the [README checks](../README.md#2-open-status-and-settings).
 
-Keep the linked directory while the plugin is registered. Preserve the executable layout and generated manifest: replacing it with the source manifest reintroduces a Cargo build requirement. Windows bundle entrypoints explicitly name the `.exe`.
+Herdr uses the executable supplied in the bundle; `plugin link` does not build it. Keep the linked directory while the plugin is registered, preserving its executable layout and generated manifest. Windows bundle entrypoints explicitly name the `.exe`.
 
 The bundle includes the README, guides, JSON Schema, license, build-environment metadata and `matching-source.tar.gz` with vendored dependencies. Rebuilding that source is described in [Development](development.md#build-the-source-in-a-bundle).
 

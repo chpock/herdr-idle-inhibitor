@@ -1,3 +1,5 @@
+mod background;
+
 use crate::{
     diagnostics::sanitize,
     model::Work,
@@ -58,8 +60,14 @@ pub fn draw(
     view: View,
     focus: usize,
     notice: &str,
+    (background, appearance_notice): (Color, &str),
 ) {
     let area = f.area();
+    // Paint blank space too, including the resize-only view, not just text rows.
+    f.render_widget(
+        Block::default().style(Style::default().bg(background)),
+        area,
+    );
     let pause_not_saved = status.control.as_ref().is_some_and(|c| !c.pause_persisted);
     if !usable(area.width, area.height) {
         let title = if pause_not_saved {
@@ -80,9 +88,11 @@ pub fn draw(
     ])
     .split(area);
     f.render_widget(
-        Paragraph::new(
-            "Idle Inhibitor — idle sleep only\nDisplay/lock follow desktop policy; manual sleep OK",
-        ),
+        Paragraph::new(vec![
+            Line::from("Idle Inhibitor — idle sleep only"),
+            Line::from("Display/lock follow desktop policy; manual sleep OK"),
+            Line::from(appearance_notice),
+        ]),
         chunks[0],
     );
     let mut lines = vec![];
@@ -321,6 +331,7 @@ fn panic_restore() {
     });
 }
 pub async fn run() -> anyhow::Result<()> {
+    let background = background::load();
     let paths = Paths::get()?;
     crate::runtime::singleton::private_dir(&paths.state)?;
     // Do not keep a Windows checkout open as the popup's working directory.
@@ -354,7 +365,17 @@ pub async fn run() -> anyhow::Result<()> {
             }
             refresh = tokio::time::Instant::now() + Duration::from_secs(1);
         }
-        terminal.draw(|f| draw(f, &status, details.as_ref(), view, focus, &notice))?;
+        terminal.draw(|f| {
+            draw(
+                f,
+                &status,
+                details.as_ref(),
+                view,
+                focus,
+                &notice,
+                background,
+            )
+        })?;
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }

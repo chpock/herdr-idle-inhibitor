@@ -6,7 +6,7 @@ Use this guide to build, modify or test your own version. Ordinary users do not 
 
 ## Toolchain
 
-- Rust/Cargo **1.98.0**. `rust-toolchain.toml` selects this version and includes rustfmt and Clippy when using rustup.
+- Rust/Cargo **1.99.0**. `rust-toolchain.toml` selects this version and includes rustfmt and Clippy when using rustup.
 - Git to obtain the repository.
 - Native linker/build tools: a C toolchain on Linux, Apple's command-line tools on macOS, or the Windows MSVC toolchain.
 - Herdr **0.9.3** and a [supported desktop/OS](compatibility.md) to run the plugin through Herdr.
@@ -29,7 +29,7 @@ Do not use `cargo install` as a plugin installation method: Herdr needs the repo
 
 ## Connect your checkout to Herdr
 
-Use an absolute path to the repository root, the directory containing `herdr-plugin.toml`:
+After completing the build above, link the repository root (the directory containing `herdr-plugin.toml`) using its absolute path:
 
 ```sh
 herdr plugin link /absolute/path/to/herdr-idle-inhibitor --enabled
@@ -37,7 +37,7 @@ herdr plugin link /absolute/path/to/herdr-idle-inhibitor --enabled
 
 On Windows, quote the absolute path, for example `"C:\Users\you\src\herdr-idle-inhibitor"`.
 
-Herdr runs the source manifest's build steps when linking, so it may rebuild the executable you just produced. After Cargo succeeds, its next build step prepares automatic activation/update. Do not invoke internal underscore-prefixed commands yourself: the manifest supplies their installation context and order.
+`plugin link` only registers this checkout; it does not run a build. Herdr will use the binary produced by the build command above: `target/release/herdr-idle-inhibitor` (`target/release/herdr-idle-inhibitor.exe` on Windows).
 
 If the same plugin ID is currently GitHub-installed, [disable and uninstall that installation](../README.md#disable-re-enable-or-remove) first. Do not attempt to use both copies under one Herdr configuration directory. Settings and Pause are shared application data and survive this switch. If replacing another linked checkout, use the [linked installation instructions](advanced-installation.md#linked-installation-maintenance).
 
@@ -154,7 +154,7 @@ cargo build --offline --release --locked --target-dir target
 
 Run Cargo **from that source directory** so it finds the relative vendor configuration; a `--manifest-path` supplied from elsewhere is not equivalent. The Rust toolchain and native linker still have to be installed. Dependencies are vendored, not the compiler.
 
-The extracted source manifest has build steps. If you want to link that source tree, follow [Connect your checkout](#connect-your-checkout-to-herdr); it is distinct from linking the original build-free binary bundle. Herdr's normal source build does not pass `--offline`, even though Cargo can use the included vendor configuration.
+To use the binary you just built, link the extracted source directory as described in [Connect your checkout](#connect-your-checkout-to-herdr). Herdr will use that directory's `target/release` executable without rebuilding it. This is separate from linking the original binary bundle, which uses the executable supplied in the archive.
 
 ## Create and verify a native bundle
 

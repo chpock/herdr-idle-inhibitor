@@ -22,7 +22,7 @@ Use **Herdr 0.9.3** on your native desktop, as your normal user. No administrato
 
 Other Herdr or Linux desktop versions are rejected rather than falling back to a sleep blocker that could also affect locking or manual sleep. See [Compatibility](docs/compatibility.md) for platform details and limitations.
 
-The normal GitHub installation builds the plugin for you. Have [Rust/Cargo](https://rust-lang.org/tools/install/) **1.98.0** and native build tools available to Herdr: a C toolchain on Linux, Apple's command-line tools on macOS, or Microsoft C++ (MSVC) build tools on Windows. You do not need to clone the repository or build it manually. If you want an already-built executable instead, use [Advanced installation](docs/advanced-installation.md).
+The normal GitHub installation builds the plugin for you. Have [Rust/Cargo](https://rust-lang.org/tools/install/) **1.99.0** and native build tools available to Herdr: a C toolchain on Linux, Apple's command-line tools on macOS, or Microsoft C++ (MSVC) build tools on Windows. You do not need to clone the repository or build it manually. If you want an already-built executable instead, use [Advanced installation](docs/advanced-installation.md).
 
 ## Get started
 
@@ -73,7 +73,7 @@ Use **Pause / Resume** for temporary stops, rather than disabling and re-enablin
 
 In **Settings**, you can change the release delay, Pause, and Linux desktop selection. Focus **Release delay** and use Left / Right to choose 0–60 seconds. Changes take effect and are saved immediately when acknowledged; there is no separate Save button. Most users can keep the defaults. Manual TOML edits also load automatically; the monitor checks for changes every two seconds. File locations and extra endpoints are in [Configuration](docs/configuration.md).
 
-The popup needs at least **50 columns × 10 rows**. In Details, use Up / Down or PageUp / PageDown to scroll.
+The popup needs at least **50 columns × 10 rows**. In Details, use Up / Down or PageUp / PageDown to scroll. Its background follows the Herdr theme when opened; see [popup appearance](docs/configuration.md#popup-appearance) for theme-change and automatic light/dark switching limits.
 
 ### Optional manual start
 
