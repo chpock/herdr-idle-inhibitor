@@ -328,6 +328,7 @@ pub struct Controller {
     counters: Counters,
     native: Native,
     selected: Option<Kind>,
+    selection_error: Option<Issue>,
     native_generation: u64,
     native_busy: bool,
     native_due: u64,
@@ -393,6 +394,7 @@ impl Controller {
             counters: Counters::default(),
             native: Native::default(),
             selected: None,
+            selection_error: None,
             native_generation: 0,
             native_busy: false,
             native_due: now,
@@ -489,8 +491,8 @@ impl Controller {
                 &crate::status::sanitized(&format!("Configuration: {error}")),
             ));
         }
-        if self.conflict {
-            issues.push(Issue::new("desktop_context_conflict","Registered desktop contexts conflict; only one active desktop session is supported"));
+        if let Some(issue) = &self.selection_error {
+            issues.push(issue.clone());
         }
         if !self.coverage(now) {
             issues.push(Issue::new(
@@ -552,7 +554,11 @@ impl Controller {
                 request_state: self.native.request_state.clone(),
                 release_in_ms: self.decision.release_in_ms,
                 retention_remaining_ms: self.decision.retention_remaining_ms,
-                last_error: self.native.last_error.clone(),
+                last_error: self
+                    .selection_error
+                    .as_ref()
+                    .or(self.native.last_error.as_ref())
+                    .cloned(),
             },
             diagnostics: Some(Diagnostics {
                 issues,
@@ -1175,6 +1181,18 @@ impl Controller {
                 if released {
                     self.counters.native_releases += 1;
                 }
+                // A late check still describes this request. Clear suppression
+                // once lifted or released, not on an inconclusive state read.
+                if (released
+                    || matches!(self.native.request_state.as_str(), "accepted" | "pending"))
+                    && self
+                        .native
+                        .last_error
+                        .as_ref()
+                        .is_some_and(|i| i.code == "desktop_suppressed")
+                {
+                    self.native.last_error = None;
+                }
                 if failed {
                     self.counters.native_failures += 1;
                 }
@@ -1285,7 +1303,7 @@ impl Controller {
         let selected = if self.conflict {
             Err(Issue::new(
                 "desktop_context_conflict",
-                "Conflicting desktop contexts",
+                "Registered desktop contexts conflict; only one active desktop session is supported",
             ))
         } else {
             backend::select(settings.linux_backend, &self.desktop)
@@ -1332,9 +1350,9 @@ impl Controller {
         self.decision = decision;
         self.seq += 1;
         self.evaluated_at = clock::unix_ms();
-        if let Err(i) = selected {
-            self.native.last_error = Some(i);
-        }
+        // Selection can recover while idle, with no native result to clear
+        // its warning. A real failed probe can have the same error code.
+        self.selection_error = selected.err();
         if self.native_busy {
             return;
         }

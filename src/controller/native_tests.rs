@@ -271,6 +271,115 @@ async fn next_result(results: &mut mpsc::Receiver<ResultEvent>) -> ResultEvent {
         .expect("native worker exited without a result")
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn obsolete_release_retires_suppression_only_with_the_request() {
+    check_suppression_during_withdrawal(None).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn obsolete_check_can_confirm_the_desktop_lifted_suppression() {
+    for state in ["accepted", "pending", "suppressed"] {
+        check_suppression_during_withdrawal(Some(state)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn check_suppression_during_withdrawal(check: Option<&'static str>) {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    prepare_eligible_work(&mut c, dir.path(), 0);
+    c.desktop = "unknown".into();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let backend = ScriptBackend::default();
+    {
+        let mut script = backend.0.lock().unwrap();
+        script.states.push_back(Some("suppressed"));
+        if let Some(state) = check {
+            script.states.push_back(Some(state));
+        }
+        script.release_gate = Some((1, started.clone(), gate.clone()));
+    }
+    let (tx, mut results) = mpsc::channel(2);
+    let commands = native_worker(tx, Box::new(backend.clone()));
+    let select = |c: &mut Controller, method: &str, now| {
+        c.config
+            .apply_settings(ipc::SettingsPatch {
+                linux_backend: Some(method.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        c.evaluate(now, &commands);
+    };
+    select(&mut c, "kde", 0);
+    c.result(next_result(&mut results).await, 0);
+    assert_eq!(
+        c.status(0).inhibition.last_error.unwrap().code,
+        "desktop_suppressed"
+    );
+    if check.is_some() {
+        // Delay delivery of the health check until selection has changed.
+        c.evaluate(1000, &commands);
+        let result = next_result(&mut results).await;
+        select(&mut c, "auto", 1001);
+        c.result(result, 1002);
+        c.evaluate(1002, &commands);
+    } else {
+        select(&mut c, "auto", 1);
+    }
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let now = if check.is_some() { 1003 } else { 2 };
+    if check.is_none() {
+        c.config.set_paused(true).unwrap();
+        c.evaluate(now, &commands);
+    }
+    let pending = c.status(now);
+    assert_eq!(pending.inhibition.resource_owned, Some(true));
+    assert_eq!(
+        pending.inhibition.last_error.unwrap().code,
+        "unsupported_profile"
+    );
+    assert_eq!(
+        pending
+            .diagnostics
+            .unwrap()
+            .issues
+            .iter()
+            .any(|i| i.code == "desktop_suppressed"),
+        check.is_none_or(|state| state == "suppressed"),
+        "latest observation: {check:?}"
+    );
+    gate.notify_one();
+    c.result(next_result(&mut results).await, now + 1);
+    assert_eq!(c.counters.old_results_ignored, 1);
+    assert_eq!(c.status(now + 1).inhibition.resource_owned, Some(false));
+    if check.is_some() {
+        c.config.set_paused(true).unwrap();
+    }
+    select(&mut c, "kde", now + 2);
+    let cleared = c.status(now + 2);
+    assert!(
+        cleared.inhibition.last_error.is_none(),
+        "{:?}",
+        cleared.inhibition.last_error
+    );
+    assert!(
+        !cleared
+            .diagnostics
+            .unwrap()
+            .issues
+            .iter()
+            .any(|i| i.code == "desktop_suppressed")
+    );
+    assert_eq!(c.counters.native_acquires, 1);
+    assert_eq!(c.counters.native_releases, 1);
+    stop_worker(&commands).await;
+}
+
 #[tokio::test]
 async fn native_worker_reconciles_release_and_failed_check_from_post_operation_state() {
     // Exercise both cleanup paths. None in the script is an error, while

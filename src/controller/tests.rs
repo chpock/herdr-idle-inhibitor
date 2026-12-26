@@ -23,6 +23,126 @@ fn registration(dir: &std::path::Path, n: &str) -> Registration {
         bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
     }
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_desktop_selection_reports_only_current_setup_and_native_problems() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    c.desktop = "unknown".into();
+    let (native, mut commands) = mpsc::channel(8);
+    let choose = |c: &mut Controller, backend: &str| {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        c.control(
+            Incoming {
+                request: ipc::Request {
+                    protocol_version: 1,
+                    request_id: "choose".into(),
+                    operation: Operation::ApplySettings {
+                        patch: ipc::SettingsPatch {
+                            linux_backend: Some(backend.into()),
+                            ..Default::default()
+                        },
+                    },
+                },
+                reply,
+            },
+            1,
+            &native,
+        );
+        rx.try_recv().unwrap().reply
+    };
+    c.evaluate(0, &native);
+    let selection = c.status(0).inhibition.last_error.unwrap();
+    assert_eq!(selection.code, "unsupported_profile");
+    let rejected = choose(&mut c, "unsupported");
+    assert!(rejected.error.is_some());
+    assert_eq!(
+        rejected.status["inhibition"]["last_error"]["message"],
+        selection.message
+    );
+    let acknowledged = choose(&mut c, "hypridle");
+    assert!(acknowledged.error.is_none());
+    assert!(acknowledged.status["inhibition"]["last_error"].is_null());
+    assert!(
+        !acknowledged.status["diagnostics"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == selection.code)
+    );
+    c.evaluate(2000, &native);
+    assert!(c.status(2000).inhibition.last_error.is_none());
+    let probe = Issue::new(
+        "unsupported_profile",
+        "The selected profile/version could not be qualified",
+    );
+    c.result(
+        ResultEvent::Native {
+            generation: c.native_generation,
+            owned: false,
+            state: "failed".into(),
+            failed: true,
+            acquired: false,
+            released: false,
+            lost: false,
+            issue: Some(probe.clone()),
+        },
+        2001,
+    );
+    let old_generation = c.native_generation;
+    for (now, method) in [(2100, "auto"), (4100, "hypridle")] {
+        std::fs::write(&c.paths.config, format!("[linux]\nbackend = '{method}'\n")).unwrap();
+        assert!(c.config.poll(now).unwrap());
+        c.evaluate(now, &native);
+        let s = c.status(now);
+        let issues = s.diagnostics.unwrap().issues;
+        assert!(issues.iter().any(|i| i.message == probe.message));
+        assert_eq!(
+            issues.iter().any(|i| i.message == selection.message),
+            method == "auto"
+        );
+        let expected = if method == "auto" { &selection } else { &probe };
+        assert_eq!(s.inhibition.last_error.unwrap().message, expected.message);
+    }
+    c.result(
+        ResultEvent::Native {
+            generation: old_generation,
+            owned: false,
+            state: "none".into(),
+            failed: false,
+            acquired: false,
+            released: false,
+            lost: false,
+            issue: None,
+        },
+        4200,
+    );
+    assert_eq!(
+        c.status(4200).inhibition.last_error.unwrap().message,
+        probe.message
+    );
+    c.conflict = true;
+    c.evaluate(4300, &native);
+    let s = c.status(4300);
+    assert_eq!(
+        s.inhibition.last_error.unwrap().code,
+        "desktop_context_conflict"
+    );
+    assert!(
+        s.diagnostics
+            .unwrap()
+            .issues
+            .iter()
+            .any(|i| i.message == probe.message)
+    );
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(c.counters.native_acquires, 0);
+    assert_eq!(c.counters.native_releases, 0);
+}
+
 #[tokio::test]
 async fn relink_before_the_first_binary_sample_is_not_an_unchanged_baseline() {
     let dir = fixtures::tempdir();
