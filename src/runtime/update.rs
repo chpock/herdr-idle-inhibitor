@@ -3,8 +3,30 @@ use super::cache::{Binary, Stamp, fingerprint};
 use crate::herdr::protocol::{Plugin, endpoint_plugin, installed_plugin};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io,
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+const SOURCE_RECHECK_MS: u64 = 60_000;
+const PUBLICATION_RECHECK_MS: u64 = 1_000;
+const PUBLICATION_POLL: Duration = Duration::from_millis(100);
+
+// During publication a file may disappear or be exclusively held between the
+// metadata check and the read. Do not mask permission or other I/O errors.
+fn publication_in_progress(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        if matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
+        ) {
+            return true;
+        }
+    }
+    error.kind() == io::ErrorKind::NotFound
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Publication {
@@ -39,14 +61,86 @@ impl Publication {
             Err(e) => Err(e),
         }
     }
+
+    // Called only after the registry matches. A mismatch can precede the
+    // actual file replacement, even if the next file has the same timestamps.
+    fn file_matches(
+        &self,
+        last_mismatch: &mut Option<Observed>,
+        stamp: io::Result<Stamp>,
+        now_ms: u64,
+        remaining: Duration,
+    ) -> anyhow::Result<bool> {
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        // Never let a cached mismatch decide the last poll before timeout.
+        let cached = last_mismatch
+            .as_ref()
+            .filter(|_| remaining > PUBLICATION_POLL);
+        let read = match stamp {
+            Ok(stamp) => Observed::read_if_due(
+                cached,
+                &self.executable,
+                stamp,
+                now_ms,
+                PUBLICATION_RECHECK_MS,
+            ),
+            Err(error) => Err(error.into()),
+        };
+        match read {
+            Ok(None) => Ok(false),
+            Ok(Some(file)) if file.image.digest == self.digest => Ok(true),
+            Ok(Some(file)) => {
+                *last_mismatch = Some(file);
+                Ok(false)
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(publication_in_progress) =>
+            {
+                *last_mismatch = None;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Observed {
-    path: PathBuf,
+    image: Binary,
     stamp: Stamp,
-    digest: String,
+    recheck_at_ms: u64,
 }
+
+impl Observed {
+    // Metadata is a fast change signal, not a content identity. Only a
+    // successful read starts a new interval; cache hits must not extend it.
+    fn read_if_due(
+        previous: Option<&Self>,
+        path: &Path,
+        stamp: Stamp,
+        now_ms: u64,
+        interval_ms: u64,
+    ) -> anyhow::Result<Option<Self>> {
+        if previous.is_some_and(|old| {
+            old.image.path == path && old.stamp == stamp && now_ms < old.recheck_at_ms
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            image: Binary {
+                path: path.into(),
+                digest: fingerprint(path)?,
+            },
+            stamp,
+            recheck_at_ms: now_ms.saturating_add(interval_ms),
+        }))
+    }
+}
+
 #[derive(Debug)]
 pub struct SourceTracker {
     loaded: String,
@@ -74,7 +168,7 @@ impl SourceTracker {
         self.fingerprints_read
     }
     pub fn retry(&mut self, path: &Path) {
-        self.roots.retain(|_, root| root.path != path);
+        self.roots.retain(|_, root| root.image.path != path);
         self.retry_paths.insert(path.into());
     }
     pub fn inspect(&mut self, key: &str, path: &Path) -> anyhow::Result<Option<Binary>> {
@@ -83,32 +177,31 @@ impl SourceTracker {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+        self.inspect_at(key, path, stamp, crate::clock::now_ms())
+    }
+
+    fn inspect_at(
+        &mut self,
+        key: &str,
+        path: &Path,
+        stamp: Stamp,
+        now_ms: u64,
+    ) -> anyhow::Result<Option<Binary>> {
         let old = self.roots.get(key);
-        if old.is_some_and(|o| o.path == path && o.stamp == stamp) {
+        let Some(observed) = Observed::read_if_due(old, path, stamp, now_ms, SOURCE_RECHECK_MS)?
+        else {
             return Ok(None);
-        }
-        let digest = fingerprint(path)?;
+        };
         self.fingerprints_read += 1;
-        let changed = old.map_or(
-            (path == self.source || self.retry_paths.contains(path)) && digest != self.loaded,
-            |o| o.digest != digest,
+        let digest = &observed.image.digest;
+        let changed = old.map_or_else(
+            || path == self.source || self.retry_paths.contains(path),
+            |o| o.image.digest != *digest,
         );
-        self.roots.insert(
-            key.into(),
-            Observed {
-                path: path.into(),
-                stamp,
-                digest: digest.clone(),
-            },
-        );
-        Ok(
-            (changed && digest != self.loaded && !self.rejected.contains(&digest)).then(|| {
-                Binary {
-                    path: path.into(),
-                    digest,
-                }
-            }),
-        )
+        let candidate = (changed && *digest != self.loaded && !self.rejected.contains(digest))
+            .then(|| observed.image.clone());
+        self.roots.insert(key.into(), observed);
+        Ok(candidate)
     }
 }
 
@@ -641,15 +734,20 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
         };
         tokio::pin!(listener);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(plan.timeout_ms);
-        let mut cached_stamp = None;
-        let mut cached_digest = None;
-        let mut poll = tokio::time::interval(std::time::Duration::from_millis(100));
+        let check_deadline = || -> anyhow::Result<()> {
+            anyhow::ensure!(tokio::time::Instant::now() < deadline, "installation did not publish the prepared executable");
+            Ok(())
+        };
+        let mut last_mismatch = None;
+        let mut poll = tokio::time::interval(PUBLICATION_POLL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
                 _ = poll.tick() => {
+                    check_deadline()?;
                     let plugin = if plan.direct { endpoint_plugin(&plan.base.endpoint).await? } else { installed_plugin(&plan.base).await? };
+                    let mut published = false;
                     if let Some(plugin) = plugin {
                         let linked_source = plugin.source.as_ref().and_then(|s| s.resolved_commit.as_ref()).is_none() && plan.source_root.as_ref().is_some_and(|root| root == Path::new(&plugin.plugin_root));
                         if (plan.discover_root || linked_source) && Path::new(&plugin.plugin_root).is_absolute() {
@@ -658,15 +756,15 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
                             plan.base.plugin_root = plan.publication.plugin_root.clone();
                         }
                         let registry_matches = Path::new(&plugin.plugin_root) == plan.publication.plugin_root && (linked_source || plan.publication.expected_commit.as_ref().is_none_or(|commit| plugin.source.as_ref().and_then(|s| s.resolved_commit.as_ref()) == Some(commit)));
-                        if registry_matches && let Ok(stamp) = Stamp::read(&plan.publication.executable) {
-                            if cached_stamp.as_ref() != Some(&stamp) {
-                                cached_digest = Some(fingerprint(&plan.publication.executable)?);
-                                cached_stamp = Some(stamp);
-                            }
-                            if cached_digest.as_ref() == Some(&plan.publication.digest) { break; }
+                        if registry_matches {
+                            let stamp = Stamp::read(&plan.publication.executable);
+                            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            published = plan.publication.file_matches(&mut last_mismatch, stamp, crate::clock::now_ms(), remaining)?;
                         }
                     }
-                    anyhow::ensure!(tokio::time::Instant::now() < deadline, "installation did not publish the prepared executable");
+                    // Neither a slow registry reply nor a slow read extends the publication window.
+                    check_deadline()?;
+                    if published { break; }
                 }
                 _ = &mut listener => anyhow::bail!("update listener stopped"),
                 Some(message) = incoming.recv() => {
@@ -812,3 +910,6 @@ pub async fn prepare_from(
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
+
+#[cfg(test)]
+mod tests;

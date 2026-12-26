@@ -57,7 +57,7 @@ Windows power policy and Modern Standby on battery can defeat an ordinary reques
 | --- | --- |
 | Agent snapshots | Every two seconds, plus coalesced event-triggered refreshes |
 | Server discovery and plugin enabled-state checks | Every five seconds |
-| Installed-executable update checks | Every five seconds while an eligible installation is tracked |
+| Installed-executable update checks | Every five seconds for eligible installations; recheck contents once a minute even when metadata matches |
 | Configuration metadata checks | Every two seconds; read/parse only when changed; recreate a missing file |
 | Agent observation freshness | Six seconds; explicit read failure marks uncertainty immediately |
 | Discovery/enabled-state freshness | Ten seconds |
@@ -65,7 +65,7 @@ Windows power policy and Modern Standby on battery can defeat an ordinary reques
 | Existing-request observation/enabled-state retention | At most 30 seconds from the relevant last successful evidence |
 | Popup refresh | About once per second |
 
-These are scheduling targets, not hard real-time guarantees. Request acquisition/release can still be in progress while policy changes. Polling cannot prevent sleep that starts before new work is observed. Update checks reuse unchanged file metadata; executable contents, not package version text alone, identify changed code.
+These are scheduling targets, not hard real-time guarantees. Request acquisition/release can still be in progress while policy changes. Polling cannot prevent sleep that starts before new work is observed.
 
 After sleep or a large execution gap, stale observations are invalidated. Fresh discovery and work evidence are required before reacquiring. No cached work is loaded from disk.
 
@@ -85,11 +85,13 @@ Use the [ordinary update command](../README.md#update), or [rebuild a linked che
 
 ### Installation and process switch
 
-Herdr builds a GitHub replacement in a separate directory before publishing it. The source manifest's preparation step stages the executable and coordinates with the monitor; it waits for installed files and the registered revision/directory to agree before applying a published replacement.
+Herdr builds a GitHub replacement in a separate directory before publishing it. The preparation command stages the executable and starts a background update worker. The command returns when the worker is ready so Herdr can publish the update. This does not mean the monitor has switched to the new code.
+
+The worker has 30 seconds to verify that the installed executable and Herdr's registered directory and revision match the prepared update. If the registry matches but the contents differ, the worker checks the file again after one second, or sooner if the path or metadata changes or the wait is about to expire. A missing file or a temporary Windows file lock can delay the check but does not extend the deadline.
 
 Long-lived monitors execute immutable, content-addressed copies under the application's [state directory](configuration.md#file-locations), rather than holding the installed executable or checkout working directory open. This lets Windows replace the installation. A popup still runs from the installation; update coordination can close it to release that file. In-place developer builds must close their Windows popup themselves.
 
-The resident monitor also detects installed executable or registered-directory changes without waiting for a new Herdr event. Identical contents do not restart it. Separate unchanged installations do not make it oscillate between them.
+The resident monitor checks for updates without waiting for a new Herdr event. It reads the executable when its path or file metadata changes. A same-size rewrite can leave the timestamps unchanged, so the monitor also rereads the file on the first check at least a minute after the last full read. It compares contents, not package versions. Identical contents do not restart it. Separate unchanged installations do not make it oscillate between them.
 
 During replacement, the old process releases its native resource before giving up shared-monitor ownership. The new process inherits registered/discovered sessions and effective Pause, including an unsaved live Pause, and loads settings from the same configuration file. It then obtains fresh observations rather than treating old work evidence as permission to acquire. Configuration files are not rewritten to transfer state; invalid startup settings still prevent acquisition.
 

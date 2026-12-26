@@ -8,7 +8,10 @@ use herdr_idle_inhibitor::{
         update::{Publication, SourceTracker},
     },
 };
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, UNIX_EPOCH},
+};
 
 #[test]
 fn artifact_identity_detects_different_code_with_the_same_package_version() {
@@ -153,7 +156,19 @@ fn missing_or_unchanged_artifacts_do_not_stop_a_working_monitor() {
 fn unchanged_source_polls_use_metadata_cache_and_failed_replacement_can_retry() {
     let dir = fixtures::tempdir();
     let image = dir.path().join("app");
-    std::fs::write(&image, b"old image").unwrap();
+    // Two fast writes can have the same last-write time on Windows. Exercise
+    // an observable timestamp change without using the file size as a signal.
+    let write_image = |bytes: &[u8], seconds| {
+        std::fs::write(&image, bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&image)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+        std::fs::metadata(&image).unwrap()
+    };
+    let before = write_image(b"old image", 1_700_000_000);
     let mut tracker = SourceTracker::new(fingerprint(&image).unwrap(), image.clone());
     assert!(tracker.inspect("root", &image).unwrap().is_none());
     for _ in 0..100 {
@@ -164,12 +179,19 @@ fn unchanged_source_polls_use_metadata_cache_and_failed_replacement_can_retry() 
         1,
         "unchanged polls must not rehash the executable"
     );
-    std::fs::write(&image, b"new image").unwrap();
-    assert!(tracker.inspect("root", &image).unwrap().is_some());
+    let after = write_image(b"new image", 1_700_000_010);
+    assert_eq!(before.len(), after.len());
+    assert_ne!(before.modified().unwrap(), after.modified().unwrap());
+    let replacement = tracker.inspect("root", &image).unwrap();
+    assert!(
+        replacement.is_some(),
+        "before={before:?}, after={after:?}, hashes={}",
+        tracker.fingerprints_read()
+    );
     assert_eq!(tracker.fingerprints_read(), 2);
     assert!(tracker.inspect("root", &image).unwrap().is_none());
     tracker.retry(&image);
-    assert!(tracker.inspect("root", &image).unwrap().is_some());
+    assert_eq!(tracker.inspect("root", &image).unwrap(), replacement);
     assert_eq!(tracker.fingerprints_read(), 3);
 }
 
