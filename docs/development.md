@@ -79,13 +79,15 @@ Keep the checkout outside `/tmp`, since the private mount hides its original con
 
 Linux adapter tests use isolated D-Bus services. Controller/process tests use fake Herdr transport and minimized captured Herdr responses; passing them is not a physical idle-sleep test or an installed-Herdr lifecycle claim.
 
-Windows/macOS opt-in native probes are excluded from the default suite. They include real power-request acquisition/release, notification lifecycle, and Windows executable replacement-lock checks. Run them intentionally on the corresponding native host, as CI does:
+On Windows, the default `cargo test --locked` suite checks that the plugin releases the installation directory lock. Renaming the directory must fail while the installed process holds it open, then succeed after that process closes. The cached and unrelated copies must stay running.
+
+The native power probes are opt-in. Windows checks power request acquisition and release, and notification registration and cleanup. macOS checks assertion acquisition and release. Run these checks on the corresponding native host, as CI does:
 
 ```sh
 cargo test --locked --lib -- --ignored
 ```
 
-Linux process tests cover automatic executable replacement, state handover and recovery against captured Herdr responses. Cross-target type checking is useful, but is not native execution or proof of filesystem replacement on another OS.
+On Linux, `cargo test --locked --test upgrade_process` exercises automatic replacement, state transfer and recovery against captured Herdr replies. Cross-target type checks and the native power probes do not verify a full update with Herdr installed or a physical sleep and wake cycle.
 
 ### Software SHA in process tests
 

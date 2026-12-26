@@ -137,7 +137,7 @@ Settings and logs remain in the [application data directories](docs/configuratio
 - **PowerDevil 6.7.5:** a user-suppressed request can lose its owner association, survive monitor termination and reactivate when later allowed. See the [exact cleanup limitation](docs/compatibility.md#powerdevil-suppressed-request-cleanup).
 - The plugin does not rewrite power plans, handle lid policy, block manual sleep, simulate input, or override other applications' inhibitors.
 
-Linux is the only workstation-tested platform. Native hosted checks have also exercised macOS and Windows builds and power APIs, but physical sleep behavior and installed-Herdr lifecycle are not certified. The automatic-update mechanism has been exercised on Linux; its new Windows/macOS code is type-checked, with fresh native checks still pending. The detailed testing boundaries are in [Compatibility](docs/compatibility.md). Please [open an issue](https://github.com/chpock/herdr-idle-inhibitor/issues) if something does not work; [Troubleshooting](docs/troubleshooting.md#reporting-an-issue) explains what to include.
+Linux is the only platform tested on a local workstation. Hosted checks cover Linux update scenarios, release of the Windows installation directory lock, and native power requests on Windows and macOS. They do not verify physical sleep or the full update process with Herdr installed. See [Compatibility](docs/compatibility.md) for details. Please [open an issue](https://github.com/chpock/herdr-idle-inhibitor/issues) if something does not work; [Troubleshooting](docs/troubleshooting.md#reporting-an-issue) explains what to include.
 
 ## Learn more
 
