@@ -15,6 +15,30 @@ fn server(status: &str, now: u64) -> ServerObservation {
 fn view(servers: &[ServerObservation], now: u64) -> Observation {
     aggregate(servers.iter(), true, now)
 }
+fn decide_with_delay(
+    p: &mut Policy,
+    servers: &[ServerObservation],
+    now: u64,
+    release_secs: u64,
+) -> herdr_idle_inhibitor::policy::Decision {
+    p.evaluate(
+        &view(servers, now),
+        servers,
+        now,
+        false,
+        true,
+        true,
+        release_secs,
+    )
+}
+fn decide(
+    p: &mut Policy,
+    servers: &[ServerObservation],
+    now: u64,
+) -> herdr_idle_inhibitor::policy::Decision {
+    decide_with_delay(p, servers, now, 5)
+}
+
 #[test]
 fn cold_unknown_cannot_acquire_or_start_grace() {
     let mut p = Policy::default();
@@ -344,4 +368,130 @@ fn expired_unknown_in_same_server_cannot_hide_confirmed_last_work_end() {
     );
     assert_eq!(d.reason, "release_grace");
     assert_eq!(d.release_in_ms, Some(5000));
+}
+#[test]
+fn simultaneous_completions_start_grace_after_the_last_reply() {
+    for (first_index, last_at) in [(0, 1000), (1, 1000), (0, 1001), (1, 1001)] {
+        let mut p = Policy::default();
+        let mut servers = [server("working", 0), server("working", 0)];
+        assert!(decide(&mut p, &servers, 0).desired);
+
+        servers[first_index].commit(vec![], 1000).unwrap();
+        let first = decide(&mut p, &servers, 1000);
+        assert_eq!(first.reason, "working");
+        assert!(first.desired);
+
+        servers[1 - first_index].commit(vec![], last_at).unwrap();
+        let final_decision = decide(&mut p, &servers, last_at);
+        assert_eq!(final_decision.reason, "release_grace");
+        assert_eq!(final_decision.release_in_ms, Some(5000));
+        assert_eq!(
+            decide(&mut p, &servers, last_at + 4999).release_in_ms,
+            Some(1)
+        );
+        assert!(!decide(&mut p, &servers, last_at + 5000).desired);
+    }
+}
+
+#[test]
+fn new_work_cancels_the_previous_end_even_in_the_same_millisecond() {
+    let mut p = Policy::default();
+    let mut servers = [server("working", 0)];
+    assert!(decide(&mut p, &servers, 0).desired);
+    servers[0].commit(vec![], 1000).unwrap();
+    assert_eq!(decide(&mut p, &servers, 1000).reason, "release_grace");
+    servers[0]
+        .commit(
+            vec![Agent {
+                terminal_id: "t1".into(),
+                agent_status: "working".into(),
+            }],
+            1000,
+        )
+        .unwrap();
+    assert_eq!(decide(&mut p, &servers, 1000).reason, "working");
+    servers[0].commit(vec![], 1000).unwrap();
+    assert_eq!(decide(&mut p, &servers, 1000).release_in_ms, Some(5000));
+}
+
+#[test]
+fn a_new_completion_at_the_same_instant_as_a_withdrawal_is_not_lost() {
+    let mut p = Policy::default();
+    let mut servers = [server("working", 0), server("working", 0)];
+    assert!(decide(&mut p, &servers, 0).desired);
+    servers[0].commit(vec![], 1000).unwrap();
+    assert_eq!(decide(&mut p, &servers, 1000).reason, "working");
+    assert_eq!(decide(&mut p, &servers[1..], 1000).reason, "working");
+    servers[1].commit(vec![], 1000).unwrap();
+    assert_eq!(
+        decide(&mut p, &servers[1..], 1000).release_in_ms,
+        Some(5000)
+    );
+}
+
+#[test]
+fn a_tied_completion_still_has_a_source_after_only_one_peer_leaves() {
+    let mut p = Policy::default();
+    let mut servers = [server("working", 0), server("working", 0)];
+    assert!(decide(&mut p, &servers, 0).desired);
+    for i in 0..2 {
+        servers[i].commit(vec![], 1000).unwrap();
+        decide(&mut p, &servers, 1000);
+    }
+    assert_eq!(
+        decide(&mut p, &servers[1..], 1001).release_in_ms,
+        Some(4999)
+    );
+    assert!(!decide(&mut p, &[], 1002).desired);
+}
+
+#[test]
+fn removal_cannot_rewind_or_reduce_the_latest_completion() {
+    let mut p = Policy::default();
+    let mut servers = [
+        server("working", 0),
+        server("working", 0),
+        server("working", 0),
+    ];
+    assert!(decide(&mut p, &servers, 0).desired);
+    servers[0].commit(vec![], 1000).unwrap();
+    assert_eq!(decide(&mut p, &servers, 1000).reason, "working");
+    servers[1].commit(vec![], 2000).unwrap();
+    assert_eq!(decide(&mut p, &servers, 2000).reason, "working");
+    let older = decide(&mut p, std::slice::from_ref(&servers[0]), 2001);
+    assert_eq!(older.reason, "no_work");
+    assert!(!older.desired);
+
+    let mut p = Policy::default();
+    let mut servers = [
+        server("working", 0),
+        server("working", 0),
+        server("working", 0),
+    ];
+    assert!(decide(&mut p, &servers, 0).desired);
+    servers[0].commit(vec![], 1000).unwrap();
+    servers[1].commit(vec![], 1000).unwrap();
+    assert_eq!(decide(&mut p, &servers, 1000).reason, "working");
+    let fewer = decide(&mut p, std::slice::from_ref(&servers[0]), 1001);
+    assert_eq!(fewer.reason, "no_work");
+    assert!(!fewer.desired);
+}
+#[test]
+fn zero_and_maximum_release_delays_keep_exact_boundaries() {
+    for delay in [0, 60] {
+        let mut p = Policy::default();
+        let mut s = server("working", 0);
+        assert!(decide_with_delay(&mut p, std::slice::from_ref(&s), 0, delay).desired);
+        s.commit(vec![], 1000).unwrap();
+        let first = decide_with_delay(&mut p, std::slice::from_ref(&s), 1000, delay);
+        assert_eq!(first.desired, delay != 0);
+        assert_eq!(first.release_in_ms, (delay != 0).then_some(delay * 1000));
+        if delay > 0 {
+            let before = 1000 + delay * 1000 - 1;
+            assert!(decide_with_delay(&mut p, std::slice::from_ref(&s), before, delay).desired);
+            assert!(
+                !decide_with_delay(&mut p, std::slice::from_ref(&s), before + 1, delay).desired
+            );
+        }
+    }
 }

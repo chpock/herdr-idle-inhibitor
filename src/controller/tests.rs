@@ -369,10 +369,17 @@ async fn settings_apply_together_and_do_not_discard_unsaved_pause_or_extra_endpo
 
 #[tokio::test]
 async fn short_suspend_resume_releases_and_requires_fresh_root_and_snapshot() {
+    for prior_work in [false, true] {
+        wake_with_unreachable_peer(prior_work).await;
+    }
+}
+
+async fn wake_with_unreachable_peer(prior_work: bool) {
     let dir = fixtures::tempdir();
     let mut c = controller(dir.path());
     c.config
         .apply_settings(ipc::SettingsPatch {
+            release_delay_secs: Some(0),
             linux_backend: Some("hypridle".into()),
             ..Default::default()
         })
@@ -381,6 +388,18 @@ async fn short_suspend_resume_releases_and_requires_fresh_root_and_snapshot() {
     let endpoint = registration.endpoint.clone();
     let key = registration.root_key();
     c.register(registration, 0).unwrap();
+    let old = dir.path().join("old.sock").to_string_lossy().into_owned();
+    let mut peer = Server::new(0, 0);
+    let agents = if prior_work {
+        vec![Agent {
+            terminal_id: "old".into(),
+            agent_status: "working".into(),
+        }]
+    } else {
+        vec![]
+    };
+    peer.observation.commit(agents, 0).unwrap();
+    c.servers.insert(old, peer);
     c.result(
         ResultEvent::Root {
             key: key.clone(),
@@ -473,6 +492,58 @@ async fn short_suspend_resume_releases_and_requires_fresh_root_and_snapshot() {
     c.result(result(generation, true, true, false), 9);
     assert_eq!(c.counters.native_acquires, 2);
     assert_eq!(c.counters.native_releases, 1);
+    c.servers
+        .get_mut(&endpoint)
+        .unwrap()
+        .observation
+        .commit(vec![], 10)
+        .unwrap();
+    c.evaluate(10, &tx);
+    assert_eq!(c.observation(10).work, Work::Unknown);
+    assert_eq!(c.decision, Decision::off("unknown"));
+    let NativeCommand::Release { generation } = commands.try_recv().unwrap() else {
+        panic!("pre-sleep history must not retain a new request");
+    };
+    c.result(result(generation, false, false, true), 11);
+    assert_eq!(c.counters.native_releases, 2);
+}
+
+#[test]
+fn only_an_execution_gap_beyond_the_threshold_retires_history() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let r = registration(dir.path(), "gap.sock");
+    let endpoint = r.endpoint.clone();
+    c.register(r.clone(), 0).unwrap();
+    c.result(
+        ResultEvent::Root {
+            key: r.root_key(),
+            generation: 0,
+            discovery: Ok(vec![]),
+            eligibility: Ok(true),
+        },
+        0,
+    );
+    let s = c.servers.get_mut(&endpoint).unwrap();
+    s.observation
+        .commit(
+            vec![Agent {
+                terminal_id: "old".into(),
+                agent_status: "working".into(),
+            }],
+            0,
+        )
+        .unwrap();
+    s.observation.fail();
+    c.observe_gap(10000);
+    assert_eq!(
+        c.servers[&endpoint].observation.retention_until(),
+        Some(RETAIN_MS)
+    );
+    assert_eq!(c.eligibility(10000), (false, true));
+    c.observe_gap(10001);
+    assert_eq!(c.servers[&endpoint].observation.retention_until(), None);
+    assert_eq!(c.eligibility(10001), (false, false));
 }
 #[tokio::test]
 async fn registered_endpoints_survive_empty_discovery_and_handoff() {
@@ -614,6 +685,69 @@ async fn pure_query_never_invalidates_generations_or_schedules_io() {
     assert_eq!(c.native_generation, 0);
     assert!(native.try_recv().is_err());
     assert_eq!(c.counters.status_reads, 1);
+}
+
+#[test]
+fn simultaneous_snapshot_replies_keep_grace_after_each_evaluation() {
+    for (first, last_at) in [(0, 1000), (1, 1000), (0, 1001), (1, 1001)] {
+        let dir = fixtures::tempdir();
+        let mut c = controller(dir.path());
+        let registrations = [
+            registration(dir.path(), "a.sock"),
+            registration(dir.path(), "b.sock"),
+        ];
+        let endpoints = [
+            registrations[0].endpoint.clone(),
+            registrations[1].endpoint.clone(),
+        ];
+        let key = registrations[0].root_key();
+        for registration in registrations {
+            c.register(registration, 0).unwrap();
+        }
+        let root = c.roots.get_mut(&key).unwrap();
+        root.healthy = true;
+        root.last_check = Some(0);
+        root.enabled = Some(true);
+        root.eligibility_checked = Some(0);
+        c.scope_established = true;
+        c.native.owned = true;
+        c.native_busy = true;
+        let snapshot = |endpoint: &str, agents| ResultEvent::Snapshot {
+            endpoint: endpoint.into(),
+            generation: 0,
+            request: 0,
+            result: Ok(agents),
+        };
+        let working = || {
+            vec![Agent {
+                terminal_id: "t".into(),
+                agent_status: "working".into(),
+            }]
+        };
+        c.result(snapshot(&endpoints[0], working()), 0);
+        c.result(snapshot(&endpoints[1], working()), 0);
+        let (native, mut rx) = mpsc::channel(4);
+        c.evaluate(0, &native);
+        assert_eq!(c.decision.reason, "working");
+        c.result(snapshot(&endpoints[first], vec![]), 1000);
+        c.evaluate(1000, &native);
+        assert_eq!(c.decision.reason, "working");
+        assert!(c.decision.desired);
+        c.result(snapshot(&endpoints[1 - first], vec![]), last_at);
+        c.evaluate(last_at, &native);
+        assert_eq!(c.decision.reason, "release_grace");
+        assert_eq!(c.decision.release_in_ms, Some(5000));
+        c.native_busy = false;
+        c.native.backend = c.selected.as_ref().map(|kind| kind.name().into());
+        c.native_due = last_at + 6000;
+        c.evaluate(last_at + 4999, &native);
+        assert_eq!(c.decision.release_in_ms, Some(1));
+        assert!(rx.try_recv().is_err());
+        c.evaluate(last_at + 5000, &native);
+        assert!(matches!(rx.try_recv(), Ok(NativeCommand::Release { .. })));
+        c.evaluate(last_at + 5001, &native);
+        assert!(rx.try_recv().is_err());
+    }
 }
 
 mod herdr;

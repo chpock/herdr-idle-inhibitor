@@ -312,6 +312,169 @@ async fn waiting_only_for_a_first_check_cannot_retry_another_failed_startup() {
     assert!(c.tick(6100, &tx, &native));
 }
 
+#[test]
+fn failed_root_checks_cannot_revive_a_confirmed_disable() {
+    for disabled in [true, false] {
+        let dir = fixtures::tempdir();
+        let mut c = controller(dir.path());
+        let a = registration(dir.path(), "a.sock");
+        let mut b = registration(dir.path(), "b.sock");
+        b.env.insert("HERDR_CONFIG_PATH".into(), "b".into());
+        for r in [&a, &b] {
+            c.register(r.clone(), 0).unwrap();
+            c.result(checked(&r.root_key(), Ok(true)), 0);
+        }
+        let failure = Err(protocol::Failure::Timeout);
+        c.result(
+            checked(&a.root_key(), if disabled { Ok(false) } else { failure }),
+            5000,
+        );
+        c.last_tick = 5000;
+        c.result(checked(&a.root_key(), failure), 10000);
+        c.result(checked(&b.root_key(), Ok(false)), 15000);
+        assert_eq!(c.eligibility(15000), (false, !disabled));
+        assert_eq!(c.retire_and_exit(15000), disabled);
+        assert_eq!(c.eligibility(RETAIN_MS), (false, false));
+        c.result(checked(&a.root_key(), Ok(true)), 15000);
+        assert_eq!(c.eligibility(15000), (true, true));
+    }
+}
+
+#[test]
+fn a_short_sleep_keeps_the_remaining_recheck_window_but_not_permission_to_inhibit() {
+    for first_failed in [false, true] {
+        let dir = fixtures::tempdir();
+        let mut c = controller(dir.path());
+        let r = registration(dir.path(), "live.sock");
+        let key = r.root_key();
+        c.register(r.clone(), 0).unwrap();
+        c.result(checked(&key, Ok(true)), 0);
+        let (tx, _) = mpsc::channel(8);
+        c.power_event(backend::PowerEvent::Suspend, 1000, &tx);
+        c.power_event(backend::PowerEvent::Resume, 1100, &tx);
+        let check = |answer| ResultEvent::Root {
+            key: key.clone(),
+            generation: 2,
+            discovery: Ok(vec![]),
+            eligibility: answer,
+        };
+        if first_failed {
+            c.result(
+                check(Err((protocol::Failure::Absent, PeerCursor::default()))),
+                1200,
+            );
+        }
+        // The first round can be slow, or exhaust its eight attempts before
+        // the next round can use the freshly observed responder.
+        c.native.owned = true;
+        c.native_busy = true;
+        c.servers
+            .get_mut(&r.endpoint)
+            .unwrap()
+            .observation
+            .commit(
+                vec![Agent {
+                    terminal_id: "t".into(),
+                    agent_status: "working".into(),
+                }],
+                6100,
+            )
+            .unwrap();
+        c.evaluate(6100, &tx);
+        assert_eq!(c.decision, Decision::off("ineligible"));
+        assert!(!c.retire_and_exit(6100), "first_failed={first_failed}");
+        if first_failed {
+            assert!(!c.retire_and_exit(RETAIN_MS - 1));
+            assert!(c.retire_and_exit(RETAIN_MS));
+            continue;
+        }
+        c.result(check(Ok(true)), 6200);
+        c.evaluate(6200, &tx);
+        assert_eq!(c.decision.reason, "working");
+        c.wake(6300);
+        c.result(
+            ResultEvent::Root {
+                key: key.clone(),
+                generation: 3,
+                discovery: Ok(vec![]),
+                eligibility: Ok(false),
+            },
+            6400,
+        );
+        assert!(
+            c.retire_and_exit(11300),
+            "explicit disable must end the wait"
+        );
+    }
+}
+
+#[test]
+fn a_pending_newcomer_cannot_extend_an_already_revoked_enable() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let roots = ["a", "b", "c", "d"].map(|id| {
+        let mut r = registration(dir.path(), &format!("{id}.sock"));
+        r.env.insert("HERDR_CONFIG_PATH".into(), id.into());
+        r
+    });
+    for r in &roots[..3] {
+        c.register(r.clone(), 0).unwrap();
+        c.result(checked(&r.root_key(), Ok(true)), 0);
+    }
+    c.result(checked(&roots[0].root_key(), Ok(false)), 1);
+    c.result(
+        checked(&roots[0].root_key(), Err(protocol::Failure::Timeout)),
+        2,
+    );
+    c.result(checked(&roots[1].root_key(), Ok(false)), 3);
+    assert_eq!(c.eligibility(3), (true, true));
+    c.register(roots[3].clone(), 4).unwrap();
+    c.result(checked(&roots[2].root_key(), Ok(false)), 5);
+    assert_eq!(c.eligibility(5), (false, false));
+    assert!(!c.retire_and_exit(5));
+    c.result(checked(&roots[3].root_key(), Ok(false)), 6);
+    assert!(c.retire_and_exit(6));
+}
+
+#[test]
+fn disable_cancels_grace_even_if_the_native_release_is_still_pending() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let a = registration(dir.path(), "a.sock");
+    c.register(a.clone(), 0).unwrap();
+    c.result(checked(&a.root_key(), Ok(true)), 0);
+    c.native.owned = true;
+    c.native_busy = true;
+    let (tx, _) = mpsc::channel(8);
+    c.servers
+        .get_mut(&a.endpoint)
+        .unwrap()
+        .observation
+        .commit(
+            vec![Agent {
+                terminal_id: "a".into(),
+                agent_status: "working".into(),
+            }],
+            0,
+        )
+        .unwrap();
+    c.evaluate(0, &tx);
+    c.servers
+        .get_mut(&a.endpoint)
+        .unwrap()
+        .observation
+        .commit(vec![], 1)
+        .unwrap();
+    c.evaluate(1, &tx);
+    assert_eq!(c.decision.release_in_ms, Some(5000));
+    c.result(checked(&a.root_key(), Ok(false)), 2);
+    c.evaluate(2, &tx);
+    assert_eq!(c.decision, Decision::off("ineligible"));
+    c.result(checked(&a.root_key(), Ok(true)), 3);
+    c.evaluate(3, &tx);
+    assert_eq!(c.decision, Decision::off("no_work"));
+}
+
 #[tokio::test]
 async fn a_first_check_waiting_for_a_slot_precedes_a_repeat_check() {
     let dir = fixtures::tempdir();
@@ -384,5 +547,64 @@ fn withdrawing_a_peer_cannot_start_or_preserve_grace_from_its_history() {
         }
         settings(&mut c, vec![], 7000);
         assert_eq!(c.decision, Decision::off("no_work"), "resume={resume}");
+    }
+}
+
+#[test]
+fn only_completions_from_the_current_work_interval_can_support_grace() {
+    for concurrent in [true, false] {
+        for withdraw_last in [false, true] {
+            let dir = fixtures::tempdir();
+            let mut c = controller(dir.path());
+            let root = registration(dir.path(), "root.sock");
+            c.register(root.clone(), 0).unwrap();
+            c.result(checked(&root.root_key(), Ok(true)), 0);
+            c.servers
+                .get_mut(&root.endpoint)
+                .unwrap()
+                .observation
+                .commit(vec![], 0)
+                .unwrap();
+            let a = registration(dir.path(), "a.sock").endpoint;
+            let b = registration(dir.path(), "b.sock").endpoint;
+            let configure = |c: &mut Controller, endpoints, now| {
+                let mut config = c.config.snapshot();
+                config.additional_endpoints = endpoints;
+                std::fs::write(&c.paths.config, toml::to_string(&config).unwrap()).unwrap();
+                assert!(apply(c, now, Operation::ReloadSettings).error.is_none());
+            };
+            configure(&mut c, vec![a.clone(), b.clone()], 0);
+            c.native.owned = true;
+            c.native_busy = true;
+            let (tx, _) = mpsc::channel(8);
+            let observe = |c: &mut Controller, endpoint: &str, working: bool| {
+                let agents = working.then(|| Agent {
+                    terminal_id: "t".into(),
+                    agent_status: "working".into(),
+                });
+                c.servers
+                    .get_mut(endpoint)
+                    .unwrap()
+                    .observation
+                    .commit(agents.into_iter().collect(), 1000)
+                    .unwrap();
+                c.evaluate(1000, &tx);
+            };
+            observe(&mut c, &a, true);
+            observe(&mut c, &b, concurrent);
+            observe(&mut c, &a, false);
+            if !concurrent {
+                assert_eq!(c.decision.release_in_ms, Some(5000));
+                observe(&mut c, &b, true);
+            }
+            observe(&mut c, &b, false);
+            assert_eq!(c.decision.release_in_ms, Some(5000));
+            configure(&mut c, vec![if withdraw_last { a } else { b }], 1002);
+            assert_eq!(
+                c.decision.release_in_ms,
+                (concurrent || !withdraw_last).then_some(4998),
+                "concurrent={concurrent}, withdraw_last={withdraw_last}"
+            );
+        }
     }
 }

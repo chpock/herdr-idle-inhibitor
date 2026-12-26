@@ -31,7 +31,7 @@ struct Root {
     retry: PeerCursor,
     enabled: Option<bool>,
     plugin_failure: Option<protocol::Failure>,
-    last_enabled: Option<u64>,
+    last_enabled: Option<(u64, u64)>, // confirmation time and wake generation
     endpoints: BTreeSet<String>,
     registered: BTreeSet<String>,
     relinked: bool,
@@ -40,6 +40,13 @@ struct Root {
 impl Root {
     fn peers(&self) -> impl Iterator<Item = &String> {
         self.registered.union(&self.endpoints)
+    }
+
+    // A short sleep need not end the process while it retries silent peers.
+    // It never renews this interval or lets old evidence authorize a request.
+    fn recently_enabled(&self, now: u64) -> bool {
+        self.last_enabled
+            .is_some_and(|(at, _)| now < at.saturating_add(RETAIN_MS))
     }
 }
 
@@ -453,9 +460,9 @@ impl Controller {
                     .is_some_and(|t| now.saturating_sub(t) < CHECK_FRESH_MS)
         });
         let retained = self.roots.values().any(|r| {
-            r.enabled != Some(false)
+            r.recently_enabled(now)
                 && r.last_enabled
-                    .is_some_and(|t| now < t.saturating_add(RETAIN_MS))
+                    .is_some_and(|(_, generation)| generation == r.generation)
         });
         (fresh, retained)
     }
@@ -846,7 +853,7 @@ impl Controller {
         // Waiting for a newcomer must not give an unsuccessful startup an
         // extra retry just because that other configuration has not replied.
         let first_only = now >= self.revalidation_until
-            && self.eligibility(now) == (false, false)
+            && !self.roots.values().any(|r| r.recently_enabled(now))
             && self.roots.values().any(|r| r.eligibility_checked.is_none());
         // Bounded jobs must also get a turn when earlier keys are due again.
         let mut due: Vec<_> = self
@@ -1025,9 +1032,9 @@ impl Controller {
                         r.enabled = Some(enabled);
                         r.plugin_failure = None;
                         r.retry = PeerCursor::default();
-                        if enabled {
-                            r.last_enabled = Some(now);
-                        }
+                        // A later error cannot restore permission revoked by a
+                        // valid negative, including an authoritative empty list.
+                        r.last_enabled = enabled.then_some((now, generation));
                     }
                     Err((failure, retry)) => {
                         r.enabled = None;
@@ -1222,6 +1229,10 @@ impl Controller {
         }
     }
     fn wake(&mut self, now: u64) {
+        // This is a new observation period, not an ordinary read failure.
+        // Old work, completed work and permission to retain an earlier request
+        // must not outlive release and extend a different post-wake request.
+        self.policy = Policy::default();
         self.revalidation_until = now + 5000;
         self.native_generation += 1;
         self.native_due = now;
@@ -1246,7 +1257,7 @@ impl Controller {
             s.version = None;
             s.version_probe = None;
             s.failure = None;
-            s.observation.fail();
+            s.observation = ServerObservation::default();
             s.due = now;
             s.trigger = "resume";
         }
@@ -1268,20 +1279,24 @@ impl Controller {
             self.native_due = now;
         }
         let observation = self.observation(now);
-        let servers: Vec<_> = self
-            .servers
-            .values()
-            .map(|s| s.observation.clone())
-            .collect();
         let (fresh, retained) = self.eligibility(now);
         let decision = if self.suspended {
             Decision::off("shutdown")
         } else if !settings.valid || !fresh && !(retained && self.native.owned) {
+            self.policy = Policy::default();
             Decision::off("ineligible")
         } else {
-            self.policy.evaluate(
+            if !settings.paused && self.policy.starts_work(&observation) {
+                // Only the controller owns the rows. A completion from a
+                // canceled interval cannot support a later delay if its real
+                // source is withdrawn, even when both ends share a timestamp.
+                for server in self.servers.values_mut() {
+                    server.observation.ended_at = None;
+                }
+            }
+            self.policy.evaluate_borrowed(
                 &observation,
-                &servers,
+                self.servers.values().map(|s| &s.observation),
                 now,
                 settings.paused,
                 fresh,
@@ -1367,8 +1382,7 @@ impl Controller {
         if now < self.revalidation_until {
             return false;
         }
-        let (fresh, retained) = self.eligibility(now);
-        if !self.roots.is_empty() && !fresh && !retained {
+        if !self.roots.is_empty() && !self.roots.values().any(|r| r.recently_enabled(now)) {
             return true;
         }
         if complete && self.servers.is_empty() {

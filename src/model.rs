@@ -51,6 +51,9 @@ impl ServerObservation {
         for (id, s) in &map {
             if s == "working" {
                 self.positive.insert(id.clone(), now);
+                // A new working interval supersedes the previous completion,
+                // even if the next observation has the same millisecond stamp.
+                self.ended_at = None;
             }
         }
         if had_positive && self.positive.is_empty() {
