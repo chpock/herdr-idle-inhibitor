@@ -1,15 +1,12 @@
-use super::{APP_ID, KdeRow, Kind, REASON};
-use std::os::fd::AsRawFd;
+use super::{APP_ID, KdeRow, Kind, PowerEvent, REASON};
+use std::{os::fd::AsRawFd, time::Duration};
+use tokio::sync::mpsc::Sender;
 use zbus::zvariant::OwnedFd;
 use zbus::{Connection, Proxy};
 
 fn spec(kind: &Kind) -> (&'static str, &'static str, &'static str) {
     match kind {
-        Kind::Hypridle => (
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-        ),
+        Kind::Hypridle => (LOGIN1_SERVICE, LOGIN1_PATH, LOGIN1_MANAGER),
         Kind::Gnome => (
             "org.gnome.SessionManager",
             "/org/gnome/SessionManager",
@@ -27,6 +24,7 @@ async fn owner(conn: &Connection, service: &str) -> anyhow::Result<String> {
     let p = zbus::fdo::DBusProxy::new(conn).await?;
     Ok(p.get_name_owner(service.try_into()?).await?.to_string())
 }
+
 pub(super) async fn qualify(kind: &Kind) -> anyhow::Result<()> {
     let (bin, args, version) = match kind {
         Kind::Hypridle => ("hypridle", vec!["--version"], "0.1.8"),
@@ -193,35 +191,208 @@ impl Drop for Resource {
         }
     }
 }
-pub fn watch_power(tx: tokio::sync::mpsc::Sender<super::PowerEvent>) {
-    tokio::spawn(async move {
+
+const LOGIN1_SERVICE: &str = "org.freedesktop.login1";
+const LOGIN1_PATH: &str = "/org/freedesktop/login1";
+const LOGIN1_MANAGER: &str = "org.freedesktop.login1.Manager";
+
+pub fn watch_power(tx: Sender<PowerEvent>) {
+    tokio::spawn(watch_power_on(tx, None));
+}
+
+struct PowerSubscription {
+    messages: zbus::MessageStream,
+    owner_lookup: zbus::message::Sequence,
+    owners: zbus::MatchRule<'static>,
+    signals: zbus::MatchRule<'static>,
+}
+
+impl PowerSubscription {
+    async fn next(&mut self) -> Option<bool> {
         use futures_util::StreamExt;
-        let Ok(conn) = Connection::system().await else {
-            return;
-        };
-        let Ok(proxy) = Proxy::new(
-            &conn,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-        )
-        .await
-        else {
-            return;
-        };
-        let Ok(mut stream) = proxy.receive_signal("PrepareForSleep").await else {
-            return;
-        };
-        while let Some(msg) = stream.next().await {
-            if let Ok(sleep) = msg.body().deserialize::<bool>() {
-                let _ = tx.try_send(if sleep {
-                    super::PowerEvent::Suspend
-                } else {
-                    super::PowerEvent::Resume
-                });
+        while let Some(Ok(message)) = self.messages.next().await {
+            // A queued change can be the appointment of the very owner we
+            // just resolved. Only changes after the lookup retire that owner.
+            if message.recv_position() <= self.owner_lookup {
+                continue;
+            }
+            // Also filter locally: directed messages can bypass bus match
+            // rules, and a well-known sender is not checked by matches().
+            if message
+                .header()
+                .sender()
+                .is_some_and(|s| s.as_str() == "org.freedesktop.DBus")
+                && self.owners.matches(&message).ok()?
+            {
+                break;
+            }
+            if self.signals.matches(&message).ok()? {
+                return message.body().deserialize().ok();
             }
         }
-    });
+        None
+    }
+}
+async fn sleep_snapshot(conn: &Connection, service_owner: &str) -> anyhow::Result<bool> {
+    // logind does not send PropertiesChanged for PreparingForSleep.
+    let properties = Proxy::new(
+        conn,
+        service_owner,
+        LOGIN1_PATH,
+        "org.freedesktop.DBus.Properties",
+    )
+    .await?;
+    let value: zbus::zvariant::OwnedValue = properties
+        .call("Get", &(LOGIN1_MANAGER, "PreparingForSleep"))
+        .await?;
+    anyhow::ensure!(
+        owner(conn, LOGIN1_SERVICE).await? == service_owner,
+        "logind changed"
+    );
+    Ok(bool::try_from(value)?)
+}
+
+async fn subscribe_power(
+    address: Option<&str>,
+    was_sleeping: bool,
+) -> anyhow::Result<(PowerSubscription, Option<bool>)> {
+    let conn = match address {
+        Some(address) => zbus::connection::Builder::address(address)?.build().await?,
+        None => Connection::system().await?,
+    };
+    // One connection and one receive queue preserve the order of a final
+    // sleep signal and a change of owner. Drop this dedicated connection
+    // (and both rules) at the change; never follow the retired sender.
+    let messages = zbus::MessageStream::from(&conn);
+    let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
+    let owners = watch_logind_owner(&dbus).await?;
+    subscribe_to_logind(&dbus, messages, owners, was_sleeping).await
+}
+
+async fn watch_logind_owner(
+    dbus: &zbus::fdo::DBusProxy<'_>,
+) -> anyhow::Result<zbus::MatchRule<'static>> {
+    let owners = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.DBus")?
+        .path("/org/freedesktop/DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .arg(0, LOGIN1_SERVICE)?
+        .build();
+    dbus.add_match_rule(owners.clone()).await?;
+    Ok(owners)
+}
+
+async fn subscribe_to_logind(
+    dbus: &zbus::fdo::DBusProxy<'_>,
+    messages: zbus::MessageStream,
+    owners: zbus::MatchRule<'static>,
+    was_sleeping: bool,
+) -> anyhow::Result<(PowerSubscription, Option<bool>)> {
+    let conn = dbus.inner().connection();
+    let reply = dbus
+        .inner()
+        .call_method("GetNameOwner", &LOGIN1_SERVICE)
+        .await?;
+    let service_owner: String = reply.body().deserialize()?;
+    let signals = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(service_owner.clone())?
+        .path(LOGIN1_PATH)?
+        .interface(LOGIN1_MANAGER)?
+        .member("PrepareForSleep")?
+        .build();
+    dbus.add_match_rule(signals.clone()).await?;
+
+    let mut subscription = PowerSubscription {
+        messages,
+        owner_lookup: reply.recv_position(),
+        owners,
+        signals,
+    };
+    // Once subscribed, the first explicit transition takes precedence over
+    // the snapshot. Don't wait for a stalled Get or discard a final signal
+    // because its sender vanished before replying. Keep the same queue for
+    // subsequent transitions and stop at the first change of owner.
+    let initial = tokio::select! {
+        biased;
+        signal = subscription.next() => Some(signal.ok_or_else(|| anyhow::anyhow!("logind disconnected"))?),
+        snapshot = sleep_snapshot(conn, &service_owner) => {
+            let sleeping = snapshot?;
+            // An awake snapshot can reconcile a missed wake, but unlike an
+            // explicit resume, it does not by itself establish a transition.
+            (sleeping || was_sleeping).then_some(sleeping)
+        }
+    };
+    Ok((subscription, initial))
+}
+
+async fn send_power_event(
+    tx: &Sender<PowerEvent>,
+    previous: &mut Option<bool>,
+    sleeping: bool,
+) -> bool {
+    // A gap can independently wake the controller. Only it knows whether
+    // a new Suspend is redundant, even if the last signal was also true.
+    if !sleeping && *previous == Some(false) {
+        return true;
+    }
+    *previous = Some(sleeping);
+    let event = if sleeping {
+        PowerEvent::Suspend
+    } else {
+        PowerEvent::Resume
+    };
+    tx.send(event).await.is_ok()
+}
+
+async fn watch_power_on(tx: Sender<PowerEvent>, address: Option<String>) {
+    use std::io::Write;
+    const INITIAL: Duration = Duration::from_millis(100);
+    let mut delay = INITIAL;
+    let mut previous = None;
+    loop {
+        let setup = tokio::select! {
+            _ = tx.closed() => return,
+            result = tokio::time::timeout(Duration::from_secs(2), subscribe_power(address.as_deref(), previous == Some(true))) => result,
+        };
+        if let Ok(Ok((mut subscription, initial))) = setup {
+            if delay != INITIAL {
+                let _ = writeln!(std::io::stderr(), "Linux power-event subscription restored");
+            }
+            delay = INITIAL;
+            previous = None;
+            if let Some(sleeping) = initial
+                && !send_power_event(&tx, &mut previous, sleeping).await
+            {
+                return;
+            }
+            loop {
+                let sleeping = tokio::select! {
+                    _ = tx.closed() => return,
+                    event = subscription.next() => match event {
+                        Some(value) => value,
+                        None => break,
+                    },
+                };
+                if !send_power_event(&tx, &mut previous, sleeping).await {
+                    return;
+                }
+            }
+        }
+        if delay == INITIAL {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Linux power-event source unavailable; retrying"
+            );
+        }
+        tokio::select! {
+            _ = tx.closed() => return,
+            _ = tokio::time::sleep(delay) => (),
+        }
+        delay = (delay * 2).min(Duration::from_secs(2));
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +440,430 @@ mod tests {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+    struct PowerManager {
+        sleeping: Arc<AtomicBool>,
+        read_started: Option<Arc<tokio::sync::Notify>>,
+        allow_read: Option<Arc<tokio::sync::Notify>>,
+    }
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl PowerManager {
+        #[zbus(property)]
+        async fn preparing_for_sleep(&self) -> bool {
+            if let Some(read_started) = &self.read_started {
+                read_started.notify_one();
+                self.allow_read.as_ref().unwrap().notified().await;
+            }
+            self.sleeping.load(Ordering::SeqCst)
+        }
+    }
+    async fn install_logind(conn: &Connection, manager: PowerManager) {
+        conn.object_server()
+            .at("/org/freedesktop/login1", manager)
+            .await
+            .unwrap();
+        conn.request_name("org.freedesktop.login1").await.unwrap();
+    }
+    async fn send_prepare_for_sleep(conn: &Connection, sleeping: &Arc<AtomicBool>, value: bool) {
+        sleeping.store(value, Ordering::SeqCst);
+        conn.emit_signal(
+            None::<&str>,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            &value,
+        )
+        .await
+        .unwrap();
+    }
+    async fn receive_power_event(
+        rx: &mut tokio::sync::mpsc::Receiver<super::super::PowerEvent>,
+    ) -> super::super::PowerEvent {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await {
+            Ok(Some(event)) => event,
+            Ok(None) => panic!("power event channel closed"),
+            Err(_) => panic!("timed out waiting for power event"),
+        }
+    }
+    async fn assert_no_power_event(
+        rx: &mut tokio::sync::mpsc::Receiver<super::super::PowerEvent>,
+        duration: std::time::Duration,
+    ) {
+        match tokio::time::timeout(duration, rx.recv()).await {
+            Err(_) => {}
+            Ok(Some(_)) => panic!("unexpected power event"),
+            Ok(None) => panic!("power event channel closed"),
+        }
+    }
+
+    #[tokio::test]
+    async fn power_watch_accepts_the_owner_appointed_before_lookup() {
+        let bus = Bus::start();
+        let conn = bus.connect().await;
+        let messages = zbus::MessageStream::from(&conn);
+        let dbus = zbus::fdo::DBusProxy::new(&conn).await.unwrap();
+        let owners = watch_logind_owner(&dbus).await.unwrap();
+        // Queue the appointment before GetNameOwner, then retire this same
+        // sender after setup. Only the latter change ends the subscription.
+        let service = bus.connect().await;
+        let sleeping = Arc::new(AtomicBool::new(true));
+        install_logind(
+            &service,
+            PowerManager {
+                sleeping: sleeping.clone(),
+                read_started: None,
+                allow_read: None,
+            },
+        )
+        .await;
+        let (mut subscription, initial) = tokio::time::timeout(
+            Duration::from_secs(2),
+            subscribe_to_logind(&dbus, messages, owners, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(initial, Some(true));
+        send_prepare_for_sleep(&service, &sleeping, false).await;
+        service.release_name(LOGIN1_SERVICE).await.unwrap();
+        send_prepare_for_sleep(&service, &sleeping, true).await;
+        for expected in [Some(false), None] {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), subscription.next())
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn power_watch_recovers_setup_and_reconciles_login1_owner_changes() {
+        let bus = Bus::start();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone())));
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !task.is_finished(),
+            "watcher should survive a setup failure"
+        );
+
+        let first = bus.connect().await;
+        install_logind(
+            &first,
+            PowerManager {
+                sleeping: Arc::new(AtomicBool::new(true)),
+                read_started: None,
+                allow_read: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            super::super::PowerEvent::Suspend
+        ));
+
+        first.release_name("org.freedesktop.login1").await.unwrap();
+        assert_no_power_event(&mut rx, std::time::Duration::from_millis(100)).await;
+
+        let second = bus.connect().await;
+        install_logind(
+            &second,
+            PowerManager {
+                sleeping: Arc::new(AtomicBool::new(true)),
+                read_started: None,
+                allow_read: None,
+            },
+        )
+        .await;
+        // The controller may have resumed independently after an execution
+        // gap. It needs the new owner's sleep state even when it matches the
+        // last event received over this separate connection.
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            PowerEvent::Suspend
+        ));
+
+        second.release_name("org.freedesktop.login1").await.unwrap();
+        let third = bus.connect().await;
+        install_logind(
+            &third,
+            PowerManager {
+                sleeping: Arc::new(AtomicBool::new(false)),
+                read_started: None,
+                allow_read: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            super::super::PowerEvent::Resume
+        ));
+        assert_no_power_event(&mut rx, std::time::Duration::from_millis(100)).await;
+
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("watcher should stop when the receiver closes")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn power_watch_preserves_sleep_before_service_loss_and_ignores_retired_sender() {
+        let bus = Bus::start();
+        let service = bus.connect().await;
+        let sleeping = Arc::new(AtomicBool::new(true));
+        install_logind(
+            &service,
+            PowerManager {
+                sleeping: sleeping.clone(),
+                read_started: None,
+                allow_read: None,
+            },
+        )
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let watcher = watch_power_on(tx, Some(bus.address.clone()));
+        tokio::pin!(watcher);
+        let next = async |watcher: &mut std::pin::Pin<&mut _>, rx: &mut _| {
+            tokio::select! {
+                _ = watcher => panic!("watcher exited"),
+                event = receive_power_event(rx) => event,
+            }
+        };
+        assert!(matches!(
+            next(&mut watcher, &mut rx).await,
+            PowerEvent::Suspend
+        ));
+        send_prepare_for_sleep(&service, &sleeping, false).await;
+        assert!(matches!(
+            next(&mut watcher, &mut rx).await,
+            PowerEvent::Resume
+        ));
+
+        // Park the consumer, not the bus. Both inputs are now ready when we
+        // resume polling. Only the signal before the loss belongs to logind.
+        send_prepare_for_sleep(&service, &sleeping, true).await;
+        service.release_name(LOGIN1_SERVICE).await.unwrap();
+        send_prepare_for_sleep(&service, &sleeping, false).await;
+        let replacement = bus.connect().await;
+        let current = Arc::new(AtomicBool::new(true));
+        install_logind(
+            &replacement,
+            PowerManager {
+                sleeping: current.clone(),
+                read_started: None,
+                allow_read: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            next(&mut watcher, &mut rx).await,
+            PowerEvent::Suspend
+        ));
+        assert!(matches!(
+            next(&mut watcher, &mut rx).await,
+            PowerEvent::Suspend
+        ));
+        send_prepare_for_sleep(&replacement, &current, false).await;
+        assert!(matches!(
+            next(&mut watcher, &mut rx).await,
+            PowerEvent::Resume
+        ));
+    }
+
+    #[tokio::test]
+    async fn power_watch_preserves_resume_signals_received_during_initial_read() {
+        let bus = Bus::start();
+        let service = bus.connect().await;
+        let sleeping = Arc::new(AtomicBool::new(false));
+        let read_started = Arc::new(tokio::sync::Notify::new());
+        let allow_read = Arc::new(tokio::sync::Notify::new());
+        install_logind(
+            &service,
+            PowerManager {
+                sleeping: sleeping.clone(),
+                read_started: Some(read_started.clone()),
+                allow_read: Some(allow_read.clone()),
+            },
+        )
+        .await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone())));
+        tokio::time::timeout(std::time::Duration::from_secs(2), read_started.notified())
+            .await
+            .expect("watcher should read the state after subscribing");
+        send_prepare_for_sleep(&service, &sleeping, false).await;
+        send_prepare_for_sleep(&service, &sleeping, false).await;
+        allow_read.notify_one();
+
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            super::super::PowerEvent::Resume
+        ));
+        assert_no_power_event(&mut rx, std::time::Duration::from_millis(100)).await;
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("watcher should stop when the receiver closes")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn power_watch_preserves_suspend_before_owner_loss_during_initial_read() {
+        let bus = Bus::start();
+        let service = bus.connect().await;
+        let sleeping = Arc::new(AtomicBool::new(false));
+        let read_started = Arc::new(tokio::sync::Notify::new());
+        let allow_read = Arc::new(tokio::sync::Notify::new());
+        install_logind(
+            &service,
+            PowerManager {
+                sleeping: sleeping.clone(),
+                read_started: Some(read_started.clone()),
+                allow_read: Some(allow_read.clone()),
+            },
+        )
+        .await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone())));
+        tokio::time::timeout(std::time::Duration::from_secs(2), read_started.notified())
+            .await
+            .expect("watcher should read the state after subscribing");
+
+        send_prepare_for_sleep(&service, &sleeping, true).await;
+        service.release_name(LOGIN1_SERVICE).await.unwrap();
+        let replacement = bus.connect().await;
+        let awake = Arc::new(AtomicBool::new(false));
+        install_logind(
+            &replacement,
+            PowerManager {
+                sleeping: awake,
+                read_started: None,
+                allow_read: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            owner(&service, LOGIN1_SERVICE).await.unwrap(),
+            replacement.unique_name().unwrap().as_str()
+        );
+        allow_read.notify_one();
+
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            PowerEvent::Suspend
+        ));
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            PowerEvent::Resume
+        ));
+        assert_no_power_event(&mut rx, std::time::Duration::from_millis(100)).await;
+
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("watcher should stop when the receiver closes")
+            .unwrap();
+    }
+
+    async fn interrupted_sleep_read(disconnect: bool) {
+        let bus = Bus::start();
+        let service = bus.connect().await;
+        let sleeping = Arc::new(AtomicBool::new(false));
+        let read_started = Arc::new(tokio::sync::Notify::new());
+        let allow_read = Arc::new(tokio::sync::Notify::new());
+        install_logind(
+            &service,
+            PowerManager {
+                sleeping: sleeping.clone(),
+                read_started: Some(read_started.clone()),
+                allow_read: Some(allow_read.clone()),
+            },
+        )
+        .await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone())));
+        tokio::time::timeout(std::time::Duration::from_secs(2), read_started.notified())
+            .await
+            .expect("watcher should read the state after subscribing");
+
+        send_prepare_for_sleep(&service, &sleeping, true).await;
+        // Keep the Get handler blocked. Losing the peer must not discard the
+        // signal, nor may a slow read delay withdrawal until the setup timeout.
+        if disconnect {
+            service.clone().close().await.unwrap();
+        }
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            PowerEvent::Suspend
+        ));
+        if !disconnect {
+            service.release_name(LOGIN1_SERVICE).await.unwrap();
+            allow_read.notify_one();
+        }
+
+        let replacement = bus.connect().await;
+        install_logind(
+            &replacement,
+            PowerManager {
+                sleeping: Arc::new(AtomicBool::new(false)),
+                read_started: None,
+                allow_read: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            PowerEvent::Resume
+        ));
+        assert_no_power_event(&mut rx, std::time::Duration::from_millis(100)).await;
+
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("watcher should stop when the receiver closes")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn power_watch_preserves_suspend_when_owner_disconnects_during_read() {
+        interrupted_sleep_read(true).await;
+    }
+
+    #[tokio::test]
+    async fn power_watch_withdraws_even_when_initial_read_stalls() {
+        interrupted_sleep_read(false).await;
+    }
+
+    #[tokio::test]
+    async fn power_event_sender_preserves_events_under_channel_pressure() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.send(super::super::PowerEvent::Suspend).await.unwrap();
+        let pending_tx = tx.clone();
+        let mut pending =
+            tokio::spawn(
+                async move { send_power_event(&pending_tx, &mut Some(true), false).await },
+            );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut pending)
+                .await
+                .is_err(),
+            "send should remain pending while the channel is full"
+        );
+
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            super::super::PowerEvent::Suspend
+        ));
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            super::super::PowerEvent::Resume
+        ));
+        assert!(pending.await.unwrap());
     }
     type LogindCalls = Arc<Mutex<Vec<(String, String, String, String)>>>;
     type GnomeCalls = Arc<Mutex<Vec<(String, u32, String, u32)>>>;
@@ -529,6 +1124,98 @@ mod tests {
         assert!(r.release().await.is_err());
         assert!(owner(&service, &name).await.is_err());
         assert_eq!(r.state().await.unwrap(), "none");
+    }
+    struct BusBackend {
+        address: String,
+    }
+    #[async_trait::async_trait]
+    impl crate::backend::PowerBackend for BusBackend {
+        async fn acquire(
+            &self,
+            kind: &Kind,
+        ) -> anyhow::Result<Box<dyn crate::backend::OwnedRequest>> {
+            anyhow::ensure!(*kind == Kind::Gnome, "isolated backend only supports GNOME");
+            let conn = zbus::connection::Builder::address(self.address.as_str())?
+                .build()
+                .await?;
+            Ok(Box::new(crate::backend::Resource::Linux(
+                Resource::acquire_on(kind, conn).await?,
+            )))
+        }
+    }
+    #[tokio::test]
+    async fn worker_first_check_reports_lost_gnome_connection_as_relinquished() {
+        let bus = Bus::start();
+        let old_service = bus.connect().await;
+        let old_releases = Arc::new(Mutex::new(vec![]));
+        old_service
+            .object_server()
+            .at(
+                "/org/gnome/SessionManager",
+                Gnome {
+                    calls: Default::default(),
+                    released: old_releases.clone(),
+                    delay: Default::default(),
+                    release_fail: Arc::new(AtomicBool::new(true)),
+                },
+            )
+            .await
+            .unwrap();
+        old_service
+            .request_name("org.gnome.SessionManager")
+            .await
+            .unwrap();
+        let replacement = bus.connect().await;
+        let proxy = zbus::fdo::DBusProxy::new(&old_service).await.unwrap();
+        let before = proxy.list_names().await.unwrap();
+        let address = bus.address.clone();
+        let replacement_releases = Arc::new(Mutex::new(vec![]));
+        let mut worker_name = None;
+        crate::controller::native_tests::assert_lost_request(
+            Box::new(BusBackend { address }),
+            async {
+                let names = proxy.list_names().await.unwrap();
+                let client = names
+                    .iter()
+                    .find(|name| name.starts_with(':') && !before.contains(name))
+                    .expect("worker should own one isolated bus connection")
+                    .clone();
+                worker_name = Some(client.to_string());
+                old_service
+                    .release_name("org.gnome.SessionManager")
+                    .await
+                    .unwrap();
+                replacement
+                    .object_server()
+                    .at(
+                        "/org/gnome/SessionManager",
+                        Gnome {
+                            calls: Default::default(),
+                            released: replacement_releases.clone(),
+                            delay: Default::default(),
+                            release_fail: Default::default(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                replacement
+                    .request_name("org.gnome.SessionManager")
+                    .await
+                    .unwrap();
+            },
+        )
+        .await;
+
+        assert_eq!(
+            owner(&old_service, "org.gnome.SessionManager")
+                .await
+                .unwrap(),
+            replacement.unique_name().unwrap().as_str()
+        );
+        assert_eq!(*old_releases.lock().unwrap(), vec![7]);
+        assert!(replacement_releases.lock().unwrap().is_empty());
+        let client = worker_name.unwrap();
+        assert!(owner(&old_service, &client).await.is_err());
     }
     #[tokio::test]
     async fn replacement_owner_cannot_receive_old_cookie_release() {

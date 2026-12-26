@@ -508,6 +508,77 @@ async fn wake_with_unreachable_peer(prior_work: bool) {
     assert_eq!(c.counters.native_releases, 2);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reconnected_sleep_snapshot_must_be_applied_after_an_execution_gap() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let (tx, mut commands) = mpsc::channel(8);
+    c.config
+        .apply_settings(ipc::SettingsPatch {
+            linux_backend: Some("gnome".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let r = registration(dir.path(), "gap.sock");
+    let key = r.root_key();
+    let endpoint = r.endpoint.clone();
+    c.register(r, 0).unwrap();
+    c.power_event(backend::PowerEvent::Suspend, 1, &tx);
+    let suspended_generation = c.roots[&key].generation;
+    c.power_event(backend::PowerEvent::Suspend, 2, &tx);
+    assert_eq!(
+        c.roots[&key].generation, suspended_generation,
+        "duplicate suspend restarted discovery"
+    );
+    c.observe_gap(10001);
+    assert!(!c.suspended);
+    c.result(
+        ResultEvent::Root {
+            generation: c.roots[&key].generation,
+            key,
+            discovery: Ok(vec![]),
+            eligibility: Ok(true),
+        },
+        10002,
+    );
+    c.servers
+        .get_mut(&endpoint)
+        .unwrap()
+        .observation
+        .commit(
+            vec![Agent {
+                terminal_id: "new".into(),
+                agent_status: "working".into(),
+            }],
+            10002,
+        )
+        .unwrap();
+    c.evaluate(10002, &tx);
+    let NativeCommand::Acquire { generation, .. } = commands.try_recv().unwrap() else {
+        panic!("fresh work must reacquire")
+    };
+    c.result(
+        ResultEvent::Native {
+            generation,
+            owned: true,
+            state: "accepted".into(),
+            failed: false,
+            acquired: true,
+            released: false,
+            lost: false,
+            issue: None,
+        },
+        10003,
+    );
+    c.power_event(backend::PowerEvent::Suspend, 10004, &tx);
+    assert_eq!(c.decision.reason, "shutdown");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(NativeCommand::Release { .. })
+    ));
+}
+
 #[test]
 fn only_an_execution_gap_beyond_the_threshold_retires_history() {
     let dir = fixtures::tempdir();

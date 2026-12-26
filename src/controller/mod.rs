@@ -214,15 +214,14 @@ fn native_worker(
     tokio::spawn(async move {
         let mut resource: Option<Box<dyn OwnedRequest>> = None;
         while let Some(command) = rx.recv().await {
-            let (generation, mut acquired, mut released, mut lost, mut failed) = (
+            let explicit_release = matches!(&command, NativeCommand::Release { .. });
+            let (generation, mut acquired, mut failed) = (
                 match command {
                     NativeCommand::Acquire { generation, .. }
                     | NativeCommand::Release { generation }
                     | NativeCommand::Check { generation } => generation,
                     NativeCommand::Stop { .. } => 0,
                 },
-                false,
-                false,
                 false,
                 false,
             );
@@ -245,16 +244,7 @@ fn native_worker(
                         }
                     }
                 }
-                NativeCommand::Release { .. } => {
-                    if let Some(r) = resource.as_mut() {
-                        failed = r.release().await.is_err();
-                        if !failed {
-                            resource = None;
-                            released = true;
-                        }
-                    }
-                }
-                NativeCommand::Check { .. } => (),
+                NativeCommand::Release { .. } | NativeCommand::Check { .. } => (),
                 NativeCommand::Stop { done } => {
                     if let Some(mut r) = resource.take() {
                         let _ = r.release().await;
@@ -263,29 +253,36 @@ fn native_worker(
                     break;
                 }
             }
-            let state = if let Some(r) = &mut resource {
-                match r.state().await {
-                    Ok(s) => s,
-                    Err(_) => {
-                        failed = true;
-                        lost = true;
-                        if r.release().await.is_ok() {
-                            released = true;
-                            "none".into()
-                        } else {
-                            "unknown".into()
-                        }
-                    }
+            let state = if let Some(request) = &mut resource {
+                // A failed health check requires the same cleanup as an
+                // explicit withdrawal. Never issue a second release just
+                // because the first one's outcome is uncertain.
+                let checked = if explicit_release {
+                    None
+                } else {
+                    let state = request.state().await;
+                    failed = state.is_err();
+                    state.ok()
+                };
+                if let Some(state) = checked {
+                    state
+                } else if request.release().await.is_ok() {
+                    "none".into()
+                } else {
+                    // Linux may have closed its connection despite a failed
+                    // method, while macOS may still own the assertion ID.
+                    failed = true;
+                    request.state().await.unwrap_or_else(|_| "unknown".into())
                 }
             } else if failed {
                 "failed".into()
             } else {
                 "none".into()
             };
-            if state == "none" && resource.is_some() {
-                resource = None;
-                released = true;
-            }
+            let released = state == "none" && resource.take().is_some();
+            // Only an unrequested disappearance is a loss. A failed check
+            // alone does not prove the request was relinquished.
+            let lost = released && !explicit_release;
             let _ = tx
                 .send(ResultEvent::Native {
                     generation,
@@ -545,7 +542,9 @@ impl Controller {
                 desired: Some(self.decision.desired),
                 reason: self.decision.reason.clone(),
                 backend: self.native.backend.clone(),
-                resource_owned: if self.native_busy && !self.native.owned {
+                resource_owned: if self.native.request_state == "unknown"
+                    || self.native_busy && !self.native.owned
+                {
                     None
                 } else {
                     Some(self.native.owned)
@@ -1167,6 +1166,7 @@ impl Controller {
                 issue,
             } => {
                 self.native_busy = false;
+                let ownership_changed = owned != self.native.owned;
                 self.native.owned = owned;
                 self.native.request_state = state;
                 if acquired {
@@ -1195,7 +1195,14 @@ impl Controller {
                             "Native operation failed; request is not confirmed",
                         ))
                     });
-                    self.native_errors += 1;
+                    // Only repeat a failure streak while trying the same
+                    // operation. A failed first check with successful cleanup
+                    // leaves us unowned, so it is still an acquisition retry.
+                    if ownership_changed {
+                        self.native_errors = 0;
+                    } else {
+                        self.native_errors += 1;
+                    }
                     self.native_due = now + backoff(self.native_errors);
                 } else {
                     self.native.last_error = None;
@@ -1217,7 +1224,13 @@ impl Controller {
         now: u64,
         native: &mpsc::Sender<NativeCommand>,
     ) {
-        self.suspended = matches!(event, backend::PowerEvent::Suspend);
+        let suspended = matches!(event, backend::PowerEvent::Suspend);
+        // A repeated sleep snapshot must not keep restarting discovery.
+        // Always honor an explicit resume: its suspend may have been missed.
+        if suspended && self.suspended {
+            return;
+        }
+        self.suspended = suspended;
         self.wake(now);
         self.evaluate(now, native);
     }
@@ -1228,14 +1241,18 @@ impl Controller {
             self.last_tick = now;
         }
     }
+    fn change_native_intent(&mut self, now: u64) {
+        self.native_generation += 1;
+        self.native_due = now;
+        self.native_errors = 0;
+    }
     fn wake(&mut self, now: u64) {
         // This is a new observation period, not an ordinary read failure.
         // Old work, completed work and permission to retain an earlier request
         // must not outlive release and extend a different post-wake request.
         self.policy = Policy::default();
         self.revalidation_until = now + 5000;
-        self.native_generation += 1;
-        self.native_due = now;
+        self.change_native_intent(now);
         for job in std::mem::take(&mut self.snapshot_jobs).values() {
             job.abort();
         }
@@ -1273,11 +1290,6 @@ impl Controller {
         } else {
             backend::select(settings.linux_backend, &self.desktop)
         };
-        if selected.as_ref().ok() != self.selected.as_ref() {
-            self.native_generation += 1;
-            self.selected = selected.as_ref().ok().cloned();
-            self.native_due = now;
-        }
         let observation = self.observation(now);
         let (fresh, retained) = self.eligibility(now);
         let decision = if self.suspended {
@@ -1304,9 +1316,13 @@ impl Controller {
                 settings.release_delay_secs,
             )
         };
+        if selected.as_ref().ok() != self.selected.as_ref()
+            || decision.desired != self.decision.desired
+        {
+            self.change_native_intent(now);
+            self.selected = selected.as_ref().ok().cloned();
+        }
         if decision.desired != self.decision.desired {
-            self.native_generation += 1;
-            self.native_due = now;
             self.logger.transition(if decision.desired {
                 "request_desired"
             } else {
@@ -1323,13 +1339,19 @@ impl Controller {
             return;
         }
         let changing = self.native.backend.as_deref() != self.selected.as_ref().map(Kind::name);
+        // New intent, backend, wake or obsolete completion makes native_due
+        // immediate. Only a retry of the same withdrawal waits for backoff.
         let operation = if self.native.owned
+            && now >= self.native_due
             && (!self.decision.desired
                 || changing
                 || self.native_obsolete
                 || self.revalidation_until > now && !fresh)
         {
-            self.native.request_state = "releasing".into();
+            // A retry cannot resolve an inconclusive ownership result until it returns.
+            if self.native.request_state != "unknown" {
+                self.native.request_state = "releasing".into();
+            }
             Some(NativeCommand::Release {
                 generation: self.native_generation,
             })
@@ -1531,4 +1553,4 @@ use crate::{fixtures, runtime::ipc};
 mod tests;
 
 #[cfg(test)]
-mod native_tests;
+pub(crate) mod native_tests;
