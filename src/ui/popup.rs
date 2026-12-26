@@ -389,7 +389,7 @@ mod tests {
     #[cfg(unix)]
     mod process {
         use super::*;
-        use std::{fs, os::unix::fs::PermissionsExt};
+        use std::{fs, os::unix::fs::symlink};
 
         struct Fixture {
             dir: tempfile::TempDir,
@@ -399,26 +399,56 @@ mod tests {
             fn new(open: &str, notification: &str) -> Self {
                 let dir = tempfile::tempdir().unwrap();
                 let bin = dir.path().join("herdr");
-                let script = format!(
-                    "#!/bin/sh\ncd '{}' || exit 90\nprintf 'CALL\\n' >> calls\nprintf '%s\\n' \"$@\" >> calls\nif [ \"$1\" = notification ]; then\n{notification}\nfi\nn=0; [ ! -f count ] || read -r n < count\nn=$((n+1)); printf '%s\\n' \"$n\" > count\n{open}\n",
-                    dir.path().display()
-                );
-                fs::write(&bin, script).unwrap();
-                fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+                // A concurrent spawn can inherit a writable descriptor until exec.
+                // Linux then refuses to run that file (ETXTBSY), even after our
+                // write has finished. Never open the executable itself for writing.
+                let cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/popup_cli.sh");
+                symlink(cli, &bin).unwrap();
+                fs::write(dir.path().join("open"), open).unwrap();
+                fs::write(dir.path().join("notification"), notification).unwrap();
+                fs::write(dir.path().join("calls"), "").unwrap();
                 Self { dir, bin }
             }
-            fn calls(&self) -> Vec<Vec<String>> {
-                fs::read_to_string(self.dir.path().join("calls"))
-                    .unwrap()
-                    .split("CALL\n")
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.lines().map(str::to_owned).collect())
-                    .collect()
+
+            // Reproduce the overlap with a concurrent child deterministically:
+            // retain writable handles to all files created here (not symlink targets).
+            fn hold_writers(&self) -> Vec<fs::File> {
+                let mut writers = Vec::new();
+                for entry in fs::read_dir(self.dir.path()).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_file() {
+                        writers.push(fs::File::options().write(true).open(entry.path()).unwrap());
+                    }
+                }
+                writers
             }
-            fn check_calls(&self, target: View, opens: usize, notified: bool) {
-                let calls = self.calls();
-                assert_eq!(calls.len(), opens + usize::from(notified));
-                for args in &calls[..opens] {
+
+            fn check_calls(&self, target: View, notified: bool) -> usize {
+                let log = fs::read_to_string(self.dir.path().join("calls")).unwrap();
+                let mut calls: Vec<_> = log
+                    .lines()
+                    .map(|line| {
+                        let (argc, args) = line.split_once('|').unwrap();
+                        let args: Vec<_> = args.split('|').collect();
+                        assert_eq!(argc.parse::<usize>().unwrap(), args.len(), "{line}");
+                        args
+                    })
+                    .collect();
+                if notified {
+                    assert_eq!(
+                        calls.pop().expect("missing failure notification"),
+                        [
+                            "notification",
+                            "show",
+                            "Idle Inhibitor",
+                            "--body",
+                            FAILURE_BODY,
+                            "--sound",
+                            "none"
+                        ]
+                    );
+                }
+                for args in &calls {
                     assert_eq!(
                         args,
                         &[
@@ -432,20 +462,7 @@ mod tests {
                         ]
                     );
                 }
-                if notified {
-                    assert_eq!(
-                        calls[opens],
-                        [
-                            "notification",
-                            "show",
-                            "Idle Inhibitor",
-                            "--body",
-                            FAILURE_BODY,
-                            "--sound",
-                            "none"
-                        ]
-                    );
-                }
+                calls.len()
             }
         }
         fn notify() -> String {
@@ -467,15 +484,29 @@ mod tests {
             transition_with(&fixture.bin, View::Settings, Duration::from_secs(1))
                 .await
                 .unwrap();
-            fixture.check_calls(View::Settings, 3, false);
+            assert_eq!(fixture.check_calls(View::Settings, false), 3);
         }
         #[tokio::test]
         async fn permanent_and_malformed_replies_stop_once_and_notify_once() {
-            for open in ["exit 0".to_owned(), "printf 'broken'; exit 0".into(), "printf '%s\\n' '{\"id\":\"cli:plugin\",\"error\":{\"code\":\"plugin_pane_not_found\",\"message\":\"private/path\"}}' >&2; exit 1".into(), format!("printf '%s\\n' '{OK}' >&2; exit 1")] {
+            const NOT_FOUND: &str = r#"{"id":"cli:plugin","error":{"code":"plugin_pane_not_found","message":"private/path"}}"#;
+            for open in [
+                "exit 0".to_owned(),
+                "printf 'broken'; exit 0".into(),
+                format!("printf '%s\\n' '{NOT_FOUND}' >&2; exit 1"),
+                format!("printf '%s\\n' '{OK}' >&2; exit 1"),
+            ] {
                 let fixture = Fixture::new(&open, &notify());
-                let error = transition_with(&fixture.bin, View::Diagnostics, Duration::from_secs(1)).await.unwrap_err().to_string();
-                assert!(!error.contains("private") && !error.contains("path"));
-                fixture.check_calls(View::Diagnostics, 1, true);
+                let _writers = fixture.hold_writers();
+                let error =
+                    transition_with(&fixture.bin, View::Diagnostics, Duration::from_secs(1))
+                        .await
+                        .unwrap_err()
+                        .to_string();
+                assert_eq!(
+                    error, "Popup transition failed; Herdr was notified",
+                    "{open}"
+                );
+                assert_eq!(fixture.check_calls(View::Diagnostics, true), 1, "{open}");
             }
         }
         #[tokio::test]
@@ -488,13 +519,8 @@ mod tests {
                     .is_err()
             );
             assert!(began.elapsed() < Duration::from_secs(1));
-            let attempts: usize = fs::read_to_string(fixture.dir.path().join("count"))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
+            let attempts = fixture.check_calls(View::Main, true);
             assert!(attempts > 1 && attempts < 10);
-            fixture.check_calls(View::Main, attempts, true);
         }
         #[tokio::test]
         async fn hung_cli_is_killed_and_reaped_before_one_notification() {
@@ -522,7 +548,7 @@ mod tests {
                 io::Error::last_os_error().raw_os_error(),
                 Some(libc::ECHILD)
             );
-            fixture.check_calls(View::Settings, 1, true);
+            assert_eq!(fixture.check_calls(View::Settings, true), 1);
         }
         #[tokio::test]
         async fn failed_or_hung_notification_is_not_retried_and_returns_failure() {
@@ -535,7 +561,7 @@ mod tests {
                     .to_string();
                 assert_eq!(error, "Popup transition and failure notification failed");
                 assert!(began.elapsed() < Duration::from_secs(2));
-                fixture.check_calls(View::Main, 1, true);
+                assert_eq!(fixture.check_calls(View::Main, true), 1);
             }
         }
     }
