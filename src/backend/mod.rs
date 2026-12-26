@@ -1,4 +1,4 @@
-use crate::{runtime::config::Config, status::Issue};
+use crate::status::Issue;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -54,10 +54,10 @@ impl Kind {
         }
     }
 }
-pub fn select(c: &Config, desktop: &str) -> Result<Kind, Issue> {
+pub fn select(linux_backend: &str, desktop: &str) -> Result<Kind, Issue> {
     #[cfg(target_os = "linux")]
     {
-        let selected = if c.linux.backend == "auto" {
+        let selected = if linux_backend == "auto" {
             let d = desktop.to_ascii_lowercase();
             let matches = [
                 (d.contains("hyprland"), "hypridle"),
@@ -77,7 +77,7 @@ pub fn select(c: &Config, desktop: &str) -> Result<Kind, Issue> {
             }
             names[0]
         } else {
-            &c.linux.backend
+            linux_backend
         };
         match selected {
             "hypridle" => Ok(Kind::Hypridle),
@@ -88,7 +88,7 @@ pub fn select(c: &Config, desktop: &str) -> Result<Kind, Issue> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (c, desktop);
+        let _ = (linux_backend, desktop);
         #[cfg(target_os = "macos")]
         return Ok(Kind::Macos);
         #[cfg(windows)]

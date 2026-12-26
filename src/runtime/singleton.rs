@@ -1,52 +1,15 @@
-use super::paths::Paths;
-use interprocess::local_socket::{ListenerOptions, tokio::Listener};
+use super::{ipc, paths::Paths};
+#[cfg(unix)]
+use crate::local::check_socket;
+use crate::local::{bind_private, private_dir};
+use interprocess::local_socket::tokio::{Listener, prelude::*};
 use std::{
     fs::{File, OpenOptions},
     path::Path,
 };
 
-pub fn private_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        match std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-        {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e),
-        }
-        let m = std::fs::symlink_metadata(path)?;
-        if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "unsafe application directory",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        std::fs::create_dir_all(path)?;
-        super::windows_security::protect_path(path)?;
-    }
-    Ok(())
-}
-#[cfg(unix)]
-pub fn check_socket(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let m = std::fs::symlink_metadata(path)?;
-    if !m.file_type().is_socket() || m.uid() != unsafe { libc::geteuid() } {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "unsafe socket owner/type",
-        ));
-    }
-    Ok(())
-}
 pub struct Owner {
-    pub listener: Listener,
+    listener: Listener,
     _lock: File,
     #[cfg(unix)]
     paths: Paths,
@@ -75,7 +38,7 @@ impl Owner {
             );
         }
         #[cfg(windows)]
-        super::windows_security::protect_path(&path)?;
+        crate::local::windows::protect_path(&path)?;
         match lock.try_lock() {
             Ok(()) => (),
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
@@ -92,35 +55,37 @@ impl Owner {
                 Err(e) => return Err(e.into()),
             }
         }
-        #[cfg(unix)]
-        let options = ListenerOptions::new()
-            .name(crate::herdr::transport::local_name(&paths.endpoint)?)
-            .reclaim_name(false);
-        #[cfg(windows)]
-        let options = {
-            use interprocess::local_socket::ToNsName;
-            use interprocess::os::windows::local_socket::ListenerOptionsExt;
-            ListenerOptions::new()
-                .name(
-                    paths
-                        .endpoint
-                        .as_str()
-                        .to_ns_name::<interprocess::local_socket::GenericNamespaced>()?,
-                )
-                .security_descriptor(super::windows_security::descriptor()?)
-        };
-        let listener = options.create_tokio()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&paths.endpoint, std::fs::Permissions::from_mode(0o600))?;
-        }
+        let listener = bind_private(&paths.endpoint)?;
         Ok(Some(Self {
             listener,
             _lock: lock,
             #[cfg(unix)]
             paths,
         }))
+    }
+
+    /// Accept only while this process owns the monitor socket. Slow or invalid
+    /// clients lose their connection, not the shared listener.
+    pub(crate) async fn serve(
+        &self,
+        tx: tokio::sync::mpsc::Sender<ipc::Incoming>,
+    ) -> std::io::Result<()> {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+        loop {
+            let stream = self.listener.accept().await?;
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                continue;
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    ipc::serve_request(stream, tx),
+                )
+                .await;
+            });
+        }
     }
 }
 impl Drop for Owner {
@@ -169,7 +134,7 @@ pub(crate) fn coordination_file(
     }
     #[cfg(windows)]
     if create {
-        super::windows_security::protect_path(&path)?;
+        crate::local::windows::protect_path(&path)?;
     }
     Ok(file)
 }

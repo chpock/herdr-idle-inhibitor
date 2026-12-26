@@ -2,6 +2,8 @@
 mod diagnostics;
 #[path = "support/tempdir.rs"]
 mod fixtures;
+#[path = "support/peer.rs"]
+mod peer;
 
 use diagnostics::Diagnostics;
 use herdr_idle_inhibitor::runtime::ipc::{self, Operation};
@@ -143,9 +145,10 @@ async fn stalled_ipc_captures_alive_process_fds_last_timeout_and_fixture_markers
         .into_owned();
     #[cfg(windows)]
     let endpoint = format!("diagnostic-stalled-{}", uuid::Uuid::new_v4());
-    let listener = ipc::test_listener(&endpoint).unwrap();
+    let listener = peer::listen(&endpoint);
     let peer = tokio::spawn(async move {
-        let _stream = listener.accept().await.unwrap();
+        let mut stream = listener.accept().await.unwrap();
+        let _: ipc::Request = peer::read(&mut stream).await.unwrap();
         std::future::pending::<()>().await;
     });
     let error = ipc::query(&endpoint, Operation::GetStatus { details: true })

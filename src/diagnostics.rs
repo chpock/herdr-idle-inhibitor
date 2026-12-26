@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 pub fn open_log(root: &Path) -> std::io::Result<File> {
-    crate::runtime::singleton::private_dir(root)?;
+    crate::local::private_dir(root)?;
     let path = root.join("monitor.log");
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::other("log symlink rejected"));

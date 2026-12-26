@@ -1,9 +1,8 @@
 use super::{
     ipc::{Operation, Reply, query},
     paths::Paths,
-    singleton::private_dir,
 };
-use crate::herdr::discovery::Registration;
+use crate::{herdr::discovery::Registration, local::private_dir};
 use std::{
     process::{Command, Stdio},
     time::Duration,

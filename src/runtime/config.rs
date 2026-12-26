@@ -55,27 +55,22 @@ impl Config {
         );
         anyhow::ensure!(self.additional_endpoints.len() <= 128, "too many endpoints");
         for e in &self.additional_endpoints {
-            validate_endpoint(e)?;
+            crate::herdr::discovery::validate_endpoint(e)?;
         }
         Ok(())
     }
 }
-pub fn validate_endpoint(e: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !e.contains('\0') && !e.contains("://"),
-        "endpoint must be local"
-    );
-    anyhow::ensure!(
-        std::path::Path::new(e).is_absolute(),
-        "endpoint must be an absolute local path"
-    );
-    #[cfg(windows)]
-    anyhow::ensure!(
-        !e.starts_with("\\\\") && !e.starts_with("//"),
-        "remote UNC endpoint rejected"
-    );
-    Ok(())
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsPatch {
+    pub release_delay_secs: Option<u64>,
+    pub linux_backend: Option<String>,
+    /// Accept an older popup's confirmation field as a no-op; new clients omit it.
+    #[serde(skip_serializing)]
+    pub hypridle_integration_confirmed: Option<bool>,
 }
+
 const CHECK_INTERVAL_MS: u64 = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,12 +96,23 @@ pub(crate) struct IoCounts {
     pub writes: u64,
 }
 
-pub struct ConfigStore {
-    pub path: PathBuf,
-    pub config: Config,
+/// The values used by the monitor, without cloning the configured endpoint
+/// list on every evaluation. A failed reload may leave valid settings in use.
+pub struct EffectiveSettings<'a> {
     pub valid: bool,
+    pub error: Option<&'a str>,
+    pub paused: bool,
     pub pause_persisted: bool,
-    pub error: Option<String>,
+    pub release_delay_secs: u64,
+    pub linux_backend: &'a str,
+}
+
+pub struct ConfigStore {
+    path: PathBuf,
+    config: Config,
+    valid: bool,
+    pause_persisted: bool,
+    error: Option<String>,
     disk: Option<Vec<u8>>,
     seen: Option<FileStamp>,
     retry_read: bool,
@@ -132,6 +138,36 @@ impl ConfigStore {
         let _ = s.refresh(false);
         s
     }
+
+    pub fn effective(&self) -> EffectiveSettings<'_> {
+        EffectiveSettings {
+            valid: self.valid,
+            error: self.error.as_deref(),
+            paused: self.config.paused,
+            pause_persisted: self.pause_persisted,
+            release_delay_secs: self.config.release_delay_secs,
+            linux_backend: &self.config.linux.backend,
+        }
+    }
+
+    /// Owned copy for detailed replies, including the original endpoint spellings.
+    pub fn snapshot(&self) -> Config {
+        self.config.clone()
+    }
+
+    pub(crate) fn unsaved_pause(&self) -> Option<bool> {
+        (!self.pause_persisted).then_some(self.config.paused)
+    }
+
+    pub(crate) fn additional_endpoints(&self) -> impl Iterator<Item = String> + '_ {
+        // Resolve each time: an alias can be retargeted without editing the config.
+        // Keep the configured address if its parent cannot currently be resolved.
+        self.config.additional_endpoints.iter().map(|endpoint| {
+            crate::herdr::discovery::normalize_endpoint(endpoint)
+                .unwrap_or_else(|_| endpoint.clone())
+        })
+    }
+
     /// Called only by the monitor's timer, never by a status query.
     pub fn poll(&mut self, now: u64) -> anyhow::Result<bool> {
         if now < self.check_due {
@@ -279,7 +315,19 @@ impl ConfigStore {
         self.retry_read = false;
         Ok(())
     }
-    pub fn apply(&mut self, c: Config) -> anyhow::Result<()> {
+
+    pub fn apply_settings(&mut self, patch: SettingsPatch) -> anyhow::Result<()> {
+        let mut next = self.config.clone();
+        if let Some(delay) = patch.release_delay_secs {
+            next.release_delay_secs = delay;
+        }
+        if let Some(backend) = patch.linux_backend {
+            next.linux.backend = backend;
+        }
+        self.apply(next)
+    }
+
+    fn apply(&mut self, c: Config) -> anyhow::Result<()> {
         let result: anyhow::Result<()> = (|| {
             anyhow::ensure!(
                 self.valid,

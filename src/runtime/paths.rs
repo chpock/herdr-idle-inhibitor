@@ -42,7 +42,7 @@ impl Paths {
         };
         #[cfg(windows)]
         let (config, state, runtime) = {
-            let base = super::windows_security::local_app_data()?.join("herdr-idle-inhibitor");
+            let base = local_app_data()?.join("herdr-idle-inhibitor");
             (
                 base.join("config.toml"),
                 base.join("logs"),
@@ -52,10 +52,7 @@ impl Paths {
         #[cfg(unix)]
         let endpoint = runtime.join("control.sock").to_string_lossy().into_owned();
         #[cfg(windows)]
-        let endpoint = format!(
-            "herdr-idle-inhibitor-{}",
-            super::windows_security::sid(None)?
-        );
+        let endpoint = format!("herdr-idle-inhibitor-{}", crate::local::windows::sid(None)?);
         let config = std::env::var_os("HERDR_IDLE_INHIBITOR_CONFIG")
             .map(PathBuf::from)
             .unwrap_or(config);
@@ -73,4 +70,26 @@ impl Paths {
             endpoint,
         })
     }
+}
+
+#[cfg(windows)]
+fn local_app_data() -> std::io::Result<PathBuf> {
+    use std::{io, ptr};
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
+    };
+
+    // The shell allocates a wide string on success. Copy it before freeing it.
+    let mut text = ptr::null_mut();
+    let result =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, ptr::null_mut(), &mut text) };
+    if result < 0 {
+        return Err(io::Error::other("LocalAppData unavailable"));
+    }
+    let path = PathBuf::from(unsafe { widestring::U16CStr::from_ptr_str(text) }.to_os_string());
+    unsafe {
+        CoTaskMemFree(text.cast());
+    }
+    Ok(path)
 }

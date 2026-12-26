@@ -379,8 +379,8 @@ mod tests {
             .await
             .unwrap();
         // First-run defaults must allow idle inhibition without listener confirmation.
-        let kind =
-            super::super::select(&crate::runtime::config::Config::default(), "Hyprland").unwrap();
+        let defaults = crate::runtime::config::Config::default();
+        let kind = super::super::select(&defaults.linux.backend, "Hyprland").unwrap();
         let mut r = Resource::acquire_on(&kind, bus.connect().await)
             .await
             .unwrap();

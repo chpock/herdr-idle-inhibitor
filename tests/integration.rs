@@ -1,9 +1,11 @@
 #[path = "support/tempdir.rs"]
 mod fixtures;
+#[path = "support/peer.rs"]
+mod peer;
 
 use herdr_idle_inhibitor::{
     backend::{Kind, OwnedRequest, PowerBackend},
-    herdr::{discovery::Registration, transport::read_frame},
+    herdr::discovery::Registration,
     runtime::{
         ipc::{self, Operation},
         paths::Paths,
@@ -18,11 +20,19 @@ use std::{
     },
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
-#[derive(Clone)]
+use tokio::{io::AsyncWriteExt, sync::Notify};
+
+#[derive(Default)]
+struct ReleaseGate {
+    started: Notify,
+    finish: Notify,
+}
+
+#[derive(Clone, Default)]
 struct Fake {
     acquires: Arc<AtomicUsize>,
     releases: Arc<AtomicUsize>,
+    release_gate: Option<Arc<ReleaseGate>>,
 }
 struct Held(Fake);
 #[async_trait::async_trait]
@@ -38,6 +48,10 @@ impl OwnedRequest for Held {
         Ok("accepted".into())
     }
     async fn release(&mut self) -> anyhow::Result<()> {
+        if let Some(gate) = &self.0.release_gate {
+            gate.started.notify_one();
+            gate.finish.notified().await;
+        }
         self.0.releases.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -50,7 +64,7 @@ async fn fake_server(
     registry: Arc<AtomicUsize>,
     capture: Option<Arc<serde_json::Value>>,
 ) {
-    let listener = ipc::test_listener(&endpoint).unwrap();
+    let listener = peer::listen(&endpoint);
     loop {
         let Ok(mut s) = listener.accept().await else {
             break;
@@ -63,13 +77,9 @@ async fn fake_server(
             capture.clone(),
         );
         tokio::spawn(async move {
-            let Some(frame) = read_frame(&mut tokio::io::BufReader::new(&mut s), 1024 * 1024)
-                .await
-                .unwrap()
-            else {
+            let Some(q) = peer::read::<serde_json::Value>(&mut s).await else {
                 return;
             };
-            let q: serde_json::Value = serde_json::from_slice(&frame).unwrap();
             let result = match q["method"].as_str().unwrap() {
                 "ping" => serde_json::json!({"type":"pong","version":"0.9.3"}),
                 "plugin.list" => {
@@ -164,10 +174,7 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
         registry_b.clone(),
         None,
     ));
-    let fake = Fake {
-        acquires: Arc::new(AtomicUsize::new(0)),
-        releases: Arc::new(AtomicUsize::new(0)),
-    };
+    let fake = Fake::default();
     let paths = Paths {
         config: dir.path().join("config.toml"),
         state: dir.path().join("logs"),
@@ -214,11 +221,10 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
     for confirmation in [true, false] {
         // Send raw old-client JSON: the new SettingsPatch serializer omits this key.
         let reply = tokio::time::timeout(Duration::from_secs(2), async {
-            let name = herdr_idle_inhibitor::herdr::transport::local_name(&paths.endpoint).unwrap();
+            let name = peer::name(&paths.endpoint);
             let mut stream = interprocess::local_socket::tokio::Stream::connect(name)
                 .await
                 .unwrap();
-            herdr_idle_inhibitor::herdr::transport::check_peer(&stream).unwrap();
             let request_id = format!("legacy-confirmation-{confirmation}");
             let mut frame = serde_json::to_vec(&serde_json::json!({
                 "protocol_version": 1,
@@ -231,11 +237,7 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
             .unwrap();
             frame.push(b'\n');
             stream.write_all(&frame).await.unwrap();
-            let bytes = read_frame(&mut tokio::io::BufReader::new(stream), 1024 * 1024)
-                .await
-                .unwrap()
-                .unwrap();
-            let reply: ipc::Reply = serde_json::from_slice(&bytes).unwrap();
+            let reply: ipc::Reply = peer::read(&mut stream).await.unwrap();
             assert_eq!(reply.protocol_version, 1);
             assert_eq!(reply.request_id, request_id);
             reply
@@ -417,10 +419,7 @@ async fn minimized_live_capture_replays_through_controller_and_private_status() 
         Default::default(),
         Some(captured),
     ));
-    let fake = Fake {
-        acquires: Default::default(),
-        releases: Default::default(),
-    };
+    let fake = Fake::default();
     let paths = Paths {
         config: dir.path().join("config.toml"),
         state: dir.path().join("logs"),
@@ -569,6 +568,57 @@ async fn minimized_live_capture_replays_through_controller_and_private_status() 
     server.abort();
 }
 
+#[tokio::test]
+async fn handoff_preserves_unsaved_pause_and_update_identity_without_rewriting_config() {
+    use herdr_idle_inhibitor::runtime::update::Handoff;
+    let dir = fixtures::tempdir();
+    let paths = Paths {
+        config: dir.path().join("config.toml"),
+        state: dir.path().join("logs"),
+        runtime: dir.path().join("runtime"),
+        endpoint: dir
+            .path()
+            .join("control.sock")
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let original = "paused = false\n";
+    std::fs::write(&paths.config, original).unwrap();
+    let source = dir.path().join("installed");
+    std::fs::write(&source, b"installed image").unwrap();
+    let rejected = std::collections::BTreeSet::from(["ab".repeat(32)]);
+    let boot = Handoff {
+        paths: paths.clone(),
+        registrations: vec![],
+        legacy_endpoints: vec![],
+        effective_pause: Some(true),
+        source: Some(source.clone()),
+        rejected_updates: rejected.clone(),
+    };
+    let owner = tokio::spawn(herdr_idle_inhibitor::controller::serve_with_handoff(
+        boot,
+        Box::new(Fake::default()),
+    ));
+    let status = wait_status(&paths.endpoint, |_| true).await;
+    assert_eq!(status["control"]["paused"], true);
+    assert_eq!(status["control"]["pause_persisted"], false);
+
+    // The next replacement must inherit live state even if the file still says otherwise.
+    let reply = ipc::query(&paths.endpoint, Operation::PrepareUpgrade)
+        .await
+        .unwrap();
+    let info = reply.details.unwrap().runtime.unwrap();
+    assert_eq!(info.effective_pause, Some(true));
+    assert_eq!(info.source, source);
+    assert_eq!(info.rejected_updates, rejected);
+    tokio::time::timeout(Duration::from_secs(4), owner)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(paths.config).unwrap(), original);
+}
+
 /// The handoff transfers registration context, never cached agent observations.
 #[tokio::test]
 async fn upgrade_releases_before_unlock_and_replays_all_roots_without_changing_settings() {
@@ -650,13 +700,14 @@ async fn upgrade_releases_before_unlock_and_replays_all_roots_without_changing_s
     config.linux.backend = "hypridle".into();
     std::fs::write(&paths.config, toml::to_string(&config).unwrap()).unwrap();
     let original = std::fs::read(&paths.config).unwrap();
-    let fake = Fake {
-        acquires: Arc::new(AtomicUsize::new(0)),
-        releases: Arc::new(AtomicUsize::new(0)),
-    };
+    let fake = Fake::default();
+    let gate = Arc::new(ReleaseGate::default());
     let old = tokio::spawn(herdr_idle_inhibitor::controller::serve_with(
         paths.clone(),
-        Box::new(fake.clone()),
+        Box::new(Fake {
+            release_gate: Some(gate.clone()),
+            ..fake.clone()
+        }),
     ));
     wait_status(&paths.endpoint, |_| true).await;
     for registration in registrations.clone() {
@@ -676,10 +727,25 @@ async fn upgrade_releases_before_unlock_and_replays_all_roots_without_changing_s
     // Discovery for the non-installing root is no longer available, but its
     // previously discovered socket still responds and needs a fresh snapshot.
     std::fs::remove_file(&registrations[0].env["HERDR_CONFIG_PATH"]).unwrap();
-    let reply = ipc::query(&paths.endpoint, Operation::PrepareUpgrade)
-        .await
-        .unwrap();
-    let info = reply.details.unwrap().runtime.unwrap();
+    // A replacement must not be able to claim ownership while the previous
+    // native request is still being released, regardless of reply timing.
+    let check_ownership = async {
+        tokio::time::timeout(Duration::from_secs(4), gate.started.notified())
+            .await
+            .expect("native release did not start");
+        assert!(
+            herdr_idle_inhibitor::runtime::singleton::Owner::claim(paths.clone())
+                .unwrap()
+                .is_none(),
+            "another monitor claimed ownership during native release"
+        );
+        gate.finish.notify_one();
+    };
+    let (reply, ()) = tokio::join!(
+        ipc::query(&paths.endpoint, Operation::PrepareUpgrade),
+        check_ownership
+    );
+    let info = reply.unwrap().details.unwrap().runtime.unwrap();
     assert_eq!(info.registrations.len(), 3);
     assert!(info.registrations.iter().any(|r| r.endpoint == discovered));
     tokio::time::timeout(Duration::from_secs(4), old)

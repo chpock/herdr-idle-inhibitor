@@ -177,9 +177,10 @@ These scripts neither install the plugin nor publish a release. They produce uns
 
 | Location | Responsibility |
 | --- | --- |
-| `src/herdr/` | Herdr registration, discovery, protocol validation and local transport |
+| `src/herdr/` | Herdr registration, session discovery, installation lookup and agent snapshots |
+| `src/local/` | Private directories, local connections, peer identity and bounded framing |
 | `src/model.rs`, `src/policy.rs` | Observation and deterministic sleep-request policy |
-| `src/controller.rs` | Shared monitoring, scheduling, configuration operations and native-request lifecycle |
+| `src/controller/` | Shared monitoring, scheduling and native-request lifecycle |
 | `src/backend/` | Idle-only Linux, macOS and Windows mechanisms |
 | `src/runtime/` | Paths, singleton ownership, private IPC, configuration and automatic updates |
 | `src/ui.rs` | Status/settings popup |

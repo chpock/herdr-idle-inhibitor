@@ -1,3 +1,7 @@
 pub mod discovery;
 pub mod protocol;
-pub mod transport;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod transport_tests;

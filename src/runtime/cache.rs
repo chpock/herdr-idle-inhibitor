@@ -1,5 +1,5 @@
 //! Immutable executable copies keep long-lived processes out of Herdr's checkout.
-use super::singleton::private_dir;
+use crate::local::private_dir;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -64,7 +64,7 @@ pub fn stage(source: &Path, state: &Path) -> anyhow::Result<Binary> {
             .set_permissions(std::fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(windows)]
-    super::windows_security::protect_path(copy.path())?;
+    crate::local::windows::protect_path(copy.path())?;
     match copy.persist_noclobber(&path) {
         Ok(_) => (),
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => (),

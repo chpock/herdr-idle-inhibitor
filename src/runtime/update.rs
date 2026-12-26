@@ -1,6 +1,6 @@
 //! Update publication is distinct from monitor activation: no saved Pause changes.
 use super::cache::{Binary, Stamp, fingerprint};
-use crate::herdr::protocol::Plugin;
+use crate::herdr::protocol::{Plugin, endpoint_plugin, installed_plugin};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -113,19 +113,6 @@ impl SourceTracker {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct RuntimeInfo {
-    pub paths: super::paths::Paths,
-    pub executable: PathBuf,
-    pub source: PathBuf,
-    pub digest: String,
-    pub registrations: Vec<crate::herdr::discovery::Registration>,
-    pub legacy_endpoints: Vec<String>,
-    pub effective_pause: Option<bool>,
-    #[serde(default)]
-    pub rejected_updates: BTreeSet<String>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Handoff {
     pub paths: super::paths::Paths,
@@ -161,7 +148,7 @@ impl Handoff {
             r.validate()?;
         }
         for e in &self.legacy_endpoints {
-            crate::runtime::config::validate_endpoint(e)?;
+            crate::herdr::discovery::validate_endpoint(e)?;
         }
         Ok(())
     }
@@ -218,13 +205,13 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> anyhow::Result<()> 
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("private file parent missing"))?;
-    super::singleton::private_dir(parent)?;
+    crate::local::private_dir(parent)?;
     let bytes = serde_json::to_vec(value)?;
     anyhow::ensure!(bytes.len() <= 1024 * 1024, "handoff is too large");
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(&bytes)?;
     #[cfg(windows)]
-    super::windows_security::protect_path(file.path())?;
+    crate::local::windows::protect_path(file.path())?;
     file.persist(path)?;
     Ok(())
 }
@@ -364,7 +351,7 @@ fn detached(
     context: Option<&crate::herdr::discovery::Registration>,
 ) -> anyhow::Result<std::process::Child> {
     use std::process::{Command, Stdio};
-    super::singleton::private_dir(&paths.state)?;
+    crate::local::private_dir(&paths.state)?;
     let log = crate::diagnostics::open_log(&paths.state)?;
     let mut command = Command::new(binary);
     command
@@ -427,28 +414,6 @@ pub fn launch(plan: &Plan, helper: &Path) -> anyhow::Result<Ticket> {
         plan.handoff.as_ref().and_then(|h| h.registrations.first()),
     )?;
     Ok(Ticket { child, directory })
-}
-
-async fn installed_plugin(
-    base: &crate::herdr::discovery::Registration,
-) -> anyhow::Result<Option<Plugin>> {
-    let bytes = crate::herdr::discovery::bounded_command(
-        &base.herdr_bin,
-        &[
-            "plugin",
-            "list",
-            "--plugin",
-            crate::herdr::discovery::PLUGIN_ID,
-            "--json",
-        ],
-        &base.env,
-    )
-    .await?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let plugins: Vec<Plugin> = serde_json::from_value(value["result"]["plugins"].clone())?;
-    Ok(plugins
-        .into_iter()
-        .find(|p| p.plugin_id == crate::herdr::discovery::PLUGIN_ID))
 }
 
 async fn probe(binary: &Path) -> anyhow::Result<bool> {
@@ -536,44 +501,6 @@ pub async fn prepare() -> anyhow::Result<()> {
         commit,
     )
     .await
-}
-
-async fn api(endpoint: &str, method: &str) -> anyhow::Result<serde_json::Value> {
-    let id = uuid::Uuid::new_v4().to_string();
-    let bytes = crate::herdr::transport::call(
-        endpoint,
-        &id,
-        method,
-        serde_json::json!({"plugin_id":crate::herdr::discovery::PLUGIN_ID}),
-    )
-    .await?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    anyhow::ensure!(
-        value["id"] == id && value.get("error").is_none(),
-        "Herdr rejected update coordination"
-    );
-    Ok(value)
-}
-async fn endpoint_plugin(endpoint: &str) -> anyhow::Result<Option<Plugin>> {
-    let value = api(endpoint, "plugin.list").await?;
-    let plugins: Vec<Plugin> = serde_json::from_value(value["result"]["plugins"].clone())?;
-    Ok(plugins
-        .into_iter()
-        .find(|p| p.plugin_id == crate::herdr::discovery::PLUGIN_ID))
-}
-async fn root_registrations(
-    base: &crate::herdr::discovery::Registration,
-) -> anyhow::Result<Vec<crate::herdr::discovery::Registration>> {
-    Ok(crate::herdr::discovery::discover(base)
-        .await?
-        .into_iter()
-        .filter(|s| s.running)
-        .map(|s| {
-            let mut registration = base.clone();
-            registration.endpoint = s.socket_path;
-            registration
-        })
-        .collect())
 }
 
 async fn spawn_monitor(image: &Binary, boot: &Handoff, directory: &Path) -> anyhow::Result<()> {
@@ -709,7 +636,7 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
         {
         let (tx, mut incoming) = tokio::sync::mpsc::channel(16);
         let listener = async {
-            if let Some(owner) = &owner { let _ = ipc::listen(&owner.listener, tx).await; }
+            if let Some(owner) = &owner { let _ = owner.serve(tx).await; }
             else { std::future::pending::<()>().await; }
         };
         tokio::pin!(listener);
@@ -773,7 +700,7 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
         drop(owner);
         // Add the install caller's root (including first installation) without
         // dropping registrations belonging to other configuration directories.
-        for registration in if plan.direct { vec![] } else { root_registrations(&plan.base).await? } {
+        for registration in if plan.direct { vec![] } else { plan.base.running_registrations().await? } {
             if !boot.registrations.contains(&registration) { boot.registrations.push(registration); }
         }
         collect_queued(&plan.paths, &mut boot.registrations)?;

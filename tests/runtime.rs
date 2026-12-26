@@ -1,5 +1,7 @@
 #[path = "support/tempdir.rs"]
 mod fixtures;
+#[path = "support/peer.rs"]
+mod peer;
 
 use herdr_idle_inhibitor::runtime::{
     ipc::{self, Operation},
@@ -74,10 +76,10 @@ async fn malformed_and_empty_responses_are_not_empty_work() {
             .join(format!("{}.sock", uuid::Uuid::new_v4()))
             .to_string_lossy()
             .into_owned();
-        let listener = ipc::test_listener(&endpoint).unwrap();
+        let listener = peer::listen(&endpoint);
         tokio::spawn(async move {
             let mut s = listener.accept().await.unwrap();
-            let _ = herdr_idle_inhibitor::herdr::transport::read_frame(&mut s, 1024 * 1024).await;
+            let _: ipc::Request = peer::read(&mut s).await.unwrap();
             s.write_all(data).await.unwrap();
         });
         assert_eq!(

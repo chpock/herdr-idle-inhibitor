@@ -55,7 +55,7 @@ listener {
 
 While a locally observed Herdr agent is working:
 
-- Inspect `status --json` (or the popup when available) for `working` evidence, desired inhibition, resource ownership, and native request state. `accepted` is not proof of every desktop configuration.
+- Inspect `status --json` (or the Diagnostics window when available) for `working` evidence, desired inhibition, resource ownership, and native request state. `accepted` is not proof of every desktop configuration.
 - `systemd-inhibit --list` should show application `herdr-idle-inhibitor`, a fixed non-sensitive reason, and **idle / block**, not a strong sleep lock.
 - After the optional listener changes, display-off and session locking should follow those listeners even while the idle request is held. Idle suspend should still honor the request.
 - Pause should remove this application's request without erasing working-agent observations. Resume should restore it only with current positive evidence.

@@ -32,6 +32,10 @@ enum Commands {
     Open,
     #[command(name = "_ui", hide = true)]
     Ui,
+    #[command(name = "_popup_transition", hide = true)]
+    PopupTransition {
+        target: herdr_idle_inhibitor::ui::View,
+    },
     #[command(name = "_prepare_update", hide = true)]
     PrepareUpdate,
     #[command(name = "_upgrade_worker", hide = true)]
@@ -86,6 +90,9 @@ async fn main() -> ExitCode {
         }
         Commands::Open => open().await,
         Commands::Ui => herdr_idle_inhibitor::ui::run().await,
+        Commands::PopupTransition { target } => {
+            herdr_idle_inhibitor::ui::popup::transition(target).await
+        }
         Commands::PrepareUpdate => herdr_idle_inhibitor::runtime::update::prepare().await,
         Commands::UpgradeWorker { plan } => {
             herdr_idle_inhibitor::runtime::update::worker(&plan).await
@@ -120,14 +127,8 @@ async fn main() -> ExitCode {
     }
 }
 async fn open() -> anyhow::Result<()> {
-    let bin = std::env::var_os("HERDR_BIN_PATH")
-        .ok_or_else(|| anyhow::anyhow!("HERDR_BIN_PATH is missing; invoke show through Herdr"))?;
-    let bin = Path::new(&bin);
-    anyhow::ensure!(
-        bin.is_absolute() && bin.is_file(),
-        "Herdr binary must exist at an absolute path"
-    );
-    let status = popup_command(bin)
+    let bin = herdr_idle_inhibitor::ui::popup::herdr_binary()?;
+    let status = popup_command(&bin)
         .status()
         .await
         .map_err(|error| anyhow::anyhow!("Cannot execute Herdr popup command: {error}"))?;
@@ -139,17 +140,7 @@ async fn open() -> anyhow::Result<()> {
 }
 
 fn popup_command(herdr_bin: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(herdr_bin);
-    command.args([
-        "plugin",
-        "pane",
-        "open",
-        "--plugin",
-        herdr_idle_inhibitor::herdr::discovery::PLUGIN_ID,
-        "--entrypoint",
-        "status",
-    ]);
-    command
+    herdr_idle_inhibitor::ui::popup::open_command(herdr_bin, herdr_idle_inhibitor::ui::View::Main)
 }
 
 #[cfg(test)]
@@ -216,5 +207,22 @@ mod tests {
             action["command"].as_array().unwrap()[1].as_str(),
             Some("_open")
         );
+    }
+}
+
+#[cfg(test)]
+mod popup_manifest_tests {
+    #[test]
+    fn dedicated_popups_have_owner_approved_dimensions_and_same_binary() {
+        let manifest: toml::Value = toml::from_str(include_str!("../herdr-plugin.toml")).unwrap();
+        let panes = manifest["panes"].as_array().unwrap();
+        assert_eq!(panes.len(), 3);
+        for (id, height) in [("status", 12), ("settings", 14), ("diagnostics", 22)] {
+            let pane = panes.iter().find(|p| p["id"].as_str() == Some(id)).unwrap();
+            assert_eq!(pane["width"].as_integer(), Some(76));
+            assert_eq!(pane["height"].as_integer(), Some(height));
+            assert_eq!(pane["placement"].as_str(), Some("popup"));
+            assert_eq!(pane["command"][1].as_str(), Some("_ui"));
+        }
     }
 }

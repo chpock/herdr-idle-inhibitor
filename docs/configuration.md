@@ -72,10 +72,10 @@ These are illustrative paths, not defaults. URLs, NULs and Windows remote UNC pa
 
 ## Editing and persistence
 
-- Popup settings take effect through acknowledged operations on the shared monitor.
+- Open the separate **Settings** window from Main with `s`. Left / Right adjusts the delay or Linux method and saves immediately through acknowledged operations on the shared monitor. Displayed values are effective settings read back from the monitor, not predictions. `Esc` returns to Main; `q` or Ctrl+C closes without returning.
 - Manual edits load automatically. Every two seconds, the running monitor checks the file's modification time and size; unchanged files are not reread or reparsed. No popup, Herdr event or restart is needed.
 - Saving through a temporary file and renaming it over `config.toml` is supported. The application records its own saves so they do not trigger a redundant reload.
-- Invalid edits keep the last valid runtime settings and report the error in Details / JSON diagnostics. The invalid file is not overwritten or repeatedly parsed; correct and save it to retry. With an invalid startup file, new acquisition stays disabled until the file is corrected.
+- Invalid edits keep the last valid runtime settings and show a persistent popup warning with the full error in Diagnostics / JSON diagnostics. The invalid file is not overwritten or repeatedly parsed; correct and save it to retry. With an invalid startup file, new acquisition stays disabled until the file is corrected.
 - If the file disappears, it is recreated with the current runtime settings rather than resetting preferences. Filesystem access/creation failures are reported and retried at the same two-second interval.
 - If an external edit has not loaded yet, a popup save is rejected rather than silently overwriting it. Wait for automatic loading before retrying. Fix invalid edits first.
 - Pause applies in memory even if saving fails, with **PAUSE NOT SAVED** visible. Automatic loading does not undo that unsaved Pause. Use Resume to save an unpaused state, or save `paused = true` to persist the live Pause; recreating a deleted file also preserves and saves it.
@@ -86,11 +86,11 @@ The application replaces configuration through a temporary file in the same dire
 
 ## Popup appearance
 
-The popup background follows Herdr 0.9.3: `[theme.custom] panel_bg` takes precedence over the background of `[theme] name` (Catppuccin by default). Only this background is inherited; text and highlight colors remain the plugin's own. The entire popup interior, including blank space, uses that background.
+All three popup windows inherit their background from Herdr 0.9.3: `[theme.custom] panel_bg` takes precedence over the background of `[theme] name` (Catppuccin by default). Only this background is inherited; text and highlight colors remain the plugin's own. The entire popup interior, including blank space, uses that background.
 
-The UI reads Herdr's configuration once when opened, honoring `HERDR_CONFIG_PATH` or Herdr's standard configuration location. It never writes that file or watches it. Reopen the popup after changing the Herdr theme. Missing configuration uses Herdr's default background. Read errors, invalid TOML syntax or wrong field types show a notice and use terminal defaults. Unknown theme names and invalid custom colors use Herdr's own fallbacks (Catppuccin and cyan, respectively), also with a notice.
+Each window reads Herdr's configuration once when opened, honoring `HERDR_CONFIG_PATH` or Herdr's standard configuration location. It never writes that file or watches it. Reopen the popup after changing the Herdr theme. Missing configuration uses Herdr's default background. Read errors, invalid TOML syntax or wrong field types show an appearance-only note in Diagnostics and use terminal defaults. Unknown theme names and invalid custom colors use Herdr's own fallbacks (Catppuccin and cyan, respectively), also with a note in Diagnostics.
 
-Herdr's `auto_switch` does not expose the active client palette to plugins. With it enabled, the popup uses the manually named theme and shared `panel_bg` override, shows a warning, and may not match the active light/dark variant. Appearance-specific overrides are not applied. There is no separate plugin theme setting.
+Herdr's `auto_switch` does not expose the active client palette to plugins. With it enabled, the popup uses the manually named theme and shared `panel_bg` override, shows an appearance-only note in Diagnostics, and may not match the active light/dark variant. Appearance-specific overrides are not applied. There is no separate plugin theme setting.
 
 ## Path overrides
 

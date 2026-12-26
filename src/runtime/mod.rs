@@ -7,5 +7,3 @@ pub mod singleton;
 pub mod update;
 #[cfg(windows)]
 mod update_windows;
-#[cfg(windows)]
-pub mod windows_security;

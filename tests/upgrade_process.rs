@@ -5,6 +5,8 @@
 mod diagnostics;
 #[path = "support/tempdir.rs"]
 mod fixtures;
+#[path = "support/peer.rs"]
+mod peer;
 use diagnostics::Diagnostics;
 use herdr_idle_inhibitor::{
     herdr::discovery::Registration,
@@ -139,6 +141,9 @@ async fn gate_released(diagnostics: &mut Diagnostics, paths: &Paths, timeout: Du
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_extra_endpoints(0).await
+    }
+    async fn with_extra_endpoints(count: usize) -> Self {
         let mut dir = Diagnostics::new(fixtures::tempdir(), None);
         let root = dir.path().join("installed");
         let executable = cache::installed(&root);
@@ -195,7 +200,7 @@ impl Fixture {
         let session = dir.path().join("herdr.sock").to_string_lossy().into_owned();
         let sessions = dir.path().join("sessions.json");
         std::fs::write(&sessions, serde_json::json!({"sessions":[{"name":"default","running":true,"socket_path":session}]}).to_string()).unwrap();
-        let registration = Registration {
+        let mut registration = Registration {
             endpoint: session.clone(),
             herdr_bin: herdr,
             plugin_root: root.clone(),
@@ -206,12 +211,19 @@ impl Fixture {
             desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
             bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
         };
+        if count > 0 {
+            // Each endpoint carries the same root environment in the handoff.
+            // Enlarge that field without creating hundreds of discovery jobs.
+            registration
+                .env
+                .insert("XDG_STATE_HOME".into(), "/state".repeat(512));
+        }
         let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":root,"source":{"kind":"github","resolved_commit":"old-commit"}});
         private_json(
             &PathBuf::from(format!("{}.plugins", sessions.display())),
             &serde_json::json!({"result":{"plugins":[plugin.clone()]}}),
         );
-        let listener = ipc::test_listener(&session).unwrap();
+        let listener = peer::listen(&session);
         let snapshots = Arc::new(AtomicUsize::new(0));
         let counter = snapshots.clone();
         let server = tokio::spawn(async move {
@@ -222,14 +234,7 @@ impl Fixture {
                 let plugin = plugin.clone();
                 let counter = counter.clone();
                 tokio::spawn(async move {
-                    let frame = herdr_idle_inhibitor::herdr::transport::read_frame(
-                        &mut stream,
-                        1024 * 1024,
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap();
-                    let request: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+                    let request: serde_json::Value = peer::read(&mut stream).await.unwrap();
                     let id = request["id"].clone();
                     let value = match request["method"].as_str().unwrap() {
                         "plugin.list" => {
@@ -260,7 +265,7 @@ impl Fixture {
                 });
             }
         });
-        let boot = Handoff {
+        let mut boot = Handoff {
             paths: paths.clone(),
             registrations: vec![registration.clone()],
             legacy_endpoints: vec![],
@@ -268,6 +273,13 @@ impl Fixture {
             source: Some(executable),
             rejected_updates: Default::default(),
         };
+        for i in 0..count {
+            let path = dir.path().join(format!("extra-{i}.sock"));
+            boot.registrations.push(Registration {
+                endpoint: path.to_string_lossy().into_owned(),
+                ..registration.clone()
+            });
+        }
         let boot_path = dir.path().join("boot.json");
         private_json(&boot_path, &boot);
         dir.spawn(
@@ -292,6 +304,22 @@ impl Fixture {
             snapshots,
             server,
         }
+    }
+    async fn monitor_exit(&mut self) -> std::process::ExitStatus {
+        self._dir.record(
+            "wait",
+            serde_json::json!({"kind":"monitor exit", "deadline_seconds":5}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(status) = self._dir.children_mut()[0].try_wait().unwrap() {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("monitor did not exit after PrepareUpgrade")
     }
     fn plan(&self, timeout_ms: u64) -> Plan {
         Plan {
@@ -344,6 +372,45 @@ impl Fixture {
             &serde_json::json!({"result":{"plugins":[{"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":self.root,"source":{"kind":"github","resolved_commit":commit}}]}}),
         );
     }
+}
+
+#[tokio::test]
+async fn prepare_upgrade_delivers_the_complete_handoff_before_process_exit() {
+    // Exceed a typical Linux socket buffer but stay well within the 1 MiB
+    // IPC limit so the writer must yield while the updater drains the socket.
+    let mut fixture = Fixture::with_extra_endpoints(128).await;
+    let reply = ipc::query(&fixture.paths.endpoint, Operation::PrepareUpgrade)
+        .await
+        .expect("monitor exited without delivering its handoff");
+    assert!(reply.error.is_none());
+    let runtime = reply.details.unwrap().runtime.unwrap();
+    assert_eq!(runtime.registrations.len(), 129);
+    assert!(runtime.registrations.contains(&fixture.registration));
+    assert_eq!(runtime.digest, fixture.old.digest);
+    assert!(fixture.monitor_exit().await.success());
+}
+
+#[tokio::test]
+async fn prepare_upgrade_reports_a_failed_write_when_the_client_cannot_receive() {
+    let mut fixture = Fixture::new().await;
+    // Close only the read side before sending the request. The monitor still
+    // receives the whole request but cannot successfully write the reply.
+    let socket = tokio::net::UnixStream::connect(&fixture.paths.endpoint)
+        .await
+        .unwrap()
+        .into_std()
+        .unwrap();
+    socket.shutdown(std::net::Shutdown::Read).unwrap();
+    let mut client = tokio::net::UnixStream::from_std(socket).unwrap();
+    let request = ipc::Request {
+        protocol_version: 1,
+        request_id: "disconnected".into(),
+        operation: Operation::PrepareUpgrade,
+    };
+    let mut frame = serde_json::to_vec(&request).unwrap();
+    frame.push(b'\n');
+    client.write_all(&frame).await.unwrap();
+    assert_eq!(fixture.monitor_exit().await.code(), Some(1));
 }
 
 #[tokio::test]
@@ -864,14 +931,10 @@ async fn shutdown_timeout_diagnostics_replace_startup_context_and_keep_fresh_rep
         "status.last_reply",
         serde_json::json!({"stale_startup":true}),
     );
-    let listener = ipc::test_listener(&endpoint).unwrap();
+    let listener = peer::listen(&endpoint);
     let peer = tokio::spawn(async move {
         let mut stream = listener.accept().await.unwrap();
-        let frame = herdr_idle_inhibitor::herdr::transport::read_frame(&mut stream, 1024 * 1024)
-            .await
-            .unwrap()
-            .unwrap();
-        let request: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        let request: serde_json::Value = peer::read(&mut stream).await.unwrap();
         let status = herdr_idle_inhibitor::status::Status::unavailable(
             "fixture_reply",
             "fresh shutdown-loop reply",
@@ -987,14 +1050,10 @@ async fn monitor_without_handover_metadata_is_rejected_without_changing_registra
         Duration::from_secs(5),
     )
     .await;
-    let listener = ipc::test_listener(&fixture.paths.endpoint).unwrap();
+    let listener = peer::listen(&fixture.paths.endpoint);
     let peer = tokio::spawn(async move {
         let mut stream = listener.accept().await.unwrap();
-        let frame = herdr_idle_inhibitor::herdr::transport::read_frame(&mut stream, 1024 * 1024)
-            .await
-            .unwrap()
-            .unwrap();
-        let request: ipc::Request = serde_json::from_slice(&frame).unwrap();
+        let request: ipc::Request = peer::read(&mut stream).await.unwrap();
         assert!(matches!(
             request.operation,
             Operation::GetStatus { details: true }

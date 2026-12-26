@@ -44,7 +44,10 @@ fn hypridle_does_not_require_listener_setup_confirmation() {
             }
             let config = Config::parse(&text).unwrap();
             assert!(
-                matches!(select(&config, "Hyprland"), Ok(Kind::Hypridle)),
+                matches!(
+                    select(&config.linux.backend, "Hyprland"),
+                    Ok(Kind::Hypridle)
+                ),
                 "backend={backend}, legacy_confirmation={legacy_confirmation:?}"
             );
         }

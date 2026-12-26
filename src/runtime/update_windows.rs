@@ -43,7 +43,7 @@ fn clients(images: &[PathBuf]) -> anyhow::Result<Vec<Handle>> {
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) };
-    let own_sid = super::windows_security::sid(None)?;
+    let own_sid = crate::local::windows::sid(None)?;
     let mut matching = vec![];
     while more != 0 {
         if entry.th32ProcessID != std::process::id() {
@@ -64,7 +64,7 @@ fn clients(images: &[PathBuf]) -> anyhow::Result<Vec<Handle>> {
                 {
                     let path = PathBuf::from(String::from_utf16_lossy(&path[..length as usize]));
                     if images.iter().any(|image| equivalent(image, &path))
-                        && super::windows_security::sid(Some(entry.th32ProcessID))
+                        && crate::local::windows::sid(Some(entry.th32ProcessID))
                             .is_ok_and(|sid| sid == own_sid)
                     {
                         // Keep the validated process handle, not a PID to reopen later.

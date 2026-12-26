@@ -1,16 +1,13 @@
+pub use super::config::SettingsPatch;
 use crate::{
-    herdr::{
-        discovery::Registration,
-        transport::{check_peer, read_frame},
-    },
+    herdr::discovery::Registration,
+    local::{check_peer, connect, read_frame},
     status::{Issue, Status},
 };
-use interprocess::local_socket::{
-    ListenerOptions,
-    tokio::{Stream, prelude::*},
-};
+use interprocess::local_socket::tokio::Stream;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use std::{collections::BTreeSet, path::PathBuf};
+use tokio::{io::AsyncWriteExt, sync::oneshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,15 +35,6 @@ pub enum Operation {
     ReloadSettings,
     PrepareUpgrade,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SettingsPatch {
-    pub release_delay_secs: Option<u64>,
-    pub linux_backend: Option<String>,
-    /// Accept an older popup's confirmation field as a no-op; new clients omit it.
-    #[serde(skip_serializing)]
-    pub hypridle_integration_confirmed: Option<bool>,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reply {
     pub protocol_version: u32,
@@ -61,8 +49,23 @@ pub struct Details {
     pub config_path: String,
     pub servers: Vec<ServerRow>,
     #[serde(default)]
-    pub runtime: Option<super::update::RuntimeInfo>,
+    pub runtime: Option<RuntimeInfo>,
 }
+
+/// Monitor identity and live state carried only in private, detailed replies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeInfo {
+    pub paths: super::paths::Paths,
+    pub executable: PathBuf,
+    pub source: PathBuf,
+    pub digest: String,
+    pub registrations: Vec<Registration>,
+    pub legacy_endpoints: Vec<String>,
+    pub effective_pause: Option<bool>,
+    #[serde(default)]
+    pub rejected_updates: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerRow {
     pub endpoint: String,
@@ -70,9 +73,16 @@ pub struct ServerRow {
     pub current: bool,
     pub age_ms: Option<u64>,
 }
-pub struct Incoming {
+pub(crate) struct Incoming {
     pub request: Request,
-    pub reply: tokio::sync::oneshot::Sender<Reply>,
+    pub reply: oneshot::Sender<Outgoing>,
+}
+
+/// Only the reply crosses the wire. A stopping controller also needs to know
+/// when the connection task has finished writing its final frame.
+pub(crate) struct Outgoing {
+    pub reply: Reply,
+    pub written: Option<oneshot::Sender<()>>,
 }
 #[derive(Debug)]
 pub struct QueryError {
@@ -112,17 +122,7 @@ impl QueryError {
 }
 pub async fn query(endpoint: &str, operation: Operation) -> Result<Reply, QueryError> {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        #[cfg(unix)]
-        crate::runtime::singleton::check_socket(std::path::Path::new(endpoint))
-            .map_err(QueryError::io)?;
-        #[cfg(unix)]
-        let name = crate::herdr::transport::local_name(endpoint).map_err(QueryError::io)?;
-        #[cfg(windows)]
-        let name = endpoint
-            .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
-            .map_err(QueryError::io)?;
-        let mut s = Stream::connect(name).await.map_err(QueryError::io)?;
-        check_peer(&s).map_err(QueryError::io)?;
+        let mut s = connect(endpoint).await.map_err(QueryError::io)?;
         let request = Request {
             protocol_version: 1,
             request_id: uuid::Uuid::new_v4().to_string(),
@@ -158,63 +158,41 @@ pub async fn query(endpoint: &str, operation: Operation) -> Result<Reply, QueryE
         exit: 4,
     }))
 }
-pub async fn listen(
-    listener: &interprocess::local_socket::tokio::Listener,
+
+pub(super) async fn serve_request(
+    mut s: Stream,
     tx: tokio::sync::mpsc::Sender<Incoming>,
 ) -> std::io::Result<()> {
-    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
-    loop {
-        let s = listener.accept().await?;
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
-            drop(s);
-            continue;
-        };
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                check_peer(&s)?;
-                let mut s = s;
-                let frame = read_frame(&mut tokio::io::BufReader::new(&mut s), 1024 * 1024)
-                    .await?
-                    .ok_or_else(|| std::io::Error::other("empty request"))?;
-                let req: Request = serde_json::from_slice(&frame)
-                    .map_err(|_| std::io::Error::other("invalid request"))?;
-                if req.protocol_version != 1
-                    || req.request_id.is_empty()
-                    || req.request_id.len() > 128
-                {
-                    return Err(std::io::Error::other("invalid protocol"));
-                }
-                let (reply, rx) = tokio::sync::oneshot::channel();
-                tx.send(Incoming {
-                    request: req,
-                    reply,
-                })
-                .await
-                .map_err(|_| std::io::Error::other("owner stopped"))?;
-                let reply = rx
-                    .await
-                    .map_err(|_| std::io::Error::other("owner stopped"))?;
-                let mut bytes = serde_json::to_vec(&reply)
-                    .map_err(|_| std::io::Error::other("reply serialization"))?;
-                if bytes.len() > 1024 * 1024 {
-                    return Err(std::io::Error::other("reply limit exceeded"));
-                }
-                bytes.push(b'\n');
-                s.write_all(&bytes).await
-            })
-            .await;
-        });
+    check_peer(&s)?;
+    let frame = read_frame(&mut tokio::io::BufReader::new(&mut s), 1024 * 1024)
+        .await?
+        .ok_or_else(|| std::io::Error::other("empty request"))?;
+    let req: Request =
+        serde_json::from_slice(&frame).map_err(|_| std::io::Error::other("invalid request"))?;
+    if req.protocol_version != 1 || req.request_id.is_empty() || req.request_id.len() > 128 {
+        return Err(std::io::Error::other("invalid protocol"));
     }
-}
-/// Isolated test listener only. Production listeners are created under singleton ownership.
-pub fn test_listener(
-    endpoint: &str,
-) -> std::io::Result<interprocess::local_socket::tokio::Listener> {
-    #[cfg(unix)]
-    let name = crate::herdr::transport::local_name(endpoint)?;
-    #[cfg(windows)]
-    let name = endpoint.to_ns_name::<interprocess::local_socket::GenericNamespaced>()?;
-    ListenerOptions::new().name(name).create_tokio()
+    let (reply, rx) = oneshot::channel();
+    tx.send(Incoming {
+        request: req,
+        reply,
+    })
+    .await
+    .map_err(|_| std::io::Error::other("owner stopped"))?;
+    let Outgoing { reply, written } = rx
+        .await
+        .map_err(|_| std::io::Error::other("owner stopped"))?;
+    let mut bytes =
+        serde_json::to_vec(&reply).map_err(|_| std::io::Error::other("reply serialization"))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err(std::io::Error::other("reply limit exceeded"));
+    }
+    bytes.push(b'\n');
+    s.write_all(&bytes).await?;
+    // An error or expiry of the existing connection timeout drops the sender
+    // without signalling success. This is write completion, not a peer ACK.
+    if let Some(written) = written {
+        let _ = written.send(());
+    }
+    Ok(())
 }

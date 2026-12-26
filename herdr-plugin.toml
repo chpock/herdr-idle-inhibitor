@@ -54,6 +54,22 @@ command = ["./target/release/herdr-idle-inhibitor", "_ensure"]
 id = "status"
 title = "Idle Inhibitor"
 placement = "popup"
-width = "80%"
+width = 76
+height = 12
+command = ["./target/release/herdr-idle-inhibitor", "_ui"]
+
+[[panes]]
+id = "settings"
+title = "Idle Inhibitor Settings"
+placement = "popup"
+width = 76
+height = 14
+command = ["./target/release/herdr-idle-inhibitor", "_ui"]
+
+[[panes]]
+id = "diagnostics"
+title = "Idle Inhibitor Diagnostics"
+placement = "popup"
+width = 76
 height = 22
 command = ["./target/release/herdr-idle-inhibitor", "_ui"]

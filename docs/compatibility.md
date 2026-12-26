@@ -26,6 +26,8 @@ Local workstation checks were performed on Linux. Native hosted builds, unit/int
 
 Automatic-update process tests currently run on Linux. The new Windows replacement-lock test and macOS update bindings have been type-checked, but native hosted checks for this update mechanism have not yet run. This is separate from the previously verified native power API lifecycle.
 
+Popup navigation between Main, Settings and Diagnostics has been exercised with the real Herdr client on Linux, including keyboard input, resizing and short-lived helper cleanup. Windows and both macOS targets have been type-checked, but these new popup transitions have not yet been exercised natively there; the earlier hosted power-API checks do not establish that behavior.
+
 ## What a native request means
 
 The plugin requests only automatic idle-sleep prevention. It does not explicitly request that the display stay on, intercept lid/manual sleep, emit input, force suspend when work ends, alter a power plan or install a privileged service. Hypridle can also delay display-off/locking in response to an idle inhibitor; [optional listener tuning](troubleshooting.md#linux-screen-does-not-turn-off) separates those actions without blocking use of the plugin.

@@ -4,7 +4,7 @@
 
 ## Start with separate facts
 
-Start with **Status** and **Details** in the [popup](../README.md#2-open-status-and-settings). For a shareable machine-readable snapshot, run `status --json` using [your installation's executable path](status-api.md#finding-the-executable). Read these facts separately:
+Start with the two-line summary and open the separate **Diagnostics** window from the [Main popup](../README.md#2-open-status-and-settings). For a shareable machine-readable snapshot, run `status --json` using [your installation's executable path](status-api.md#finding-the-executable). Read these facts separately:
 
 - `available`: whether the monitor answered, not whether sleep prevention works.
 - `observation.work` / `complete`: reported work and coverage confidence.
@@ -16,9 +16,11 @@ Exit 0 can include partial observation, Pause or a backend failure. Exit 3 means
 
 ## Popup does not open
 
-The `show` action asks Herdr to open the plugin's Status and Settings window. An attached Herdr UI and an available popup slot are required.
+The `show` action asks Herdr to open the plugin's status/settings popup. An attached Herdr UI and an available popup slot are required.
 
 Inspect Herdr's own error output in the action log. The plugin reports a subprocess exit status or launch error; it does not assume that every rejection means another popup is open. For `ui_busy`, close the other popup and retry. If no UI is attached, attach one before invoking the action.
+
+Main, Settings and Diagnostics use separate, appropriately sized popups. Switching briefly replaces the current window. If launching a transition fails, the old window stays open with a warning. If opening the replacement fails after that window closes, the plugin attempts one Herdr notification; run `show` again. It never forcibly closes somebody else's popup. `Esc` returns to Main from Settings / Diagnostics; `q` and Ctrl+C close without reopening.
 
 When the window is unavailable, use the [read-only status command](status-api.md#finding-the-executable) to inspect monitoring and the native sleep-prevention request.
 
@@ -26,7 +28,7 @@ When the window is unavailable, use the [read-only status command](status-api.md
 
 Check that the plugin is enabled with `herdr plugin list`. Monitoring starts automatically at Herdr server startup and when agents are detected or their status changes. Re-enabling the plugin takes effect on the next such event; Herdr 0.9.3 does not run startup commands immediately on `enable`.
 
-If you want to start monitoring now rather than wait for an event, use the [optional manual start](../README.md#optional-manual-start). The **Start monitoring** control is also available when Status reports **Monitor unavailable**. Starting leaves Pause unchanged. Use the documented action or control rather than internal underscore-prefixed commands.
+If you want to start monitoring now rather than wait for an event, use the [optional manual start](../README.md#optional-manual-start). The **Start monitoring** control is also available when the popup reports **Monitoring unavailable**. Starting leaves Pause unchanged. Use the documented action or control rather than internal underscore-prefixed commands.
 
 If startup failed, inspect plugin command logs and `monitor.log`; Herdr's action acknowledgment confirms launch, not success. A live but unresponsive owner is an activation error, not permission to start another authority, delete a lock or kill a guessed PID.
 
@@ -49,7 +51,7 @@ Do not delete locks or terminate a PID copied from status. [How it works](behavi
 | Diagnostic / symptom | Action |
 | --- | --- |
 | `invalid_config` | Correct TOML keys/types/ranges and save; changes load automatically, and new acquisition stays disabled until the startup error is corrected |
-| `config_write_or_reload_failed` | Read the reported configuration error in Details / JSON diagnostics; fix invalid edits or filesystem permissions. The last valid runtime settings remain in use |
+| `config_write_or_reload_failed` | Read the reported configuration error in Diagnostics / JSON diagnostics; fix invalid edits or filesystem permissions. The last valid runtime settings remain in use |
 | `pause_not_persisted` / **PAUSE NOT SAVED** | Pause is live but restart can restore the old file; repair saving before relying on persistence |
 | `config changed externally` | Wait for automatic loading, then retry the popup change; correct invalid edits first |
 | Resume fails | Fix saving first; failed persistence does not enable new acquisition |
@@ -106,7 +108,7 @@ herdr plugin log list --plugin herdr-idle-inhibitor
 
 The monitor's own log is `monitor.log` under the [application log directory](configuration.md#file-locations), rotated at approximately 1 MiB with one previous file, `monitor.log.1`. It records bounded transitions/startup errors, not raw agent traffic. Review any log excerpt before sharing it; errors or private diagnostics can include local environment information.
 
-Observation reads minimal identity/status from `agent.list`; unrelated wire fields are discarded. The plugin does not read prompts or terminal output APIs, retain raw agent responses, or store activity history. Public status omits session names, endpoints, terminal IDs and filesystem paths. Private popup Details can show local paths and server information; inspect screenshots before publishing them.
+Observation reads minimal identity/status from `agent.list`; unrelated wire fields are discarded. The plugin does not read prompts or terminal output APIs, retain raw agent responses, or store activity history. Public status omits session names, endpoints, terminal IDs and filesystem paths. The Diagnostics window can show local paths and server information; inspect screenshots before publishing them.
 
 ## Reporting an issue
 

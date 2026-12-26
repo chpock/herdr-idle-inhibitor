@@ -50,7 +50,7 @@ impl Registration {
         Ok(r)
     }
     pub fn validate(&self) -> anyhow::Result<()> {
-        crate::runtime::config::validate_endpoint(&self.endpoint)?;
+        validate_endpoint(&self.endpoint)?;
         anyhow::ensure!(
             self.herdr_bin.is_absolute() && self.herdr_bin.is_file(),
             "Herdr binary must exist at an absolute path"
@@ -72,18 +72,49 @@ impl Registration {
     pub fn root_key(&self) -> String {
         format!("{}:{:?}", self.herdr_bin.display(), self.env)
     }
+
+    pub(crate) async fn running_endpoints(&self) -> anyhow::Result<Vec<String>> {
+        let bytes =
+            bounded_command(&self.herdr_bin, &["session", "list", "--json"], &self.env).await?;
+        let list: Sessions = serde_json::from_slice(&bytes)?;
+        let mut running = Vec::new();
+        for session in list.sessions {
+            if session.running {
+                running.push(normalize_endpoint(&session.socket_path)?);
+            } else {
+                // A malformed entry invalidates the whole discovery, even if stopped.
+                validate_endpoint(&session.socket_path)?;
+            }
+        }
+        Ok(running)
+    }
+
+    pub(crate) async fn running_registrations(&self) -> anyhow::Result<Vec<Self>> {
+        Ok(self
+            .running_endpoints()
+            .await?
+            .into_iter()
+            .map(|endpoint| Self {
+                endpoint,
+                ..self.clone()
+            })
+            .collect())
+    }
 }
-#[derive(Debug, Deserialize)]
-pub struct Session {
-    pub name: String,
-    pub running: bool,
-    pub socket_path: String,
+
+#[derive(Deserialize)]
+struct Session {
+    #[serde(rename = "name")]
+    _name: String,
+    running: bool,
+    socket_path: String,
 }
 #[derive(Deserialize)]
 struct Sessions {
     sessions: Vec<Session>,
 }
-pub fn root_command(
+
+pub(super) fn root_command(
     bin: &std::path::Path,
     args: &[&str],
     env: &BTreeMap<String, String>,
@@ -107,7 +138,8 @@ pub fn root_command(
     }
     command
 }
-pub async fn bounded_command(
+
+pub(crate) async fn bounded_command(
     bin: &std::path::Path,
     args: &[&str],
     env: &BTreeMap<String, String>,
@@ -138,20 +170,28 @@ pub async fn bounded_command(
         }
     }
 }
-pub async fn discover(r: &Registration) -> anyhow::Result<Vec<Session>> {
-    let bytes = bounded_command(&r.herdr_bin, &["session", "list", "--json"], &r.env).await?;
-    let mut s: Sessions = serde_json::from_slice(&bytes)?;
-    for session in &mut s.sessions {
-        crate::runtime::config::validate_endpoint(&session.socket_path)?;
-        if session.running {
-            session.socket_path = normalize_endpoint(&session.socket_path)?;
-        }
-    }
-    Ok(s.sessions)
+
+// Herdr uses an absolute local path even on Windows. The monitor's own
+// per-user pipe is a different namespace and does not use this rule.
+pub(crate) fn validate_endpoint(e: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !e.contains('\0') && !e.contains("://"),
+        "endpoint must be local"
+    );
+    anyhow::ensure!(
+        std::path::Path::new(e).is_absolute(),
+        "endpoint must be an absolute local path"
+    );
+    #[cfg(windows)]
+    anyhow::ensure!(
+        !e.starts_with("\\\\") && !e.starts_with("//"),
+        "remote UNC endpoint rejected"
+    );
+    Ok(())
 }
 
 pub fn normalize_endpoint(endpoint: &str) -> anyhow::Result<String> {
-    crate::runtime::config::validate_endpoint(endpoint)?;
+    validate_endpoint(endpoint)?;
     #[cfg(unix)]
     {
         let path = std::path::Path::new(endpoint);

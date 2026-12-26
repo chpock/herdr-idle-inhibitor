@@ -1,4 +1,4 @@
-use crate::runtime::windows_security::Handle;
+use crate::local::windows::Handle;
 use std::{
     ptr,
     sync::atomic::{AtomicU32, Ordering},
