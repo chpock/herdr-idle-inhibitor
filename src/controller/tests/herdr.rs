@@ -32,7 +32,7 @@ async fn agent_observation_does_not_wait_for_ping_or_depend_on_its_result() {
     let listener = peer::listen(&endpoint);
     let mut c = controller(dir.path());
     c.scope_established = true;
-    c.servers.insert(endpoint.clone(), Server::new(0));
+    c.servers.insert(endpoint.clone(), Server::new(0, 0));
     let (tx, mut rx) = mpsc::channel(8);
     tokio::time::timeout(Duration::from_secs(5), async {
         c.schedule(0, &tx);
@@ -110,7 +110,7 @@ async fn a_late_version_cannot_describe_a_recovered_server() {
     let endpoint = registration(dir.path(), "restart.sock").endpoint;
     let listener = peer::listen(&endpoint);
     let mut c = controller(dir.path());
-    c.servers.insert(endpoint.clone(), Server::new(0));
+    c.servers.insert(endpoint.clone(), Server::new(0, 0));
     let (tx, mut rx) = mpsc::channel(8);
     tokio::time::timeout(Duration::from_secs(5), async {
         c.schedule(0, &tx);
@@ -142,6 +142,64 @@ async fn a_late_version_cannot_describe_a_recovered_server() {
         assert_eq!(c.servers[&endpoint].version.as_deref(), Some("new"));
         assert_eq!(c.counters.snapshot_failed, 1);
         assert_eq!(c.counters.snapshot_valid, 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_queued_pong_cannot_describe_a_readded_address() {
+    let dir = fixtures::tempdir();
+    let endpoint = registration(dir.path(), "alias.sock").endpoint;
+    let listener = peer::listen(&endpoint);
+    let mut c = controller(dir.path());
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut config = c.config.snapshot();
+    let mut configure = |c: &mut Controller, endpoints, now| {
+        config.additional_endpoints = endpoints;
+        std::fs::write(&c.paths.config, toml::to_string(&config).unwrap()).unwrap();
+        c.config.reload().unwrap();
+        c.reconcile_servers(now);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        configure(&mut c, vec![endpoint.clone()], 0);
+        c.schedule(0, &tx);
+        reply(receive(&listener, "agent.list").await, agents("working")).await;
+        c.result(rx.recv().await.unwrap(), 0);
+        c.schedule(1, &tx);
+        reply(
+            receive(&listener, "ping").await,
+            json!({"result":{"type":"pong","version":"old"}}),
+        )
+        .await;
+        while !c.servers[&endpoint]
+            .version_probe
+            .as_ref()
+            .unwrap()
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+        configure(&mut c, vec![], 2);
+        configure(&mut c, vec![endpoint.clone()], 3);
+        c.servers
+            .get_mut(&endpoint)
+            .unwrap()
+            .observation
+            .commit(vec![], 3)
+            .unwrap();
+        c.probe_versions(3);
+        assert!(c.servers[&endpoint].version.is_none());
+        reply(
+            receive(&listener, "ping").await,
+            json!({"result":{"type":"pong","version":"new"}}),
+        )
+        .await;
+        while !c.version_jobs.is_empty() {
+            tokio::task::yield_now().await;
+            c.probe_versions(4);
+        }
+        assert_eq!(c.servers[&endpoint].version.as_deref(), Some("new"));
     })
     .await
     .unwrap();

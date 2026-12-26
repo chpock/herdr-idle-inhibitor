@@ -28,6 +28,7 @@ struct Root {
     healthy: bool,
     last_check: Option<u64>,
     eligibility_checked: Option<u64>,
+    retry: PeerCursor,
     enabled: Option<bool>,
     plugin_failure: Option<protocol::Failure>,
     last_enabled: Option<u64>,
@@ -36,6 +37,86 @@ struct Root {
     relinked: bool,
     legacy: bool,
 }
+impl Root {
+    fn peers(&self) -> impl Iterator<Item = &String> {
+        self.registered.union(&self.endpoints)
+    }
+}
+
+const ROOT_SLOTS: usize = 8;
+const PEER_ATTEMPTS: usize = 8;
+
+// Only failed rounds need a cursor. Names, unlike indices, survive inserts
+// and removals in the next enumeration.
+#[derive(Clone, Default)]
+struct PeerCursor {
+    current: Option<String>,
+    any: Option<String>,
+}
+
+fn eligibility_peers(
+    registered: BTreeSet<String>,
+    discovered: &[String],
+    current: &BTreeSet<String>,
+    cursor: &mut PeerCursor,
+) -> Vec<String> {
+    let mut order: Vec<_> = registered.iter().collect();
+    let mut seen = BTreeSet::new();
+    order.extend(
+        discovered
+            .iter()
+            .filter(|e| !registered.contains(*e) && seen.insert(*e)),
+    );
+    if let Some(after) = &cursor.any
+        && order.len() > PEER_ATTEMPTS
+    {
+        // Rotate through responders and through *all* peers independently.
+        // A successful agent.list does not imply plugin.list works, and
+        // changing snapshot freshness must not restart either traversal.
+        order.sort_unstable();
+        let rotate = |order: &mut Vec<&String>, after: &String| {
+            let start = order.partition_point(|e| *e <= after);
+            order.rotate_left(start);
+        };
+        let mut preferred: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|e| current.contains(*e))
+            .collect();
+        if let Some(last) = &cursor.current {
+            rotate(&mut preferred, last);
+        }
+        preferred.truncate(PEER_ATTEMPTS / 2);
+        if let Some(last) = preferred.last() {
+            cursor.current = Some((*last).clone());
+        }
+        rotate(&mut order, after);
+        order.retain(|e| !preferred.contains(e));
+        preferred.extend(order);
+        order = preferred;
+    } else {
+        // Prefer registered peers on equal freshness, then discovery order.
+        order.sort_by_key(|e| !current.contains(*e));
+        cursor.current = order
+            .iter()
+            .take(PEER_ATTEMPTS)
+            .copied()
+            .take_while(|e| current.contains(*e))
+            .last()
+            .cloned();
+    }
+    order.truncate(PEER_ATTEMPTS);
+    cursor.any = order.last().copied().cloned();
+    order.into_iter().cloned().collect()
+}
+
+#[derive(PartialEq)]
+enum ConfigSource {
+    Never,
+    Present,
+    Withdrawn,
+}
+
 struct Server {
     observation: ServerObservation,
     generation: u64,
@@ -46,15 +127,16 @@ struct Server {
     trigger: &'static str,
     errors: u32,
     version: Option<String>,
-    version_requested: bool,
+    version_probe: Option<tokio::task::AbortHandle>,
+    config_source: ConfigSource,
     failure: Option<protocol::Failure>,
     absent_since: Option<u64>,
 }
 impl Server {
-    fn new(now: u64) -> Self {
+    fn new(now: u64, generation: u64) -> Self {
         Self {
             observation: ServerObservation::default(),
-            generation: 0,
+            generation,
             request: 0,
             busy: false,
             dirty: false,
@@ -62,7 +144,8 @@ impl Server {
             trigger: "initial",
             errors: 0,
             version: None,
-            version_requested: false,
+            version_probe: None,
+            config_source: ConfigSource::Never,
             failure: None,
             absent_since: None,
         }
@@ -73,7 +156,7 @@ enum ResultEvent {
         key: String,
         generation: u64,
         discovery: anyhow::Result<Vec<String>>,
-        eligibility: Result<bool, protocol::Failure>,
+        eligibility: Result<bool, (protocol::Failure, PeerCursor)>,
     },
     Snapshot {
         endpoint: String,
@@ -260,8 +343,7 @@ pub struct Controller {
     bus: Option<String>,
     conflict: bool,
     logger: Logger,
-    snapshot_inflight: usize,
-    root_inflight: usize,
+    server_epoch: u64,
     snapshot_jobs: BTreeMap<(String, u64, u64), tokio::task::AbortHandle>,
     root_jobs: BTreeMap<(String, u64), tokio::task::AbortHandle>,
     version_jobs: tokio::task::JoinSet<(String, u64, Option<String>)>,
@@ -326,8 +408,7 @@ impl Controller {
             bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
             conflict: false,
             logger,
-            snapshot_inflight: 0,
-            root_inflight: 0,
+            server_epoch: 0,
             snapshot_jobs: BTreeMap::new(),
             root_jobs: BTreeMap::new(),
             version_jobs: tokio::task::JoinSet::new(),
@@ -513,6 +594,7 @@ impl Controller {
                     healthy: false,
                     last_check: None,
                     eligibility_checked: None,
+                    retry: PeerCursor::default(),
                     plugin_failure: None,
                     enabled: None,
                     last_enabled: None,
@@ -528,7 +610,7 @@ impl Controller {
         }
         self.servers
             .entry(endpoint.clone())
-            .or_insert_with(|| Server::new(now));
+            .or_insert_with(|| Server::new(now, self.server_epoch));
         self.counters.hints_received += 1;
         for s in self.servers.values_mut() {
             if s.busy || s.trigger == "hook" {
@@ -557,7 +639,7 @@ impl Controller {
             Operation::RegisterAndRefresh { registration } => self.register(registration, now),
             Operation::SetPaused { paused } => self.config.set_paused(paused),
             Operation::ApplySettings { patch } => self.config.apply_settings(patch),
-            Operation::ReloadSettings => self.config.reload(),
+            Operation::ReloadSettings => self.config.reload().map(|()| self.reconcile_servers(now)),
             Operation::PrepareUpgrade => {
                 let (done, wait) = tokio::sync::oneshot::channel();
                 written = Some(done);
@@ -686,7 +768,7 @@ impl Controller {
                 .values()
                 .filter(|r| !r.legacy)
                 .flat_map(|r| {
-                    r.registered.union(&r.endpoints).map(|endpoint| {
+                    r.peers().map(|endpoint| {
                         let mut registration = r.registration.clone();
                         registration.endpoint = endpoint.clone();
                         registration
@@ -697,25 +779,91 @@ impl Controller {
                 .roots
                 .values()
                 .filter(|r| r.legacy)
-                .flat_map(|r| r.registered.union(&r.endpoints).cloned())
+                .flat_map(|r| r.peers().cloned())
                 .collect(),
             effective_pause: self.config.unsaved_pause(),
             rejected_updates: self.rejected_updates.clone(),
         }
     }
-    fn schedule(&mut self, now: u64, tx: &mpsc::Sender<ResultEvent>) {
+    fn reconcile_servers(&mut self, now: u64) {
+        for server in self.servers.values_mut() {
+            if server.config_source == ConfigSource::Present {
+                server.config_source = ConfigSource::Withdrawn;
+            }
+        }
         for endpoint in self.config.additional_endpoints() {
             self.servers
                 .entry(endpoint)
-                .or_insert_with(|| Server::new(now));
+                .or_insert_with(|| Server::new(now, self.server_epoch))
+                .config_source = ConfigSource::Present;
         }
-        for (key, r) in &mut self.roots {
-            if r.busy || r.due > now || self.root_inflight >= 8 {
-                continue;
+        self.prune_servers(now);
+    }
+    fn prune_servers(&mut self, now: u64) {
+        let complete = self.coverage(now);
+        self.servers.retain(|endpoint, server| {
+            // Keep the withdrawal until the last independent source is gone.
+            let configured = server.config_source == ConfigSource::Present;
+            let discovered = (server.config_source == ConfigSource::Withdrawn
+                || server.failure == Some(protocol::Failure::Absent))
+                && self.roots.values().any(|r| r.endpoints.contains(endpoint));
+            let withdrawn = server.config_source == ConfigSource::Withdrawn
+                && !discovered
+                && !self.roots.values().any(|r| r.registered.contains(endpoint));
+            // An explicit withdrawal is not a transient absence. Registrations
+            // can outlive a socket: retire the row, not the root's fallback.
+            let expired = if !complete {
+                false
+            } else if !configured
+                && !discovered
+                && server.failure == Some(protocol::Failure::Absent)
+            {
+                now.saturating_sub(*server.absent_since.get_or_insert(now)) >= RETAIN_MS
+            } else {
+                server.absent_since = None;
+                false
+            };
+            if !withdrawn && !expired {
+                return true;
             }
+            if let Some(job) =
+                self.snapshot_jobs
+                    .remove(&(endpoint.clone(), server.generation, server.request))
+            {
+                job.abort();
+            }
+            if let Some(job) = &server.version_probe {
+                job.abort();
+            }
+            // Aborting cannot retract a queued result. Future incarnations of
+            // this address must not reuse its snapshot or version identity.
+            self.server_epoch = self.server_epoch.max(server.generation + 1);
+            false
+        });
+    }
+    fn schedule(&mut self, now: u64, tx: &mpsc::Sender<ResultEvent>) {
+        self.reconcile_servers(now);
+        // Waiting for a newcomer must not give an unsuccessful startup an
+        // extra retry just because that other configuration has not replied.
+        let first_only = now >= self.revalidation_until
+            && self.eligibility(now) == (false, false)
+            && self.roots.values().any(|r| r.eligibility_checked.is_none());
+        // Bounded jobs must also get a turn when earlier keys are due again.
+        let mut due: Vec<_> = self
+            .roots
+            .iter_mut()
+            .filter(|(_, r)| {
+                !r.busy && r.due <= now && (!first_only || r.eligibility_checked.is_none())
+            })
+            .collect();
+        due.sort_by_key(|(_, r)| r.due);
+        // Discovery can return a peer already observed via a different
+        // source. Share the snapshot across due jobs; each intersects it
+        // with its own registrations and newly enumerated endpoints.
+        let mut responders = None;
+        for (key, r) in due.into_iter().take(ROOT_SLOTS - self.root_jobs.len()) {
             r.busy = true;
             r.due = now + 5000;
-            self.root_inflight += 1;
             self.counters.discovery_attempts += 1;
             let (key, generation, registration, tx) = (
                 key.clone(),
@@ -723,13 +871,20 @@ impl Controller {
                 r.registration.clone(),
                 tx.clone(),
             );
-            let mut registered: Vec<_> = r.registered.iter().cloned().collect();
-            registered.sort_by_key(|e| {
-                !self
-                    .servers
-                    .get(e)
-                    .is_some_and(|s| s.observation.current(now))
-            });
+            let current = responders
+                .get_or_insert_with(|| {
+                    std::sync::Arc::new(
+                        self.servers
+                            .iter()
+                            .filter(|(_, server)| server.observation.current(now))
+                            .map(|(endpoint, _)| endpoint.clone())
+                            .collect::<BTreeSet<_>>(),
+                    )
+                })
+                .clone();
+            let registered = r.registered.clone();
+            let previous: Vec<_> = r.endpoints.iter().cloned().collect();
+            let mut retry = r.retry.clone();
             let job_key = (key.clone(), generation);
             let legacy = r.legacy;
             let job = tokio::spawn(async move {
@@ -738,9 +893,10 @@ impl Controller {
                 } else {
                     registration.running_endpoints().await
                 };
-                // Registered endpoints can still report eligibility when discovery fails.
-                let discovered = discovery.as_deref().unwrap_or_default();
-                let eligibility = match protocol::installation(registered, discovered).await {
+                // An unsuccessful enumeration does not revoke previously known peers.
+                let discovered = discovery.as_deref().unwrap_or(&previous);
+                let peers = eligibility_peers(registered, discovered, &current, &mut retry);
+                let eligibility = match protocol::installation(&peers).await {
                     Ok(Some((path, enabled))) => {
                         if path != registration.plugin_root {
                             let _ = tx
@@ -754,7 +910,7 @@ impl Controller {
                         Ok(enabled)
                     }
                     Ok(None) => Ok(false),
-                    Err(e) => Err(e),
+                    Err(e) => Err((e, retry)),
                 };
                 let _ = tx
                     .send(ResultEvent::Root {
@@ -769,12 +925,11 @@ impl Controller {
         }
         self.probe_versions(now);
         for (endpoint, s) in &mut self.servers {
-            if s.busy || s.due > now || self.snapshot_inflight >= 8 {
+            if s.busy || s.due > now || self.snapshot_jobs.len() >= 8 {
                 continue;
             }
             s.busy = true;
             s.request += 1;
-            self.snapshot_inflight += 1;
             match s.trigger {
                 "initial" => self.counters.snapshot_initial += 1,
                 "hook" => self.counters.snapshot_hook += 1,
@@ -814,15 +969,14 @@ impl Controller {
             if self.version_jobs.len() >= 8 {
                 break;
             }
-            if server.version_requested || !server.observation.current(now) {
+            if server.version_probe.is_some() || !server.observation.current(now) {
                 continue;
             }
-            server.version_requested = true;
             let (endpoint, generation) = (endpoint.clone(), server.generation);
-            self.version_jobs.spawn(async move {
+            server.version_probe = Some(self.version_jobs.spawn(async move {
                 let version = protocol::version(&endpoint).await;
                 (endpoint, generation, version)
-            });
+            }));
         }
     }
     fn result(&mut self, result: ResultEvent, now: u64) {
@@ -834,9 +988,7 @@ impl Controller {
                 discovery,
                 eligibility,
             } => {
-                if self.root_jobs.remove(&(key.clone(), generation)).is_some() {
-                    self.root_inflight = self.root_inflight.saturating_sub(1);
-                }
+                self.root_jobs.remove(&(key.clone(), generation));
                 let Some(r) = self.roots.get_mut(&key) else {
                     return;
                 };
@@ -845,16 +997,19 @@ impl Controller {
                     return;
                 }
                 r.busy = false;
+                let mut removed = false;
                 match discovery {
                     Ok(endpoints) => {
                         r.healthy = true;
                         r.last_check = Some(now);
-                        r.endpoints = endpoints.into_iter().collect();
+                        let next = endpoints.into_iter().collect();
+                        removed = !r.endpoints.is_subset(&next);
+                        r.endpoints = next;
                         self.last_useful = now;
                         for e in &r.endpoints {
                             self.servers
                                 .entry(e.clone())
-                                .or_insert_with(|| Server::new(now));
+                                .or_insert_with(|| Server::new(now, self.server_epoch));
                         }
                     }
                     Err(_) => {
@@ -862,20 +1017,29 @@ impl Controller {
                         self.counters.discovery_failures += 1;
                     }
                 }
-                r.plugin_failure = eligibility.err();
+                // A failed first check ends the registration wait too. Only
+                // enabled == Some(true) can make this time positive evidence.
+                r.eligibility_checked = Some(now);
                 match eligibility {
                     Ok(enabled) => {
                         r.enabled = Some(enabled);
-                        r.eligibility_checked = Some(now);
+                        r.plugin_failure = None;
+                        r.retry = PeerCursor::default();
                         if enabled {
                             r.last_enabled = Some(now);
                         }
                     }
-                    Err(_) => {
+                    Err((failure, retry)) => {
                         r.enabled = None;
+                        r.plugin_failure = Some(failure);
+                        r.retry = retry;
                     }
                 }
                 self.scope_established = self.roots.values().all(|r| r.last_check.is_some());
+                if removed {
+                    // Policy runs immediately after a result, before the next tick.
+                    self.prune_servers(now);
+                }
             }
             ResultEvent::Snapshot {
                 endpoint,
@@ -883,13 +1047,8 @@ impl Controller {
                 request,
                 result,
             } => {
-                if self
-                    .snapshot_jobs
-                    .remove(&(endpoint.clone(), generation, request))
-                    .is_some()
-                {
-                    self.snapshot_inflight = self.snapshot_inflight.saturating_sub(1);
-                }
+                self.snapshot_jobs
+                    .remove(&(endpoint.clone(), generation, request));
                 let Some(s) = self.servers.get_mut(&endpoint) else {
                     self.counters.old_results_ignored += 1;
                     return;
@@ -915,7 +1074,7 @@ impl Controller {
                 } else {
                     s.observation.fail();
                     s.version = None;
-                    s.version_requested = false;
+                    s.version_probe = None;
                     s.generation += 1;
                     s.errors += 1;
                     self.counters.snapshot_failed += 1;
@@ -1073,8 +1232,6 @@ impl Controller {
             job.abort();
         }
         self.version_jobs.abort_all();
-        self.snapshot_inflight = 0;
-        self.root_inflight = 0;
         for r in self.roots.values_mut() {
             r.generation += 1;
             r.busy = false;
@@ -1087,7 +1244,7 @@ impl Controller {
             s.generation += 1;
             s.busy = false;
             s.version = None;
-            s.version_requested = false;
+            s.version_probe = None;
             s.failure = None;
             s.observation.fail();
             s.due = now;
@@ -1201,25 +1358,11 @@ impl Controller {
     }
     fn retire_and_exit(&mut self, now: u64) -> bool {
         let complete = self.coverage(now);
-        let relevant: BTreeSet<_> = self
-            .roots
-            .values()
-            .flat_map(|r| r.endpoints.iter().cloned())
-            .chain(self.config.additional_endpoints())
-            .collect();
-        if complete {
-            self.servers.retain(|e, s| {
-                if !relevant.contains(e)
-                    && s.failure == Some(protocol::Failure::Absent)
-                    && !s.observation.current(now)
-                {
-                    let t = s.absent_since.get_or_insert(now);
-                    now.saturating_sub(*t) < RETAIN_MS
-                } else {
-                    s.absent_since = None;
-                    true
-                }
-            });
+        // Acknowledging a new root commits us to one check (2 s discovery,
+        // up to eight 1 s calls). Queue order is oldest due first, with at most
+        // 128 roots and eight slots. Hooks never reset this wait or grant work.
+        if self.roots.values().any(|r| r.eligibility_checked.is_none()) {
+            return false;
         }
         if now < self.revalidation_until {
             return false;

@@ -101,7 +101,7 @@ async fn discovery_retries_malformed_replies_but_stops_on_a_valid_empty_list() {
     let second = endpoint("discovered.sock");
     let registered = peer::listen(&first);
     let discovered = peer::listen(&second);
-    let peers = [second, endpoint("unreachable.sock")];
+    let peers = [first, second, endpoint("unreachable.sock")];
     let invalid_path = json!({"type":"plugin_list","plugins":[{
         "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":"relative",
         "source":{"resolved_commit":{"new_format":true}}
@@ -130,7 +130,7 @@ async fn discovery_retries_malformed_replies_but_stops_on_a_valid_empty_list() {
             }
         };
         let client = async {
-            let answer = protocol::installation(vec![first.clone()], &peers).await;
+            let answer = protocol::installation(&peers).await;
             assert_eq!(answer, Ok(expected));
         };
         tokio::time::timeout(std::time::Duration::from_secs(4), async {
@@ -139,5 +139,5 @@ async fn discovery_retries_malformed_replies_but_stops_on_a_valid_empty_list() {
         .await
         .unwrap();
     }
-    assert!(protocol::installation(vec![], &[]).await.is_err());
+    assert!(protocol::installation(&[]).await.is_err());
 }

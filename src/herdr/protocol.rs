@@ -174,20 +174,12 @@ async fn installation_at(endpoint: &str) -> Result<Option<(PathBuf, bool)>, Fail
     Ok(Some((path, plugin.enabled)))
 }
 
-/// Registered endpoints are already in freshness order. A valid empty list is
-/// authoritative; only a failed call or malformed reply allows another peer.
-pub(crate) async fn installation(
-    mut registered: Vec<String>,
-    discovered: &[String],
-) -> Result<Option<(PathBuf, bool)>, Failure> {
-    for endpoint in discovered {
-        if !registered.contains(endpoint) {
-            registered.push(endpoint.clone());
-        }
-    }
+/// The controller selects a bounded, ordered set of distinct peers. A valid
+/// empty list is authoritative; only failed or malformed replies allow fallback.
+pub(crate) async fn installation(peers: &[String]) -> Result<Option<(PathBuf, bool)>, Failure> {
     let mut failure = Failure::Unavailable;
-    for endpoint in registered.into_iter().take(8) {
-        match installation_at(&endpoint).await {
+    for endpoint in peers {
+        match installation_at(endpoint).await {
             Ok(installation) => return Ok(installation),
             Err(error) => {
                 // Don't mask an actual API error with an unreachable fallback.

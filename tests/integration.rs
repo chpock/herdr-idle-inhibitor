@@ -1,5 +1,7 @@
 #[path = "support/tempdir.rs"]
 mod fixtures;
+#[path = "integration/membership.rs"]
+mod membership;
 #[path = "support/peer.rs"]
 mod peer;
 

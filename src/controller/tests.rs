@@ -538,7 +538,7 @@ async fn configured_alias_and_canonical_bootstrap_have_one_identity() {
     let (tx, _) = mpsc::channel(32);
     c.schedule(0, &tx);
     assert_eq!(c.servers.len(), 1);
-    assert_eq!(c.snapshot_inflight, 1);
+    assert_eq!(c.snapshot_jobs.len(), 1);
     // Filesystem changes must be visible even if the config file is unchanged.
     let other = dir.path().join("other");
     std::fs::create_dir(&other).unwrap();
@@ -617,3 +617,4 @@ async fn pure_query_never_invalidates_generations_or_schedules_io() {
 }
 
 mod herdr;
+mod membership;

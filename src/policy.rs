@@ -73,7 +73,12 @@ impl Policy {
             };
         }
         let latest_end = servers.iter().filter_map(|s| s.ended_at).max();
-        if owned && self.witnessed_work && latest_end.is_some() && latest_end != self.ending_seen {
+        // Removing a server can expose an older completion (or none). That
+        // is not new work ending, and the withdrawn source no longer earns grace.
+        if latest_end < self.ending_seen {
+            self.normal_deadline = None;
+        }
+        if owned && self.witnessed_work && latest_end > self.ending_seen {
             // Anchor to confirmed completion, never to a later error-retention expiry.
             self.normal_deadline = latest_end.map(|end| end.saturating_add(release_secs * 1000));
             self.ending_seen = latest_end;

@@ -162,10 +162,15 @@ impl ConfigStore {
     pub(crate) fn additional_endpoints(&self) -> impl Iterator<Item = String> + '_ {
         // Resolve each time: an alias can be retargeted without editing the config.
         // Keep the configured address if its parent cannot currently be resolved.
-        self.config.additional_endpoints.iter().map(|endpoint| {
-            crate::herdr::discovery::normalize_endpoint(endpoint)
-                .unwrap_or_else(|_| endpoint.clone())
-        })
+        let mut seen = std::collections::BTreeSet::new();
+        self.config
+            .additional_endpoints
+            .iter()
+            .filter(move |e| seen.insert(*e))
+            .map(|endpoint| {
+                crate::herdr::discovery::normalize_endpoint(endpoint)
+                    .unwrap_or_else(|_| endpoint.clone())
+            })
     }
 
     /// Called only by the monitor's timer, never by a status query.
