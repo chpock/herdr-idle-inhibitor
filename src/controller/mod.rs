@@ -29,6 +29,7 @@ struct Root {
     last_check: Option<u64>,
     eligibility_checked: Option<u64>,
     enabled: Option<bool>,
+    plugin_failure: Option<protocol::Failure>,
     last_enabled: Option<u64>,
     endpoints: BTreeSet<String>,
     registered: BTreeSet<String>,
@@ -45,7 +46,8 @@ struct Server {
     trigger: &'static str,
     errors: u32,
     version: Option<String>,
-    transport_absent: bool,
+    version_requested: bool,
+    failure: Option<protocol::Failure>,
     absent_since: Option<u64>,
 }
 impl Server {
@@ -60,7 +62,8 @@ impl Server {
             trigger: "initial",
             errors: 0,
             version: None,
-            transport_absent: false,
+            version_requested: false,
+            failure: None,
             absent_since: None,
         }
     }
@@ -70,13 +73,13 @@ enum ResultEvent {
         key: String,
         generation: u64,
         discovery: anyhow::Result<Vec<String>>,
-        eligibility: anyhow::Result<bool>,
+        eligibility: Result<bool, protocol::Failure>,
     },
     Snapshot {
         endpoint: String,
         generation: u64,
         request: u64,
-        result: anyhow::Result<(Vec<Agent>, String)>,
+        result: Result<Vec<Agent>, protocol::Failure>,
     },
     RootPath {
         key: String,
@@ -261,6 +264,7 @@ pub struct Controller {
     root_inflight: usize,
     snapshot_jobs: BTreeMap<(String, u64, u64), tokio::task::AbortHandle>,
     root_jobs: BTreeMap<(String, u64), tokio::task::AbortHandle>,
+    version_jobs: tokio::task::JoinSet<(String, u64, Option<String>)>,
     upgrade_write: Option<tokio::sync::oneshot::Receiver<()>>,
     executable: std::path::PathBuf,
     executable_digest: String,
@@ -326,6 +330,7 @@ impl Controller {
             root_inflight: 0,
             snapshot_jobs: BTreeMap::new(),
             root_jobs: BTreeMap::new(),
+            version_jobs: tokio::task::JoinSet::new(),
             upgrade_write: None,
             executable,
             executable_digest,
@@ -405,11 +410,21 @@ impl Controller {
         if !self.coverage(now) {
             issues.push(Issue::new(
                 "discovery_failed",
-                "Discovery is incomplete, failed, or stale",
+                "No current, complete session list; check herdr session list --json",
             ));
         }
+        report_failures(
+            &mut issues,
+            "plugin.list",
+            self.roots.values().filter_map(|root| root.plugin_failure),
+        );
         let observation = self.observation(now);
         if observation.servers_unknown.is_some_and(|n| n > 0) {
+            report_failures(
+                &mut issues,
+                "agent.list",
+                self.servers.values().filter_map(|server| server.failure),
+            );
             issues.push(Issue::new(
                 "snapshot_stale",
                 "Some endpoints have no current valid observation",
@@ -498,6 +513,7 @@ impl Controller {
                     healthy: false,
                     last_check: None,
                     eligibility_checked: None,
+                    plugin_failure: None,
                     enabled: None,
                     last_enabled: None,
                     endpoints: BTreeSet::new(),
@@ -751,6 +767,7 @@ impl Controller {
             });
             self.root_jobs.insert(job_key, job.abort_handle());
         }
+        self.probe_versions(now);
         for (endpoint, s) in &mut self.servers {
             if s.busy || s.due > now || self.snapshot_inflight >= 8 {
                 continue;
@@ -766,10 +783,9 @@ impl Controller {
             }
             let (endpoint, generation, request, tx) =
                 (endpoint.clone(), s.generation, s.request, tx.clone());
-            let version = s.version.clone();
             let job_key = (endpoint.clone(), generation, request);
             let job = tokio::spawn(async move {
-                let result = protocol::snapshot(&endpoint, version).await;
+                let result = protocol::snapshot(&endpoint).await;
                 let _ = tx
                     .send(ResultEvent::Snapshot {
                         endpoint,
@@ -780,6 +796,33 @@ impl Controller {
                     .await;
             });
             self.snapshot_jobs.insert(job_key, job.abort_handle());
+        }
+    }
+    // Probe once per uninterrupted series of valid observations. These jobs
+    // have their own limit so a stalled ping never occupies a snapshot slot.
+    fn probe_versions(&mut self, now: u64) {
+        while let Some(job) = self.version_jobs.try_join_next() {
+            if let Ok((endpoint, generation, version)) = job
+                && let Some(server) = self.servers.get_mut(&endpoint)
+                && server.generation == generation
+                && server.observation.current(now)
+            {
+                server.version = version;
+            }
+        }
+        for (endpoint, server) in &mut self.servers {
+            if self.version_jobs.len() >= 8 {
+                break;
+            }
+            if server.version_requested || !server.observation.current(now) {
+                continue;
+            }
+            server.version_requested = true;
+            let (endpoint, generation) = (endpoint.clone(), server.generation);
+            self.version_jobs.spawn(async move {
+                let version = protocol::version(&endpoint).await;
+                (endpoint, generation, version)
+            });
         }
     }
     fn result(&mut self, result: ResultEvent, now: u64) {
@@ -819,6 +862,7 @@ impl Controller {
                         self.counters.discovery_failures += 1;
                     }
                 }
+                r.plugin_failure = eligibility.err();
                 match eligibility {
                     Ok(enabled) => {
                         r.enabled = Some(enabled);
@@ -855,24 +899,14 @@ impl Controller {
                     return;
                 }
                 s.busy = false;
-                s.transport_absent = result.as_ref().err().is_some_and(|e| {
-                    e.chain()
-                        .filter_map(|e| e.downcast_ref::<std::io::Error>())
-                        .any(|e| {
-                            matches!(
-                                e.kind(),
-                                std::io::ErrorKind::NotFound
-                                    | std::io::ErrorKind::ConnectionRefused
-                            )
-                        })
-                });
-                let valid = match result {
-                    Ok((agents, version)) => {
-                        s.version = Some(version);
-                        s.observation.commit(agents, now).is_ok()
-                    }
-                    Err(_) => false,
-                };
+                s.failure = result
+                    .and_then(|agents| {
+                        s.observation
+                            .commit(agents, now)
+                            .map_err(|_| protocol::Failure::Invalid)
+                    })
+                    .err();
+                let valid = s.failure.is_none();
                 if valid {
                     s.errors = 0;
                     s.absent_since = None;
@@ -881,6 +915,7 @@ impl Controller {
                 } else {
                     s.observation.fail();
                     s.version = None;
+                    s.version_requested = false;
                     s.generation += 1;
                     s.errors += 1;
                     self.counters.snapshot_failed += 1;
@@ -1037,6 +1072,7 @@ impl Controller {
         for job in std::mem::take(&mut self.root_jobs).values() {
             job.abort();
         }
+        self.version_jobs.abort_all();
         self.snapshot_inflight = 0;
         self.root_inflight = 0;
         for r in self.roots.values_mut() {
@@ -1044,12 +1080,15 @@ impl Controller {
             r.busy = false;
             r.healthy = false;
             r.enabled = None;
+            r.plugin_failure = None;
             r.due = now;
         }
         for s in self.servers.values_mut() {
             s.generation += 1;
             s.busy = false;
             s.version = None;
+            s.version_requested = false;
+            s.failure = None;
             s.observation.fail();
             s.due = now;
             s.trigger = "resume";
@@ -1170,7 +1209,10 @@ impl Controller {
             .collect();
         if complete {
             self.servers.retain(|e, s| {
-                if !relevant.contains(e) && s.transport_absent && !s.observation.current(now) {
+                if !relevant.contains(e)
+                    && s.failure == Some(protocol::Failure::Absent)
+                    && !s.observation.current(now)
+                {
                     let t = s.absent_since.get_or_insert(now);
                     now.saturating_sub(*t) < RETAIN_MS
                 } else {
@@ -1260,6 +1302,34 @@ impl Controller {
         Ok(())
     }
 }
+
+fn report_failures(
+    issues: &mut Vec<Issue>,
+    method: &str,
+    failures: impl Iterator<Item = protocol::Failure>,
+) {
+    use protocol::Failure;
+    // A shared status response reports each condition once, without exposing
+    // endpoint paths or repeating the same issue for every disconnected peer.
+    let reasons = failures
+        .map(|failure| match failure {
+            Failure::Rejected => ("rejected", "request rejected by Herdr; check API support"),
+            Failure::Invalid => ("invalid", "invalid response; check Herdr API compatibility"),
+            Failure::Timeout => ("timeout", "request timed out; check the Herdr server"),
+            Failure::Absent | Failure::Unavailable => (
+                "unavailable",
+                "no reply; check the Herdr server and local socket",
+            ),
+        })
+        .collect::<BTreeSet<_>>();
+    for (reason, message) in reasons {
+        issues.push(Issue::new(
+            &format!("{}_{reason}", method.replace('.', "_")),
+            &format!("{method}: {message}"),
+        ));
+    }
+}
+
 fn backoff(errors: u32) -> u64 {
     match errors {
         0 | 1 => 1000,

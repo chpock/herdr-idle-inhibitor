@@ -9,7 +9,7 @@ Use this guide to build, modify or test your own version. Ordinary users do not 
 - Rust/Cargo **1.99.0**. `rust-toolchain.toml` selects this version and includes rustfmt and Clippy when using rustup.
 - Git to obtain the repository.
 - Native linker/build tools: a C toolchain on Linux, Apple's command-line tools on macOS, or the Windows MSVC toolchain.
-- Herdr **0.9.3** and a [supported desktop/OS](compatibility.md) to run the plugin through Herdr.
+- Herdr **0.9.3 or later** with a [compatible API and supported desktop/OS](compatibility.md) to run the plugin through Herdr.
 - Python **3.13** for packaging scripts and their tests; Python is not a runtime dependency of the plugin.
 - Linux backend tests also need `dbus-daemon` for their isolated buses. Bubblewrap is useful for running process tests without access to an already-running monitor.
 

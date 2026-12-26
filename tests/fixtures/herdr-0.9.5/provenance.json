@@ -1,0 +1,10 @@
+{
+  "captured_at_utc": "2026-12-26T14:52:49.542494+00:00",
+  "herdr_version": "0.9.5",
+  "capture": "live local socket; normalized request and terminal IDs; retained pong version/protocol and terminal identity/status in response order",
+  "sensitive_fields_retained": false,
+  "files": [
+    "ping.json",
+    "agent-list.json"
+  ]
+}

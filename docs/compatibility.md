@@ -4,7 +4,17 @@
 
 ## Herdr and deployment scope
 
-The supported Herdr API version is **0.9.3**. Older/newer versions are rejected until supported explicitly. `min_herdr_version` in the plugin manifest is an installation minimum, not a promise that every subsequent API is compatible.
+Herdr **0.9.3** is the minimum for installation and linking. At runtime the monitor checks the JSON responses it uses, not the Herdr release number or the private binary protocol version. New JSON fields are ignored.
+
+| Operation | Required data |
+| --- | --- |
+| `herdr session list --json` | Session name, running state and local socket path |
+| `plugin.list` | Plugin ID, enabled state and installation directory |
+| `agent.list` | Terminal ID and agent status |
+
+The monitor checks the request ID and result type on socket replies. A failed call or an invalid reply cannot establish an empty list. A new agent status counts as unknown until the plugin understands its meaning. See [Missing or unknown work](troubleshooting.md#missing-or-unknown-work).
+
+After the first successful agent list, the monitor requests `ping` separately to display the server version in Diagnostics. If the version is unavailable, Diagnostics shows `Herdr: unknown`. The monitor checks again after an agent list failure and recovery or after waking. Monitoring and sleep prevention do not wait for the version.
 
 Run as the current user on the native host, with one active OS desktop session and any number of registered local Herdr servers. Remote-host control, WSL-to-Windows/container-to-host power bridges, other users' agents, and concurrent mixed-desktop/multi-seat sessions are outside this deployment scope.
 

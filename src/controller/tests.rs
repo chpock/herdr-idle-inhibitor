@@ -394,13 +394,10 @@ async fn short_suspend_resume_releases_and_requires_fresh_root_and_snapshot() {
         endpoint: endpoint.clone(),
         generation,
         request: 0,
-        result: Ok((
-            vec![Agent {
-                terminal_id: "t".into(),
-                agent_status: "working".into(),
-            }],
-            "0.9.3".into(),
-        )),
+        result: Ok(vec![Agent {
+            terminal_id: "t".into(),
+            agent_status: "working".into(),
+        }]),
     };
     c.result(snapshot(0), 0);
     let (tx, mut commands) = mpsc::channel(8);
@@ -579,13 +576,10 @@ async fn queued_pre_gap_results_are_invalidated_before_tick() {
             endpoint: e.clone(),
             generation: 0,
             request: 0,
-            result: Ok((
-                vec![Agent {
-                    terminal_id: "t".into(),
-                    agent_status: "working".into(),
-                }],
-                "0.9.3".into(),
-            )),
+            result: Ok(vec![Agent {
+                terminal_id: "t".into(),
+                agent_status: "working".into(),
+            }]),
         },
         40000,
     );
@@ -621,3 +615,5 @@ async fn pure_query_never_invalidates_generations_or_schedules_io() {
     assert!(native.try_recv().is_err());
     assert_eq!(c.counters.status_reads, 1);
 }
+
+mod herdr;

@@ -12,7 +12,7 @@ The plugin watches the agent states reported by your local Herdr sessions. While
 
 ## Requirements
 
-Use **Herdr 0.9.3** on your native desktop, as your normal user. No administrator helper or system service is needed.
+Install with **Herdr 0.9.3 or later** on your native desktop, as your normal user. No administrator helper or system service is needed.
 
 | System | Supported environment |
 | --- | --- |
@@ -20,7 +20,7 @@ Use **Herdr 0.9.3** on your native desktop, as your normal user. No administrato
 | macOS arm64 / x86_64 | macOS **13.0+** |
 | Windows x86_64 | Windows **10+**, native MSVC build |
 
-Other Herdr or Linux desktop versions are rejected rather than falling back to a sleep blocker that could also affect locking or manual sleep. See [Compatibility](docs/compatibility.md) for platform details and limitations.
+The monitor checks the JSON responses it needs. A new Herdr version alone does not require a plugin update. On Linux, the plugin still checks the desktop versions listed above. See [Compatibility](docs/compatibility.md) for details and limitations.
 
 The normal GitHub installation builds the plugin for you. Have [Rust/Cargo](https://rust-lang.org/tools/install/) **1.99.0** and native build tools available to Herdr: a C toolchain on Linux, Apple's command-line tools on macOS, or Microsoft C++ (MSVC) build tools on Windows. You do not need to clone the repository or build it manually. If you want an already-built executable instead, use [Advanced installation](docs/advanced-installation.md).
 

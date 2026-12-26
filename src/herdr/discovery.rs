@@ -1,3 +1,4 @@
+use super::Object;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio};
 use tokio::io::AsyncReadExt;
@@ -76,9 +77,9 @@ impl Registration {
     pub(crate) async fn running_endpoints(&self) -> anyhow::Result<Vec<String>> {
         let bytes =
             bounded_command(&self.herdr_bin, &["session", "list", "--json"], &self.env).await?;
-        let list: Sessions = serde_json::from_slice(&bytes)?;
+        let Object(list): Object<Sessions> = serde_json::from_slice(&bytes)?;
         let mut running = Vec::new();
-        for session in list.sessions {
+        for Object(session) in list.sessions {
             if session.running {
                 running.push(normalize_endpoint(&session.socket_path)?);
             } else {
@@ -111,7 +112,7 @@ struct Session {
 }
 #[derive(Deserialize)]
 struct Sessions {
-    sessions: Vec<Session>,
+    sessions: Vec<Object<Session>>,
 }
 
 pub(super) fn root_command(
@@ -213,4 +214,28 @@ pub fn normalize_endpoint(endpoint: &str) -> anyhow::Result<String> {
     {
         Ok(endpoint.into())
     } // Herdr names its pipe from this exact string; never case-fold it.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Object, Sessions};
+    use serde_json::json;
+
+    #[test]
+    fn discovery_accepts_additions_but_requires_named_session_fields() {
+        let parse =
+            |row| serde_json::from_value::<Object<Sessions>>(json!({"sessions":[row], "extra":1}));
+        let session =
+            json!({"name":"default", "running":true, "socket_path":"/local", "extra":true});
+        assert!(parse(session.clone()).is_ok());
+        for key in ["name", "running", "socket_path"] {
+            let mut bad = session.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(parse(bad.clone()).is_err(), "missing {key}");
+            bad[key] = json!(42);
+            assert!(parse(bad).is_err(), "mistyped {key}");
+        }
+        assert!(parse(json!(["default", true, "/local"])).is_err());
+        assert!(serde_json::from_value::<Object<Sessions>>(json!([[]])).is_err());
+    }
 }

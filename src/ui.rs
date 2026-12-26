@@ -408,7 +408,7 @@ impl Popup {
                         .age_ms
                         .map(|age| format!("{age}ms"))
                         .unwrap_or_else(|| "unknown".into()),
-                    server.version.as_deref().unwrap_or("unqualified")
+                    server.version.as_deref().unwrap_or("unknown")
                 ));
             }
         } else {

@@ -38,18 +38,17 @@ async fn stalled_native_peer_is_bounded_by_request_deadline() {
         // Keep the peer connected without replying until the client finishes.
         stream
     };
-    let client = protocol::snapshot(&endpoint, Some("0.9.3".into()));
+    let client = protocol::snapshot(&endpoint);
     let (_stream, result) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
         tokio::join!(server, client)
     })
     .await
     .expect("stalled request outlived the test deadline");
-    let error = result.unwrap_err();
-    assert!(error.is::<tokio::time::error::Elapsed>(), "{error:#}");
+    assert_eq!(result.unwrap_err(), protocol::Failure::Timeout);
 }
 
 #[tokio::test]
-async fn snapshots_ping_once_per_qualified_version_and_match_each_request() {
+async fn snapshots_and_diagnostic_ping_match_independent_requests() {
     use interprocess::local_socket::tokio::prelude::*;
     use serde_json::{Value, json};
     let dir = fixtures::tempdir();
@@ -61,7 +60,7 @@ async fn snapshots_ping_once_per_qualified_version_and_match_each_request() {
     let listener = peer::listen(&endpoint);
     let server = async {
         let mut ids = std::collections::BTreeSet::new();
-        for method in ["ping", "agent.list", "agent.list"] {
+        for method in ["agent.list", "ping", "agent.list"] {
             let mut stream = listener.accept().await.unwrap();
             let request: Value = peer::read(&mut stream).await.unwrap();
             assert_eq!(request["method"], method);
@@ -69,7 +68,7 @@ async fn snapshots_ping_once_per_qualified_version_and_match_each_request() {
             let id = request["id"].as_str().unwrap();
             assert!(ids.insert(id.to_owned()));
             let result = if method == "ping" {
-                json!({"type":"pong","version":"0.9.3"})
+                json!({"type":"pong","version":"0.9.5","protocol":22})
             } else {
                 json!({"type":"agent_list","agents":[]})
             };
@@ -81,12 +80,9 @@ async fn snapshots_ping_once_per_qualified_version_and_match_each_request() {
         }
     };
     let client = async {
-        let (agents, version) = protocol::snapshot(&endpoint, None).await.unwrap();
-        assert!(agents.is_empty());
-        assert_eq!(version, "0.9.3");
-        let (agents, version) = protocol::snapshot(&endpoint, Some(version)).await.unwrap();
-        assert!(agents.is_empty());
-        assert_eq!(version, "0.9.3");
+        assert!(protocol::snapshot(&endpoint).await.unwrap().is_empty());
+        assert_eq!(protocol::version(&endpoint).await.as_deref(), Some("0.9.5"));
+        assert!(protocol::snapshot(&endpoint).await.unwrap().is_empty());
     };
     tokio::time::timeout(std::time::Duration::from_secs(4), async {
         tokio::join!(client, server)
@@ -105,27 +101,43 @@ async fn discovery_retries_malformed_replies_but_stops_on_a_valid_empty_list() {
     let second = endpoint("discovered.sock");
     let registered = peer::listen(&first);
     let discovered = peer::listen(&second);
-    let server = async {
-        for (listener, result) in [
-            (registered, json!({"plugins":[]})),
-            (discovered, json!({"type":"plugin_list","plugins":[]})),
-        ] {
-            let mut stream = listener.accept().await.unwrap();
-            let request: Value = peer::read(&mut stream).await.unwrap();
-            assert_eq!(request["method"], "plugin.list");
-            let reply = json!({"id":request["id"], "result":result});
-            stream
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
-        }
-    };
     let peers = [second, endpoint("unreachable.sock")];
-    let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
-        tokio::join!(protocol::installation(vec![first], &peers), server)
-    })
-    .await
-    .unwrap();
-    assert!(answer.unwrap().is_none());
+    let invalid_path = json!({"type":"plugin_list","plugins":[{
+        "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":"relative",
+        "source":{"resolved_commit":{"new_format":true}}
+    }]});
+    let enabled = json!({"type":"plugin_list","plugins":[{
+        "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":dir.path()
+    }]});
+    for (malformed, fallback, expected) in [
+        (
+            json!({"plugins":[]}),
+            json!({"type":"plugin_list","plugins":[]}),
+            None,
+        ),
+        (invalid_path, enabled, Some((dir.path().to_owned(), true))),
+    ] {
+        let server = async {
+            for (listener, result) in [(&registered, malformed), (&discovered, fallback)] {
+                let mut stream = listener.accept().await.unwrap();
+                let request: Value = peer::read(&mut stream).await.unwrap();
+                assert_eq!(request["method"], "plugin.list");
+                let reply = json!({"id":request["id"], "result":result});
+                stream
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let client = async {
+            let answer = protocol::installation(vec![first.clone()], &peers).await;
+            assert_eq!(answer, Ok(expected));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .unwrap();
+    }
     assert!(protocol::installation(vec![], &[]).await.is_err());
 }

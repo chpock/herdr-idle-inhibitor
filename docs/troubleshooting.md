@@ -84,9 +84,15 @@ If you use GNOME/KDE, or the screen stays on even when this plugin is paused, in
 
 ## Missing or unknown work
 
-`discovery_failed` means coverage is incomplete/failed/stale. `snapshot_stale` means at least one endpoint has no trustworthy current snapshot. Unknown status values do not count as working or nonworking evidence.
+Open **Diagnostics** to see which operation failed. `Herdr: unknown` only means the server version is unavailable. Check the work and request rows separately.
 
-Check that Herdr 0.9.3 itself reports the relevant agent as `working`, the plugin is enabled under the relevant registered configuration root, and custom endpoints are registered or listed in [configuration](configuration.md#additional-local-endpoints). Do not expect monitoring of other users, arbitrary remote processes or tasks absent from Herdr's reports.
+- **`discovery_failed`:** the monitor lacks a current session list. Check `herdr session list --json` for the expected running sessions and socket paths.
+- **`agent.list`:** check `herdr agent list` in the affected session. Only `working` counts. An unfamiliar status is neither working nor confirmed idle. `snapshot_stale` means at least one server has no trustworthy current observation.
+- **`plugin.list`:** check `herdr plugin list --plugin herdr-idle-inhibitor --json` under the relevant Herdr configuration directory. The monitor needs confirmation that the plugin is enabled before it can acquire a request. If it cannot confirm any enabled installation, the monitor can exit. Diagnostics then shows that monitoring is unavailable instead of the last error.
+
+If a request times out or receives no reply, check that the server is running and its local socket is accessible. If Herdr rejects the request or returns an invalid response, check [API compatibility](compatibility.md#herdr-and-deployment-scope). A new release number alone does not stop monitoring.
+
+Check that custom endpoints are registered or listed in [configuration](configuration.md#additional-local-endpoints). Do not expect monitoring of other users, arbitrary remote processes or tasks absent from Herdr's reports.
 
 An incomplete non-null working count is a **lower bound**, not the exact machine-wide total. Repeated errors do not extend an existing request's bounded retention. Failure on one server does not erase fresh work on another.
 

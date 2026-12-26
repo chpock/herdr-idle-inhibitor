@@ -56,13 +56,19 @@ impl OwnedRequest for Held {
         Ok(())
     }
 }
+struct Capture {
+    ping: serde_json::Value,
+    ping_requests: AtomicUsize,
+    agents: serde_json::Value,
+}
+
 async fn fake_server(
     endpoint: String,
     working: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
     root: String,
     registry: Arc<AtomicUsize>,
-    capture: Option<Arc<serde_json::Value>>,
+    capture: Option<Arc<Capture>>,
 ) {
     let listener = peer::listen(&endpoint);
     loop {
@@ -81,14 +87,20 @@ async fn fake_server(
                 return;
             };
             let result = match q["method"].as_str().unwrap() {
-                "ping" => serde_json::json!({"type":"pong","version":"0.9.3"}),
+                "ping" => match capture {
+                    Some(capture) => {
+                        capture.ping_requests.fetch_add(1, Ordering::SeqCst);
+                        capture.ping.clone()
+                    }
+                    None => serde_json::json!({"type":"pong","version":"0.9.3"}),
+                },
                 "plugin.list" => {
                     registry.fetch_add(1, Ordering::SeqCst);
                     serde_json::json!({"type":"plugin_list","plugins":[{"plugin_id":"herdr-idle-inhibitor","plugin_root":root,"enabled":enabled.load(Ordering::SeqCst)}]})
                 }
                 "agent.list" => {
                     if let Some(capture) = capture {
-                        let mut result = capture.as_ref().clone();
+                        let mut result = capture.agents.clone();
                         if !working.load(Ordering::SeqCst) {
                             for a in result["agents"].as_array_mut().unwrap() {
                                 a["agent_status"] = serde_json::json!("done");
@@ -371,16 +383,32 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
 
 #[tokio::test]
 async fn minimized_live_capture_replays_through_controller_and_private_status() {
-    let frame: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/herdr-0.9.3/agent-list.json")).unwrap();
-    let captured = Arc::new(frame["result"].clone());
-    let expected = captured["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|a| a["agent_status"] == "working")
-        .count();
-    assert!(expected > 0);
+    replay_capture(
+        include_str!("fixtures/herdr-0.9.3/ping.json"),
+        include_str!("fixtures/herdr-0.9.3/agent-list.json"),
+        2,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn newer_herdr_capture_observes_work_and_releases_after_completion() {
+    replay_capture(
+        include_str!("fixtures/herdr-0.9.5/ping.json"),
+        include_str!("fixtures/herdr-0.9.5/agent-list.json"),
+        5,
+    )
+    .await;
+}
+
+async fn replay_capture(ping: &str, agents: &str, expected: usize) {
+    let result = |text| serde_json::from_str::<serde_json::Value>(text).unwrap()["result"].take();
+    let captured = Arc::new(Capture {
+        ping: result(ping),
+        ping_requests: AtomicUsize::new(0),
+        agents: result(agents),
+    });
+    let version = captured.ping["version"].as_str().unwrap().to_owned();
     let dir = fixtures::tempdir();
     let endpoint = |n: &str| {
         dir.path()
@@ -417,7 +445,7 @@ async fn minimized_live_capture_replays_through_controller_and_private_status() 
         enabled.clone(),
         dir.path().to_string_lossy().into_owned(),
         Default::default(),
-        Some(captured),
+        Some(captured.clone()),
     ));
     let fake = Fake::default();
     let paths = Paths {
@@ -462,6 +490,7 @@ async fn minimized_live_capture_replays_through_controller_and_private_status() 
     })
     .await;
     herdr_idle_inhibitor::status::Status::from_wire(status.clone()).unwrap();
+    assert_eq!(status["diagnostics"]["counters"]["snapshot_failed"], 0);
     assert_eq!(fake.acquires.load(Ordering::SeqCst), 1);
     assert!(
         status["diagnostics"]["counters"]["snapshot_valid"]
@@ -498,6 +527,11 @@ async fn minimized_live_capture_replays_through_controller_and_private_status() 
         .unwrap()
         .details
         .unwrap();
+    assert_eq!(details.servers.len(), 1);
+    assert_eq!(
+        details.servers[0].version.as_deref(),
+        Some(version.as_str())
+    );
     assert!(details.config.paused);
     assert_eq!(details.config.release_delay_secs, 7);
     assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), invalid);
@@ -555,9 +589,22 @@ async fn minimized_live_capture_replays_through_controller_and_private_status() 
             .unwrap()
             >= 2
     );
+    let ping_requests = captured.ping_requests.load(Ordering::SeqCst);
+    assert_eq!(
+        ping_requests, 1,
+        "polls and hooks need no new version lookup"
+    );
+    assert_eq!(done["diagnostics"]["counters"]["snapshot_failed"], 0);
     println!(
         "{}",
-        serde_json::json!({"experiment":"minimized_live_capture","working_agents_observed":expected,"initial_counters":status["diagnostics"]["counters"],"completion_counters":done["diagnostics"]["counters"],"native_acquires":fake.acquires.load(Ordering::SeqCst),"native_releases":fake.releases.load(Ordering::SeqCst)})
+        serde_json::json!({
+            "experiment":"minimized_live_capture", "herdr":version,
+            "working_agents_observed":expected, "ping_requests":ping_requests,
+            "initial_counters":status["diagnostics"]["counters"],
+            "completion_counters":done["diagnostics"]["counters"],
+            "native_acquires":fake.acquires.load(Ordering::SeqCst),
+            "native_releases":fake.releases.load(Ordering::SeqCst),
+        })
     );
     enabled.store(false, Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(8), owner)
