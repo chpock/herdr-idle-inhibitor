@@ -73,11 +73,15 @@ These are illustrative paths, not defaults. URLs, NULs and Windows remote UNC pa
 ## Editing and persistence
 
 - Open the separate **Settings** window from Main with `s`. Left / Right adjusts the delay or Linux method and saves immediately through acknowledged operations on the shared monitor. Displayed values are effective settings read back from the monitor, not predictions. `Esc` returns to Main; `q` or Ctrl+C closes without returning.
-- Manual edits load automatically. Every two seconds, the running monitor checks the file's modification time and size; unchanged files are not reread or reparsed. No popup, Herdr event or restart is needed.
+- The running monitor checks the file's modification time and size every two seconds.
+  If both stay the same, a manual edit can go unnoticed until a save detects the conflict.
+  No popup, Herdr event or restart is needed for edits that change either value.
 - Saving through a temporary file and renaming it over `config.toml` is supported. The application records its own saves so they do not trigger a redundant reload.
 - Invalid edits keep the last valid runtime settings and show a persistent popup warning with the full error in Diagnostics / JSON diagnostics. The invalid file is not overwritten or repeatedly parsed; correct and save it to retry. With an invalid startup file, new acquisition stays disabled until the file is corrected.
 - If the file disappears, it is recreated with the current runtime settings rather than resetting preferences. Filesystem access/creation failures are reported and retried at the same two-second interval.
-- If an external edit has not loaded yet, a popup save is rejected rather than silently overwriting it. Wait for automatic loading before retrying. Fix invalid edits first.
+- If a popup save detects a different file, it refuses to overwrite the edit.
+  The next scheduled check reads the changed contents even if the modification time and size stayed the same.
+  Wait for valid settings to load before retrying. Fix invalid edits first.
 - Pause applies in memory even if saving fails, with **PAUSE NOT SAVED** visible. Automatic loading does not undo that unsaved Pause. Use Resume to save an unpaused state, or save `paused = true` to persist the live Pause; recreating a deleted file also preserves and saves it.
 
 Checks run in the existing monitor loop without an OS file-watcher service or additional thread. They are scheduling targets, not a hard real-time guarantee. `status --json` and passive popup refreshes only read monitor state; they do not trigger configuration checks or file creation.

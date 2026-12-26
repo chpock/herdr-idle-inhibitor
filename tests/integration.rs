@@ -9,6 +9,7 @@ use herdr_idle_inhibitor::{
     backend::{Kind, OwnedRequest, PowerBackend},
     herdr::discovery::Registration,
     runtime::{
+        config::{Config, SettingsPatch},
         ipc::{self, Operation},
         paths::Paths,
     },
@@ -139,6 +140,95 @@ async fn wait_status(
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+#[tokio::test]
+async fn same_stamp_save_conflict_loads_on_schedule_through_private_transport() {
+    let dir = fixtures::tempdir();
+    let paths = Paths {
+        config: dir.path().join("config.toml"),
+        state: dir.path().join("logs"),
+        runtime: dir.path().join("runtime"),
+        endpoint: dir
+            .path()
+            .join("control.sock")
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let edit = |delay| {
+        let text = format!("release_delay_secs = {delay}\n");
+        std::fs::write(&paths.config, &text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&paths.config)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let meta = std::fs::metadata(&paths.config).unwrap();
+        (text, (meta.len(), meta.modified().unwrap()))
+    };
+    let (_, stamp) = edit(5);
+
+    let fake = Fake::default();
+    let task = tokio::spawn(herdr_idle_inhibitor::controller::serve_with(
+        paths.clone(),
+        Box::new(fake.clone()),
+    ));
+    wait_status(&paths.endpoint, |s| {
+        s["monitor"]["snapshot_seq"].as_u64().unwrap() > 0
+    })
+    .await;
+    let (text, edited_stamp) = edit(7);
+    assert_eq!(stamp, edited_stamp);
+    let effective = async || {
+        ipc::query(&paths.endpoint, Operation::GetStatus { details: true })
+            .await
+            .unwrap()
+            .details
+            .unwrap()
+            .config
+    };
+    assert_eq!(effective().await, Config::default());
+    let rejected = ipc::query(
+        &paths.endpoint,
+        Operation::ApplySettings {
+            patch: SettingsPatch {
+                release_delay_secs: Some(6),
+                linux_backend: Some("gnome".into()),
+                ..SettingsPatch::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rejected.error.as_ref().map(|issue| issue.code.as_str()),
+        Some("control_failed")
+    );
+    let conflicted = |s: &serde_json::Value| {
+        s["diagnostics"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["code"] == "config_write_or_reload_failed")
+    };
+    assert!(conflicted(&rejected.status));
+    assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), text);
+    // Do not assume another client can beat the next scheduled poll. Unit
+    // tests check the effective settings before that tick with a fixed clock.
+    wait_status(&paths.endpoint, |s| !conflicted(s)).await;
+    assert_eq!(
+        effective().await,
+        Config {
+            release_delay_secs: 7,
+            ..Default::default()
+        }
+    );
+    assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), text);
+    assert_eq!(fake.acquires.load(Ordering::SeqCst), 0);
+    assert_eq!(fake.releases.load(Ordering::SeqCst), 0);
+
+    task.abort();
+    let _ = task.await;
 }
 #[tokio::test]
 async fn real_transport_controller_replay_two_servers_pause_and_read_counters() {
