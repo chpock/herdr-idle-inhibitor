@@ -15,6 +15,34 @@ fn resume_requires_a_session_even_when_the_bus_is_unset() {
     assert!(boot.session.bus.is_none());
 }
 
+#[test]
+fn resume_validates_unregistered_publications_without_opening_them() {
+    let dir = crate::fixtures::tempdir();
+    let root = dir.path().join("not-yet-registered");
+    let digest = "ab".repeat(32);
+    let accepts = |updates: BTreeMap<PathBuf, String>| {
+        let state = serde_json::json!({
+            "paths": {"config":dir.path().join("config"),"state":dir.path().join("state"),
+                      "runtime":dir.path().join("runtime"),"endpoint":"unused"},
+            "session":{"desktop":"test", "bus":null}, "registrations":[], "legacy_endpoints":[],
+            "deferred_updates": updates,
+        });
+        serde_json::from_value::<Handoff>(state).is_ok_and(|boot| boot.validate_resume().is_ok())
+    };
+    assert!(accepts(BTreeMap::from([(root.clone(), digest.clone())])));
+    assert!(!accepts(BTreeMap::from([(root.clone(), "z".repeat(64))])));
+    assert!(!accepts(BTreeMap::from([(
+        PathBuf::from("relative"),
+        digest.clone()
+    )])));
+    assert!(!accepts(
+        (0..129)
+            .map(|i| (root.join(i.to_string()), digest.clone()))
+            .collect()
+    ));
+    assert!(!root.exists());
+}
+
 #[tokio::test]
 async fn unfinished_queue_files_do_not_count_as_committed_activations() {
     let dir = crate::fixtures::tempdir();
@@ -64,7 +92,12 @@ fn metadata_hits_do_not_postpone_content_verification() {
     let mut tracker = SourceTracker::new(fingerprint(&path).unwrap(), path.clone());
     let inspect = |tracker: &mut SourceTracker, ms| {
         tracker
-            .inspect_at("root", &path, stamp.clone(), ms)
+            .inspect_at(
+                SourceKey::Installed(path.clone()),
+                &path,
+                Ok(stamp.clone()),
+                ms,
+            )
             .unwrap()
     };
     assert_eq!(inspect(&mut tracker, 5000), None);
@@ -93,7 +126,12 @@ fn revalidation_keeps_other_installations_baselines_and_rejected_digests() {
     let mut tracker = SourceTracker::new(fingerprint(&source).unwrap(), source);
     let inspect = |tracker: &mut SourceTracker, ms| {
         tracker
-            .inspect_at("other", &path, stamp.clone(), ms)
+            .inspect_at(
+                SourceKey::Installed(path.clone()),
+                &path,
+                Ok(stamp.clone()),
+                ms,
+            )
             .unwrap()
     };
     assert_eq!(inspect(&mut tracker, 0), None);
@@ -105,6 +143,43 @@ fn revalidation_keeps_other_installations_baselines_and_rejected_digests() {
     let replacement = inspect(&mut tracker, 180_000).unwrap();
     assert_eq!(replacement.digest, fingerprint(&path).unwrap());
     assert_eq!(tracker.fingerprints_read(), 4);
+}
+
+#[test]
+fn a_retry_requires_a_completed_read_and_still_respects_rejected_bytes() {
+    let dir = crate::fixtures::tempdir();
+    let source = dir.path().join("loaded");
+    let peer = dir.path().join("peer");
+    fs::write(&source, b"running").unwrap();
+    fs::write(&peer, b"published").unwrap();
+    let digest = fingerprint(&peer).unwrap();
+    let mut tracker = SourceTracker::new(fingerprint(&source).unwrap(), source);
+    // Neither an ordinary first encounter nor an unchanged later check is
+    // grounds for switching to a different installation.
+    assert!(tracker.inspect("peer", &peer).unwrap().is_none());
+    tracker.retry(&peer);
+    fs::remove_file(&peer).unwrap();
+    assert!(tracker.inspect("peer", &peer).unwrap().is_none());
+    assert!(tracker.retry_paths.contains(&peer));
+    fs::write(&peer, b"published").unwrap();
+    assert_eq!(
+        tracker.inspect("peer", &peer).unwrap().unwrap().digest,
+        digest
+    );
+    assert!(!tracker.retry_paths.contains(&peer));
+    assert!(tracker.inspect("peer", &peer).unwrap().is_none());
+    assert_eq!(tracker.fingerprints_read(), 2);
+
+    fs::write(&peer, b"another build").unwrap();
+    assert_eq!(
+        tracker.inspect("peer", &peer).unwrap().unwrap().digest,
+        fingerprint(&peer).unwrap()
+    );
+
+    tracker.reject(digest.clone());
+    fs::write(&peer, b"published").unwrap();
+    tracker.retry(&peer);
+    assert!(tracker.inspect("peer", &peer).unwrap().is_none());
 }
 
 fn pending_publication(root: &Path) -> (Publication, Stamp) {

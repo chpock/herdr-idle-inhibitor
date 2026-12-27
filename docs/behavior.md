@@ -89,6 +89,20 @@ Herdr builds a GitHub replacement in a separate directory before publishing it. 
 
 The worker has 30 seconds to verify that the installed executable and Herdr's registered directory and revision match the prepared update. If the registry matches but the contents differ, the worker checks the file again after one second, or sooner if the path or metadata changes or the wait is about to expire. A missing file or a temporary Windows file lock can delay the check but does not extend the deadline.
 
+If the plugin is disabled in the installation Herdr just updated, the files are installed successfully without switching the shared monitor to that version.
+Other enabled installations keep using the running monitor.
+If the installer had to stop it to replace files, the updater resumes the previous version for an enabled peer.
+If no monitor was running, only an independent enabled installation can start one, using its own executable.
+
+For a deferred update, the updater tells the running monitor which installation changed and sends the executable's checksum.
+The monitor remembers the update even if that installation has not yet registered a server.
+It checks the file against the checksum only after a new Herdr query confirms that the plugin is enabled in that installation.
+If the updater restarts the same executable or restores it after a failed switch, it preserves pending updates.
+A successful switch to different executable contents cancels earlier pending switches, not the server registrations.
+Enabling one of those installations later does not undo the switch.
+Enabling an unchanged copy in a different directory does not by itself switch the monitor.
+If there is no running monitor, the next normal startup uses the installed files.
+
 Long-lived monitors execute immutable, content-addressed copies under the application's [state directory](configuration.md#file-locations), rather than holding the installed executable or checkout working directory open. This lets Windows replace the installation. A popup still runs from the installation; update coordination can close it to release that file. In-place developer builds must close their Windows popup themselves.
 
 The resident monitor checks for updates without waiting for a new Herdr event. It reads the executable when its path or file metadata changes. A same-size rewrite can leave the timestamps unchanged, so the monitor also rereads the file on the first check at least a minute after the last full read. It compares contents, not package versions. Identical contents do not restart it. Separate unchanged installations do not make it oscillate between them.

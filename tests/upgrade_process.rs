@@ -39,6 +39,7 @@ struct Fixture {
     old: cache::Binary,
     registration: Registration,
     snapshots: Arc<AtomicUsize>,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
     servers: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Drop for Fixture {
@@ -60,7 +61,7 @@ impl Drop for Fixture {
 
 fn spawn_peer(
     session: &str,
-    plugin: serde_json::Value,
+    plugin: impl Fn() -> serde_json::Value + Send + 'static,
     counter: Arc<AtomicUsize>,
 ) -> tokio::task::JoinHandle<()> {
     let listener = peer::listen(session);
@@ -69,7 +70,7 @@ fn spawn_peer(
             let Ok(mut stream) = listener.accept().await else {
                 break;
             };
-            let plugin = plugin.clone();
+            let plugin = plugin();
             let counter = counter.clone();
             tokio::spawn(async move {
                 let request: serde_json::Value = peer::read(&mut stream).await.unwrap();
@@ -196,6 +197,32 @@ impl Fixture {
         Self::launch(count, true, true).await
     }
     async fn launch(count: usize, cached: bool, saved_pause: bool) -> Self {
+        Self::launch_from(count, cached, saved_pause, false).await
+    }
+
+    async fn launch_from(
+        count: usize,
+        cached: bool,
+        saved_pause: bool,
+        other_source: bool,
+    ) -> Self {
+        Self::on_desktop(
+            count,
+            cached,
+            saved_pause,
+            other_source,
+            std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        )
+        .await
+    }
+
+    async fn on_desktop(
+        count: usize,
+        cached: bool,
+        saved_pause: bool,
+        other_source: bool,
+        desktop: String,
+    ) -> Self {
         let mut dir = Diagnostics::new(fixtures::tempdir(), None);
         let root = dir.path().join("installed");
         let executable = cache::installed(&root);
@@ -260,7 +287,7 @@ impl Fixture {
                 "HERDR_CONFIG_PATH".into(),
                 sessions.to_string_lossy().into_owned(),
             )]),
-            desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            desktop,
             bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
         };
         if count > 0 {
@@ -276,15 +303,30 @@ impl Fixture {
             &serde_json::json!({"result":{"plugins":[plugin.clone()]}}),
         );
         let snapshots = Arc::new(AtomicUsize::new(0));
-        let server = spawn_peer(&session, plugin, snapshots.clone());
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = enabled.clone();
+        let server = spawn_peer(
+            &session,
+            move || {
+                let mut reply = plugin.clone();
+                reply["enabled"] = flag.load(Ordering::SeqCst).into();
+                reply
+            },
+            snapshots.clone(),
+        );
         let mut boot = Handoff {
             paths: paths.clone(),
-            session: (&registration).into(),
-            registrations: vec![registration.clone()],
+            source: Some(if other_source {
+                cache::installed(&dir.path().join("other-install"))
+            } else {
+                executable.clone()
+            }),
             legacy_endpoints: vec![],
             effective_pause: (!saved_pause).then_some(true),
-            source: Some(executable.clone()),
+            session: (&registration).into(),
+            registrations: vec![registration.clone()],
             rejected_updates: Default::default(),
+            deferred_updates: Default::default(),
         };
         for i in 0..count {
             let path = dir.path().join(format!("extra-{i}.sock"));
@@ -294,6 +336,11 @@ impl Fixture {
             });
         }
         let boot_path = dir.path().join("boot.json");
+        if cached && other_source {
+            // Model a peer whose first readable image is the publication.
+            // A pre-install scan must not accidentally give it a baseline.
+            std::fs::remove_file(&executable).unwrap();
+        }
         private_json(&boot_path, &boot);
         dir.spawn(
             "monitor",
@@ -315,6 +362,7 @@ impl Fixture {
             old,
             registration,
             snapshots,
+            enabled,
             servers: vec![server],
         }
     }
@@ -384,13 +432,20 @@ impl Fixture {
         directory
     }
     fn publish(&self, commit: &str) {
+        self.publish_with_state(commit, true);
+    }
+    fn publish_with_state(&self, commit: &str, enabled: bool) {
         let target = cache::installed(&self.root);
         let replacement = target.with_extension("new");
         std::fs::copy(&self.candidate.path, &replacement).unwrap();
         std::fs::rename(replacement, target).unwrap();
-        self.publish_registry(commit);
+        self.set_registry(commit, enabled);
     }
     fn publish_registry(&self, commit: &str) {
+        self.set_registry(commit, true);
+    }
+    fn set_registry(&self, commit: &str, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
         // A concurrent fake CLI must read one complete JSON response. Writing
         // in place makes the registry briefly empty between truncate and write.
         let registry = PathBuf::from(format!(
@@ -400,7 +455,7 @@ impl Fixture {
         let next = tempfile::NamedTempFile::new_in(self._dir.path()).unwrap();
         private_json(
             next.path(),
-            &serde_json::json!({"result":{"plugins":[{"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":self.root,"source":{"kind":"github","resolved_commit":commit}}]}}),
+            &serde_json::json!({"result":{"plugins":[{"plugin_id":"herdr-idle-inhibitor","enabled":enabled,"plugin_root":self.root,"source":{"kind":"github","resolved_commit":commit}}]}}),
         );
         next.persist(registry).unwrap();
     }
@@ -1222,3 +1277,6 @@ async fn monitor_without_handover_metadata_is_rejected_without_changing_registra
 
 #[path = "upgrade_process/recovery.rs"]
 mod recovery;
+
+#[path = "upgrade_process/disabled.rs"]
+mod disabled;

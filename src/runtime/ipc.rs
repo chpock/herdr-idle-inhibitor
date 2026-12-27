@@ -6,7 +6,10 @@ use crate::{
 };
 use interprocess::local_socket::tokio::Stream;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 use tokio::{io::AsyncWriteExt, sync::oneshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +36,11 @@ pub enum Operation {
         patch: SettingsPatch,
     },
     ReloadSettings,
+    /// A verified publication, not permission to run it or register a server.
+    DeferUpdate {
+        plugin_root: PathBuf,
+        digest: String,
+    },
     PrepareUpgrade,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +88,30 @@ impl From<&Registration> for DesktopSession {
     }
 }
 
+pub(crate) const ROOT_LIMIT: usize = 128;
+
+pub(crate) fn validate_publication(root: &Path, digest: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        root.is_absolute()
+            && !root.as_os_str().as_encoded_bytes().contains(&0)
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid published image"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_deferred(updates: &BTreeMap<PathBuf, String>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        updates.len() <= ROOT_LIMIT,
+        "too many deferred installations"
+    );
+    for (root, digest) in updates {
+        validate_publication(root, digest)?;
+    }
+    Ok(())
+}
+
 /// Monitor identity and live state carried only in private, detailed replies.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeInfo {
@@ -93,6 +125,8 @@ pub struct RuntimeInfo {
     pub effective_pause: Option<bool>,
     #[serde(default)]
     pub rejected_updates: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deferred_updates: BTreeMap<PathBuf, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

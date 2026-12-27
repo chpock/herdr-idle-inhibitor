@@ -47,18 +47,22 @@ pub struct Publication {
     pub expected_commit: Option<String>,
 }
 impl Publication {
+    fn registry_matches(&self, plugin: &Plugin, linked_source: bool) -> bool {
+        plugin.plugin_id == crate::herdr::discovery::PLUGIN_ID
+            && Path::new(&plugin.plugin_root) == self.plugin_root
+            && (linked_source
+                || self.expected_commit.as_ref().is_none_or(|commit| {
+                    plugin
+                        .source
+                        .as_ref()
+                        .and_then(|s| s.resolved_commit.as_ref())
+                        == Some(commit)
+                }))
+    }
+
+    /// Immediate activation requires both a complete publication and an enabled source.
     pub fn ready(&self, plugin: &Plugin) -> anyhow::Result<bool> {
-        if plugin.plugin_id != crate::herdr::discovery::PLUGIN_ID
-            || !plugin.enabled
-            || Path::new(&plugin.plugin_root) != self.plugin_root
-            || self.expected_commit.as_ref().is_some_and(|commit| {
-                plugin
-                    .source
-                    .as_ref()
-                    .and_then(|s| s.resolved_commit.as_ref())
-                    != Some(commit)
-            })
-        {
+        if !plugin.enabled || !self.registry_matches(plugin, false) {
             return Ok(false);
         }
         match fingerprint(&self.executable) {
@@ -119,9 +123,9 @@ impl Publication {
     }
 }
 
-#[derive(Debug)]
-struct Observed {
-    image: Binary,
+#[derive(Debug, Clone)]
+pub(crate) struct Observed {
+    pub(crate) image: Binary,
     stamp: Stamp,
     recheck_at_ms: u64,
 }
@@ -152,21 +156,31 @@ impl Observed {
     }
 }
 
+// Callers that track a named source can move it between paths. The
+// controller tracks installations instead, using the same native path
+// equality as the publication and retry maps (including Windows prefixes).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceKey {
+    Named(String),
+    Installed(PathBuf),
+}
+
 #[derive(Debug)]
 pub struct SourceTracker {
     loaded: String,
     source: PathBuf,
-    roots: BTreeMap<String, Observed>,
-    retry_paths: std::collections::BTreeSet<PathBuf>,
+    samples: BTreeMap<SourceKey, Observed>,
+    retry_paths: BTreeSet<PathBuf>,
     fingerprints_read: u64,
     rejected: BTreeSet<String>,
 }
+
 impl SourceTracker {
     pub fn new(loaded: String, source: PathBuf) -> Self {
         Self {
             loaded,
             source,
-            roots: BTreeMap::new(),
+            samples: BTreeMap::new(),
             retry_paths: Default::default(),
             fingerprints_read: 0,
             rejected: Default::default(),
@@ -179,40 +193,113 @@ impl SourceTracker {
         self.fingerprints_read
     }
     pub fn retry(&mut self, path: &Path) {
-        self.roots.retain(|_, root| root.image.path != path);
         self.retry_paths.insert(path.into());
     }
+    pub(crate) fn take_retry(&mut self, path: &Path) -> bool {
+        self.retry_paths.remove(path)
+    }
+
+    // Keep disabled installations' baselines but not a history of relinks.
+    // The running executable's source is special even before it registers.
+    pub(crate) fn retain_sources(&mut self, active: impl Fn(&Path) -> bool) {
+        self.samples
+            .retain(|_, sample| sample.image.path == self.source || active(&sample.image.path));
+        self.retry_paths.retain(|path| active(path));
+    }
+
     pub fn inspect(&mut self, key: &str, path: &Path) -> anyhow::Result<Option<Binary>> {
-        let stamp = match Stamp::read(path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        self.inspect_at(key, path, stamp, crate::clock::now_ms())
+        self.inspect_at(
+            SourceKey::Named(key.into()),
+            path,
+            Stamp::read(path),
+            crate::clock::now_ms(),
+        )
     }
 
     fn inspect_at(
         &mut self,
-        key: &str,
+        key: SourceKey,
         path: &Path,
-        stamp: Stamp,
+        stamp: io::Result<Stamp>,
         now_ms: u64,
     ) -> anyhow::Result<Option<Binary>> {
-        let old = self.roots.get(key);
+        let Some(sample) = self.select(&key, path, stamp, now_ms)? else {
+            return Ok(None);
+        };
+        let image = sample.image.clone();
+        self.samples.insert(key, sample);
+        Ok(Some(image))
+    }
+
+    // A discovery configuration can move between installations, and a new
+    // configuration can name a file we have already checked. Only an actual
+    // relink (explicit retry) or changed contents warrant a new selection.
+    pub(crate) fn inspect_installed(&mut self, path: &Path) -> anyhow::Result<Option<Observed>> {
+        self.select(
+            &SourceKey::Installed(path.into()),
+            path,
+            Stamp::read(path),
+            crate::clock::now_ms(),
+        )
+    }
+
+    pub(crate) fn record_installed(&mut self, sample: Observed) {
+        self.samples
+            .insert(SourceKey::Installed(sample.image.path.clone()), sample);
+    }
+
+    fn select(
+        &mut self,
+        key: &SourceKey,
+        path: &Path,
+        stamp: io::Result<Stamp>,
+        now_ms: u64,
+    ) -> anyhow::Result<Option<Observed>> {
+        let stamp = match stamp {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        // Bypass the cache for a retry, but preserve its baseline until a
+        // read succeeds. A relink may be withdrawn while the file is missing.
+        let old = self
+            .samples
+            .get(key)
+            .filter(|_| !self.retry_paths.contains(path));
         let Some(observed) = Observed::read_if_due(old, path, stamp, now_ms, SOURCE_RECHECK_MS)?
         else {
             return Ok(None);
         };
         self.fingerprints_read += 1;
         let digest = &observed.image.digest;
-        let changed = old.map_or_else(
-            || path == self.source || self.retry_paths.contains(path),
-            |o| o.image.digest != *digest,
-        );
-        let candidate = (changed && *digest != self.loaded && !self.rejected.contains(digest))
-            .then(|| observed.image.clone());
-        self.roots.insert(key.into(), observed);
-        Ok(candidate)
+        // A retry is consumed only by a completed read, never by missing
+        // metadata or a failed fingerprint. Other installations normally
+        // establish a baseline on their first inspection.
+        let changed = self.retry_paths.remove(path)
+            || old.map_or_else(|| path == self.source, |o| o.image.digest != *digest);
+        if changed && *digest != self.loaded && !self.rejected.contains(digest) {
+            // Until the caller accepts the selection, keep the last baseline
+            // and force a comparison even if the metadata has not changed.
+            // A failed relink must neither hide a genuine edit from another
+            // configuration nor force it to switch to unchanged bytes.
+            if let Some(previous) = self.samples.get_mut(key) {
+                previous.recheck_at_ms = 0;
+            } else if path != self.source {
+                // A forced read may be our very first view of this peer.
+                // Compare later edits to these bytes, not to the next edit.
+                // The running source already has a baseline: the loaded image.
+                self.samples.insert(
+                    key.clone(),
+                    Observed {
+                        recheck_at_ms: 0,
+                        ..observed.clone()
+                    },
+                );
+            }
+            return Ok(Some(observed));
+        }
+        self.samples.insert(key.clone(), observed);
+        Ok(None)
     }
 }
 
@@ -227,6 +314,9 @@ pub struct Handoff {
     pub source: Option<PathBuf>,
     #[serde(default)]
     pub rejected_updates: BTreeSet<String>,
+    // Transfer pending file identities, never the old owner's eligibility.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deferred_updates: BTreeMap<PathBuf, String>,
 }
 impl Handoff {
     pub(crate) fn captured(info: RuntimeInfo) -> Self {
@@ -238,6 +328,7 @@ impl Handoff {
             effective_pause: info.effective_pause,
             source: Some(info.source),
             rejected_updates: info.rejected_updates,
+            deferred_updates: info.deferred_updates,
         }
     }
 
@@ -268,6 +359,7 @@ impl Handoff {
                         && digest.bytes().all(|b| b.is_ascii_hexdigit())),
             "invalid rejected update identities"
         );
+        ipc::validate_deferred(&self.deferred_updates)?;
         for r in &self.registrations {
             validate(r)?;
         }
@@ -468,11 +560,110 @@ async fn register(paths: &Paths, registration: Registration) -> anyhow::Result<(
     Ok(())
 }
 
+struct ActivationDrain<'a> {
+    launch: &'a Launch,
+    boot: &'a mut Handoff,
+    directory: &'a Path,
+    running: bool,
+    // Temporary and disk arrivals share a probe order for this drain only.
+    // A socket here is not a registration accepted by the retiring owner.
+    admission_peers: BTreeMap<String, Vec<String>>,
+}
+
+impl ActivationDrain<'_> {
+    // Apply the same admission rule to temporary IPC and disk records, even
+    // after an earlier hook started the monitor. An inactive foreign desktop
+    // must not leave the new owner's session in conflict.
+    async fn deliver(&mut self, registration: Registration) -> anyhow::Result<bool> {
+        if let Launch::Disabled { publisher, .. } = self.launch {
+            let key = registration.root_key();
+            if key == publisher.key || registration.plugin_root == publisher.directory {
+                return Ok(false);
+            }
+            let peers = self.admission_peers.entry(key).or_insert_with_key(|key| {
+                self.boot
+                    .registrations
+                    .iter()
+                    .filter(|r| r.root_key() == *key)
+                    .map(|r| r.endpoint.clone())
+                    .collect()
+            });
+            // Even a disabled reply establishes which peer answered for a
+            // new configuration. Recheck it rather than caching its verdict
+            // or letting another hook bypass it by using a different socket.
+            if !peers.contains(&registration.endpoint) {
+                peers.push(registration.endpoint.clone());
+            }
+            let ordered = peers.iter().map(|endpoint| (None, endpoint)).collect();
+            let Some((root, _)) = enabled_installation(ordered, Duration::from_secs(1)).await?
+            else {
+                return Ok(false);
+            };
+            anyhow::ensure!(
+                root == registration.plugin_root,
+                "queued installation changed"
+            );
+            // The last enabled installation can disappear during the Herdr
+            // round trip. Only a free singleton, never a failed socket call,
+            // authorizes a restart for this independently verified hook.
+            if self.running {
+                match register(&self.boot.paths, registration.clone()).await {
+                    Ok(()) => return Ok(true),
+                    Err(error) if Owner::claim(self.boot.paths.clone())?.is_none() => {
+                        return Err(error);
+                    }
+                    Err(_) => self.running = false,
+                }
+            }
+        }
+        if !self.running {
+            self.start(&registration).await?;
+            self.running = true;
+        }
+        register(&self.boot.paths, registration).await?;
+        Ok(true)
+    }
+
+    async fn start(&mut self, registration: &Registration) -> anyhow::Result<()> {
+        let staged;
+        let image = match self.launch {
+            Launch::Selected { image, .. } => image,
+            Launch::Disabled { previous, .. } => {
+                if let Some(previous) = previous {
+                    // A new hook can justify restoring the previous session, but
+                    // cannot replace the desktop of its inherited registrations.
+                    anyhow::ensure!(
+                        registration.bus == self.boot.session.bus
+                            && ((self.boot.registrations.is_empty()
+                                && self.boot.legacy_endpoints.is_empty())
+                                || registration.desktop == self.boot.session.desktop),
+                        "queued desktop differs from the previous monitor"
+                    );
+                    return spawn_monitor(previous, self.boot, self.directory).await;
+                } else {
+                    // No former owner: the enabled installation supplies its own
+                    // executable. current_exe() belongs to the disabled publisher.
+                    let source = super::cache::installed(&registration.plugin_root);
+                    staged = super::cache::stage(&source, &self.boot.paths.state)?;
+                    anyhow::ensure!(
+                        probe(&source).await?,
+                        "queued installation cannot resume monitoring"
+                    );
+                    self.boot.source = Some(source);
+                    &staged
+                }
+            }
+        };
+        self.boot.session = DesktopSession::from(registration);
+        spawn_monitor(image, self.boot, self.directory).await
+    }
+}
+
 // Called under queue.lock. A crash can leave NamedTempFile entries behind;
 // accept only published names, including UUID records left by an earlier writer.
 async fn replay_queued(
     paths: &Paths,
-    mut first_install: Option<(&Binary, &mut Handoff, &Path)>,
+    mut drain: Option<&mut ActivationDrain<'_>>,
 ) -> anyhow::Result<()> {
     let entries = match std::fs::read_dir(paths.runtime.join("pending")) {
         Ok(entries) => entries,
@@ -507,6 +698,23 @@ async fn replay_queued(
     // A previous writer could publish several UUID records for one request.
     // Share only successful replies within this drain, never across retries.
     let mut acknowledged = BTreeSet::new();
+    // A stale disk request is not proof of another active desktop. Use
+    // the established owner's session for the whole batch. An empty owner
+    // still decides its first registration (including the bus check) live.
+    let mut replay_session = if records.is_empty() || drain.as_ref().is_some_and(|d| !d.running) {
+        None
+    } else if let Some(d) = &drain
+        && (!d.boot.registrations.is_empty() || !d.boot.legacy_endpoints.is_empty())
+    {
+        Some(d.boot.session.clone())
+    } else {
+        let reply = ipc::query(&paths.endpoint, Operation::GetStatus { details: true })
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot verify replay owner: {}", e.code))?;
+        let info = runtime_info(reply, paths)?;
+        (!info.registrations.is_empty() || !info.legacy_endpoints.is_empty())
+            .then_some(info.session)
+    };
     for (path, keyed) in records {
         let result: anyhow::Result<()> = async {
             anyhow::ensure!(
@@ -529,19 +737,31 @@ async fn replay_queued(
             // Do not consume the first launch on a registration the
             // controller cannot normalize, even if the CLI still exists.
             registration.endpoint = normalize_endpoint(&registration.endpoint)?;
-            // An installation with no running sessions may have its very
-            // first one in the queue. Startup does not replace a live ACK.
-            if let Some((image, boot, directory)) = first_install.take() {
-                boot.session = DesktopSession::from(&registration);
-                spawn_monitor(image, boot, directory).await?;
+            if replay_session.as_ref().is_some_and(|session| {
+                session.bus != registration.bus || session.desktop != registration.desktop
+            }) {
+                return Ok(()); // Leave the record for its own desktop.
             }
-            register(paths, registration).await?;
+            let accepted_session = DesktopSession::from(&registration);
+            if let Some(drain) = &mut drain {
+                if !drain.deliver(registration).await? {
+                    return Ok(()); // No live ACK. Keep the record.
+                }
+            } else {
+                register(paths, registration).await?;
+            }
+            replay_session = Some(accepted_session);
             acknowledged.insert(key);
             std::fs::remove_file(path)?;
             Ok(())
         }
         .await;
         if let Err(error) = result {
+            // Another startup would overwrite the first child's resume file
+            // without knowing if that process can still take ownership.
+            if error.is::<UnresolvedChild>() {
+                return Err(error);
+            }
             // Retain unacknowledged records, but do not strand valid siblings.
             failure.get_or_insert(error);
         }
@@ -841,6 +1061,7 @@ fn runtime_info(reply: ipc::Reply, paths: &Paths) -> anyhow::Result<RuntimeInfo>
         info.paths.endpoint == paths.endpoint && info.paths.runtime == paths.runtime,
         "monitor ownership namespace changed"
     );
+    ipc::validate_deferred(&info.deferred_updates)?;
     Ok(info)
 }
 
@@ -995,7 +1216,7 @@ async fn restore(
     Ok((image, boot))
 }
 
-async fn refresh_owner(image: &Binary, boot: &Handoff) -> anyhow::Result<()> {
+async fn refresh_owner(image: &Binary, boot: &mut Handoff) -> anyhow::Result<()> {
     let reply = ipc::query(&boot.paths.endpoint, Operation::GetStatus { details: true })
         .await
         .map_err(|e| anyhow::anyhow!("cannot verify current monitor: {}", e.code))?;
@@ -1005,6 +1226,11 @@ async fn refresh_owner(image: &Binary, boot: &Handoff) -> anyhow::Result<()> {
         live.digest == image.digest,
         "monitor changed during publication"
     );
+    // The owner can exit while we check later arrivals. A Resume since
+    // preparation clears a pending in-memory Pause, even when the saved
+    // settings already said to run.
+    boot.effective_pause = live.effective_pause;
+    boot.deferred_updates = live.deferred_updates;
     for registration in &boot.registrations {
         // Do not turn an inherited endpoint back into a new registration:
         // discovery may have become unavailable since retirement.
@@ -1028,14 +1254,123 @@ enum Activation {
     AwaitingFirstSession,
 }
 
+// The optional index identifies an inherited registration. A queued or
+// legacy peer can also establish demand without being in that list.
+async fn enabled_installation(
+    peers: Vec<(Option<usize>, &String)>,
+    budget: Duration,
+) -> anyhow::Result<Option<(PathBuf, Option<usize>)>> {
+    use crate::herdr::protocol;
+    let deadline = tokio::time::Instant::now() + budget;
+    let count = peers.len();
+    let mut failure = protocol::Failure::Unavailable;
+    for (offset, (index, endpoint)) in peers.into_iter().enumerate() {
+        // A current agent.list snapshot does not imply plugin.list works.
+        // Reserve time for fallback, sharing what the first peer leaves
+        // among the remaining addresses rather than skipping the tail.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let slice = if offset == 0 && count > 1 {
+            budget / 2
+        } else {
+            remaining / (count - offset) as u32
+        };
+        let poll = protocol::installation(std::slice::from_ref(endpoint));
+        match tokio::time::timeout(slice, poll).await {
+            Ok(Ok(Some((path, true)))) => return Ok(Some((path, index))),
+            Ok(Ok(_)) => return Ok(None),
+            Ok(Err(error)) => failure = error,
+            Err(_) => failure = protocol::Failure::Timeout,
+        }
+    }
+    anyhow::bail!("installation check failed: {failure:?}")
+}
+
+// A recorded endpoint identifies a possible peer, not permission to restart.
+// Use fresh evidence only when the old owner is gone. Bound inactive sockets
+// as a group so they cannot each hold up the queue for a full second.
+async fn enabled_peer(boot: &mut Handoff, publisher: &DisabledSource) -> bool {
+    use futures_util::{StreamExt, stream};
+    // Different configurations can answer in parallel. Within one, the
+    // first valid answer is authoritative, even if disabled or absent.
+    let mut roots = BTreeMap::new();
+    for (index, r) in boot.registrations.iter().enumerate() {
+        // A different Herdr configuration may have relinked since the
+        // snapshot. Exclude the published directory using the fresh reply.
+        let key = r.root_key();
+        if key != publisher.key {
+            roots
+                .entry(key)
+                .or_insert_with(Vec::new)
+                .push((Some(index), &r.endpoint));
+        }
+    }
+    let mut groups: Vec<_> = roots.into_values().collect();
+    groups.sort_unstable_by_key(|peers| peers[0].0);
+    groups.extend(boot.legacy_endpoints.iter().map(|e| vec![(None, e)]));
+
+    const SLOTS: usize = 8;
+    let budget = Duration::from_secs(2);
+    let per_root = budget / groups.len().div_ceil(SLOTS).max(1) as u32;
+    let checks = stream::iter(groups)
+        .map(|peers| async move {
+            let (path, index) = enabled_installation(peers, per_root).await.ok()??;
+            (path != publisher.directory).then_some(index)
+        })
+        .buffer_unordered(SLOTS)
+        .filter_map(std::future::ready);
+    let Ok(Some(responder)) = tokio::time::timeout(budget, checks.into_future())
+        .await
+        .map(|(result, _)| result)
+    else {
+        return false;
+    };
+    // The resumed controller must confirm eligibility itself. Preserve the
+    // responding endpoint as its first choice, not as permission to inhibit.
+    if let Some(index) = responder {
+        boot.registrations[..=index].rotate_right(1);
+    }
+    true
+}
+
+async fn notify_publication(plan: &Plan, session: ActivationDrain<'_>) -> anyhow::Result<()> {
+    let notice = Operation::DeferUpdate {
+        plugin_root: plan.publication.plugin_root.clone(),
+        digest: plan.publication.digest.clone(),
+    };
+    let mut result = ipc::query(&plan.paths.endpoint, notice.clone()).await;
+    if matches!(&result, Err(error) if error.exit == 3)
+        && Owner::claim(plan.paths.clone())?.is_some()
+    {
+        // The last enabled installation may have disappeared while checking
+        // the queue. Only independent demand justifies restoring the owner.
+        match activate(session.launch, session.boot, session.directory).await? {
+            Activation::AwaitingFirstSession => return Ok(()),
+            Activation::Running => result = ipc::query(&plan.paths.endpoint, notice).await,
+        }
+    }
+    let reply = result.map_err(|e| anyhow::anyhow!("update notification failed: {}", e.code))?;
+    anyhow::ensure!(
+        reply.error.is_none() && reply.status["available"] == true,
+        "update notification rejected"
+    );
+    Ok(())
+}
+
 // Neither preparation nor successful startup pins an owner while we wait
 // for queue.lock. An empty session list does not imply an empty singleton.
 async fn activate(
-    image: &Binary,
-    boot: &Handoff,
+    launch: &Launch,
+    boot: &mut Handoff,
     directory: &Path,
-    needs_monitor: bool,
 ) -> anyhow::Result<Activation> {
+    let image = match launch {
+        Launch::Selected { image, .. }
+        | Launch::Disabled {
+            previous: Some(image),
+            ..
+        } => image,
+        Launch::Disabled { previous: None, .. } => return Ok(Activation::AwaitingFirstSession),
+    };
     if Owner::claim(boot.paths.clone())?.is_none() {
         match refresh_owner(image, boot).await {
             Ok(()) => return Ok(Activation::Running),
@@ -1045,7 +1380,11 @@ async fn activate(
             Err(_) => (),
         }
     }
-    if !needs_monitor {
+    let needed = match launch {
+        Launch::Selected { required, .. } => *required,
+        Launch::Disabled { publisher, .. } => enabled_peer(boot, publisher).await,
+    };
+    if !needed {
         return Ok(Activation::AwaitingFirstSession);
     }
     spawn_monitor(image, boot, directory).await?;
@@ -1064,6 +1403,9 @@ fn report(message: std::fmt::Arguments<'_>) {
 pub async fn worker(path: &Path) -> anyhow::Result<()> {
     let mut plan: Plan = read_json(path)?;
     plan.base.validate()?;
+    if let Some(boot) = &plan.handoff {
+        ipc::validate_deferred(&boot.deferred_updates)?;
+    }
     let directory = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("plan parent missing"))?;
@@ -1101,16 +1443,19 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
     // Restore before waiting for a writer or writing diagnostics. Keep the
     // original update error separate from the owner that should receive the
     // queue: a restored monitor can also exit while a writer holds the lock.
-    let (result, mut target, requests, needs_monitor) = match switched {
-        Ok((boot, requests, needs_monitor)) => (
-            Ok(()),
-            Some((plan.candidate.clone(), boot)),
-            requests,
-            needs_monitor,
-        ),
+    let (result, mut target) = match switched {
+        Ok(selected) => (Ok(()), selected),
         Err(error) => {
-            let restored = recover(&error).await;
-            (Err(error), restored, Vec::new(), true)
+            let restored = recover(&error).await.map(|(image, boot)| Selection {
+                launch: Launch::Selected {
+                    image,
+                    required: true,
+                },
+                boot,
+                requests: Vec::new(),
+                discovered: Vec::new(),
+            });
+            (Err(error), restored)
         }
     };
     // Serialize the last drain with enqueue, then release update.lock *under*
@@ -1119,32 +1464,70 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
         // Installer discoveries are in memory, not on disk. Deliver them to
         // the verified owner even if the persistent queue cannot be locked.
         let queue = queue_lock(&plan.paths).await;
-        let mut first_install = None;
-        let activation = if let Some((image, boot)) = &mut target {
-            match activate(image, boot, directory, needs_monitor).await {
-                Ok(Activation::Running) => {
-                    // Reject a foreign session without rejecting a healthy
-                    // executable or blocking other requests in the queue.
-                    let mut result = Ok(());
-                    for registration in requests {
-                        result = result.and(register(&boot.paths, registration).await);
+        let mut drain = None;
+        let mut activation = Ok(());
+        if let Some(Selection {
+            launch,
+            boot,
+            requests,
+            discovered,
+        }) = &mut target
+        {
+            match activate(launch, boot, directory).await {
+                Ok(state) => {
+                    let mut session = ActivationDrain {
+                        launch,
+                        boot,
+                        directory,
+                        running: matches!(state, Activation::Running),
+                        admission_peers: BTreeMap::new(),
+                    };
+                    // Process temporary requests first: on a first install
+                    // one of them may already have selected the desktop.
+                    for request in requests.drain(..) {
+                        match session.deliver(request.clone()).await {
+                            Ok(true) => continue,
+                            Err(error) if error.is::<UnresolvedChild>() => return Err(error),
+                            Err(error) => activation = activation.and(Err(error)),
+                            Ok(false) => (),
+                        }
+                        // The temporary listener has no live ACK. Persist what
+                        // we couldn't deliver, but don't strand other hooks if
+                        // a record conflicts or the queue is unavailable.
+                        if queue.is_ok() {
+                            activation =
+                                activation.and(remember_registration(&plan.paths, &request));
+                        }
                     }
-                    result
-                }
-                Ok(Activation::AwaitingFirstSession) => {
-                    first_install = Some((&*image, boot, directory));
-                    Ok(())
+                    // Installer discovery only runs with a selected image and
+                    // a verified owner. A rejection is not a pending hook.
+                    for registration in discovered.drain(..) {
+                        activation = activation.and(register(&plan.paths, registration).await);
+                    }
+                    drain = Some(session);
                 }
                 Err(error) => {
                     recover(&error).await;
-                    Err(error)
+                    activation = Err(error);
                 }
             }
+        }
+        let replay = if queue.is_ok() {
+            replay_queued(&plan.paths, drain.as_mut()).await
         } else {
             Ok(())
         };
+        // The recipient may be the original owner, its restored copy, or a
+        // process first started by a late independent hook. Never start one
+        // for this message or allow a queue error to suppress it. The update
+        // gate keeps the resident scan out until the notification arrives.
+        if let Some(session) = drain
+            && session.running
+            && matches!(session.launch, Launch::Disabled { .. })
+        {
+            activation = activation.and(notify_publication(&plan, session).await);
+        }
         let _queue = queue?;
-        let replay = replay_queued(&plan.paths, first_install).await;
         std::fs::File::unlock(&lock)?;
         // An installer session rejection must not hide an independent replay
         // failure (in particular, a batch that exceeded the scan limit).
@@ -1181,27 +1564,57 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+struct DisabledSource {
+    key: String,
+    directory: PathBuf,
+}
+
+enum Launch {
+    Selected {
+        image: Binary,
+        required: bool,
+    },
+    Disabled {
+        previous: Option<Binary>,
+        publisher: DisabledSource,
+    },
+}
+
+struct Selection {
+    launch: Launch,
+    boot: Handoff,
+    requests: Vec<Registration>,
+    discovered: Vec<Registration>,
+}
+
+async fn check_candidate(image: &Binary, probe_path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        probe(probe_path).await?,
+        "Replacement does not support the automatic-update handoff protocol"
+    );
+    verify_image(image)
+}
+
 // Keep the accepted state through the final ownership check, even when
 // the candidate was already running before the queue became available.
 async fn switch(
     plan: &mut Plan,
     directory: &Path,
     rollback: &mut Option<(Binary, Handoff)>,
-) -> anyhow::Result<(Handoff, Vec<Registration>, bool)> {
+) -> anyhow::Result<Option<Selection>> {
     let mut cached = None;
     let mut same_code = false;
-    // Probe the source, not just the cache copy: respect source execution policy.
-    let candidate_modern = if plan.prepare {
-        // The installed executable may still be the previous version.
-        probe(&plan.candidate.path).await?
-    } else {
-        probe(&plan.publication.executable).await?
-    };
-    anyhow::ensure!(
-        candidate_modern,
-        "Replacement does not support the automatic-update handoff protocol"
-    );
-    verify_image(&plan.candidate)?;
+    if plan.prepare {
+        // An installer can reject an incompatible build before contacting
+        // the owner. The installed file may still be the previous version.
+        check_candidate(&plan.candidate, &plan.candidate.path).await?;
+    }
+    let current =
+        match ipc::query(&plan.paths.endpoint, Operation::GetStatus { details: true }).await {
+            Ok(reply) => Some(runtime_info(reply, &plan.paths)?),
+            Err(e) if e.exit == 3 => None,
+            Err(e) => anyhow::bail!("cannot coordinate monitor update: {}", e.code),
+        };
     let mut existing_session = plan.handoff.is_some();
     let mut boot = plan.handoff.take().unwrap_or(Handoff {
         paths: plan.paths.clone(),
@@ -1211,46 +1624,56 @@ async fn switch(
         effective_pause: None,
         source: Some(plan.publication.executable.clone()),
         rejected_updates: Default::default(),
+        deferred_updates: Default::default(),
     });
+    if !plan.prepare {
+        // An installer can win the gate after a resident scan. Either a
+        // new notice or its cancellation supersedes the scan. Still drain
+        // queued registrations, without probing the now unrelated file.
+        let target = &plan.publication.plugin_root;
+        if let Some(info) = &current
+            && boot.deferred_updates.get(target) != info.deferred_updates.get(target)
+        {
+            report(format_args!("resident switch superseded"));
+            return Ok(None);
+        }
+        // Respect execution policy at the installed location.
+        check_candidate(&plan.candidate, &plan.publication.executable).await?;
+    }
     report(format_args!("candidate verified"));
     let mut client_images = if plan.discover_root {
         vec![]
     } else {
         vec![plan.publication.executable.clone()]
     };
-    match ipc::query(&plan.paths.endpoint, Operation::GetStatus { details: true }).await {
-        Ok(reply) => {
-            let info = runtime_info(reply, &plan.paths)?;
-            existing_session = true;
-            plan.paths = info.paths.clone();
-            let candidate = super::cache::stage(&plan.candidate.path, &plan.paths.state)?;
-            anyhow::ensure!(
-                candidate.digest == plan.candidate.digest,
-                "replacement cache identity changed"
-            );
-            plan.candidate = candidate;
-            if info.executable.starts_with(plan.paths.state.join("bin")) {
-                same_code = info.digest == plan.candidate.digest;
-                cached = Some(Binary {
-                    path: info.executable.clone(),
-                    digest: info.digest.clone(),
-                });
-                boot = Handoff::captured(info);
-            } else {
-                // The checkout can be replaced during publication. Keep a
-                // restartable copy of the original image, not its old name.
-                let image = super::cache::stage(&info.executable, &plan.paths.state)?;
-                anyhow::ensure!(image.digest == info.digest, "previous executable changed");
-                boot = retire(&plan.paths, image, &plan.candidate.digest, rollback).await?;
-            }
-            client_images.extend(
-                boot.registrations
-                    .iter()
-                    .map(|r| super::cache::installed(&r.plugin_root)),
-            );
+    if let Some(info) = current {
+        existing_session = true;
+        plan.paths = info.paths.clone();
+        let candidate = super::cache::stage(&plan.candidate.path, &plan.paths.state)?;
+        anyhow::ensure!(
+            candidate.digest == plan.candidate.digest,
+            "replacement cache identity changed"
+        );
+        plan.candidate = candidate;
+        same_code = info.digest == plan.candidate.digest;
+        if info.executable.starts_with(plan.paths.state.join("bin")) {
+            cached = Some(Binary {
+                path: info.executable.clone(),
+                digest: info.digest.clone(),
+            });
+            boot = Handoff::captured(info);
+        } else {
+            // The checkout can be replaced during publication. Keep a
+            // restartable copy of the original image, not its old name.
+            let image = super::cache::stage(&info.executable, &plan.paths.state)?;
+            anyhow::ensure!(image.digest == info.digest, "previous executable changed");
+            boot = retire(&plan.paths, image, &plan.candidate.digest, rollback).await?;
         }
-        Err(e) if e.exit == 3 => (),
-        Err(e) => anyhow::bail!("cannot coordinate monitor update: {}", e.code),
+        client_images.extend(
+            boot.registrations
+                .iter()
+                .map(|r| super::cache::installed(&r.plugin_root)),
+        );
     }
     plan.paths = boot.paths.clone();
     report(format_args!(
@@ -1269,7 +1692,7 @@ async fn switch(
     let mut requests = Vec::new();
     write_json(&directory.join("ready.json"), &true)?;
     report(format_args!("ready for installation publication"));
-    {
+    let enabled = {
         let (tx, mut incoming) = tokio::sync::mpsc::channel(16);
         let listener = async {
             if let Some(owner) = &owner {
@@ -1297,7 +1720,7 @@ async fn switch(
                 _ = poll.tick() => {
                     check_deadline()?;
                     let plugin = if plan.direct { endpoint_plugin(&plan.base.endpoint).await? } else { installed_plugin(&plan.base).await? };
-                    let mut published = false;
+                    let mut published = None;
                     if let Some(plugin) = plugin {
                         let linked_source = plugin.source.as_ref().and_then(|s| s.resolved_commit.as_ref()).is_none() && plan.source_root.as_ref().is_some_and(|root| root == Path::new(&plugin.plugin_root));
                         if (plan.discover_root || linked_source) && Path::new(&plugin.plugin_root).is_absolute() {
@@ -1305,16 +1728,17 @@ async fn switch(
                             plan.publication.executable = super::cache::installed(&plan.publication.plugin_root);
                             plan.base.plugin_root = plan.publication.plugin_root.clone();
                         }
-                        let registry_matches = Path::new(&plugin.plugin_root) == plan.publication.plugin_root && (linked_source || plan.publication.expected_commit.as_ref().is_none_or(|commit| plugin.source.as_ref().and_then(|s| s.resolved_commit.as_ref()) == Some(commit)));
-                        if registry_matches {
+                        if plan.publication.registry_matches(&plugin, linked_source) {
                             let stamp = Stamp::read(&plan.publication.executable);
                             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                            published = plan.publication.file_matches(&mut last_mismatch, stamp, crate::clock::now_ms(), remaining)?;
+                            if plan.publication.file_matches(&mut last_mismatch, stamp, crate::clock::now_ms(), remaining)? {
+                                published = Some(plugin.enabled);
+                            }
                         }
                     }
                     // Neither a slow registry reply nor a slow read extends the publication window.
                     check_deadline()?;
-                    if published { break; }
+                    if let Some(enabled) = published { break enabled; }
                 }
                 _ = &mut listener => anyhow::bail!("update listener stopped"),
                 Some(message) = incoming.recv() => {
@@ -1325,11 +1749,41 @@ async fn switch(
                 },
             }
         }
-    }
+    };
     report(format_args!(
         "installation publication verified at {}",
         plan.publication.plugin_root.display()
     ));
+    if !enabled {
+        // A checkout owner may already have retired to let the installer
+        // replace its files. Resume its staged bytes, without blacklisting
+        // a perfectly good update that can become eligible after enable.
+        drop(owner);
+        let publisher = DisabledSource {
+            key: plan.base.root_key(),
+            directory: plan.publication.plugin_root.clone(),
+        };
+        let previous = if let Some((image, _)) = rollback.take() {
+            // Do not leave another enabled installation without its monitor
+            // while a writer holds queue.lock. Recheck ownership at the drain.
+            if enabled_peer(&mut boot, &publisher).await {
+                spawn_monitor(&image, &boot, directory).await?;
+            }
+            Some(image)
+        } else {
+            cached
+        };
+        return Ok(Some(Selection {
+            launch: Launch::Disabled {
+                previous,
+                publisher,
+            },
+            boot,
+            requests,
+            discovered: Vec::new(),
+        }));
+    }
+    let reuse_cached = same_code && cached.is_some();
     if let Some(image) = cached
         && !same_code
     {
@@ -1343,32 +1797,48 @@ async fn switch(
     // Installer discoveries and incoming requests have not passed the live
     // session guard. Mixing them into a retiring owner's state can prevent
     // startup before the controller has a chance to reject a foreign bus.
+    requests.retain(|r| !boot.registrations.contains(r));
+    let mut discovered = Vec::new();
     if !plan.direct {
         for r in plan.base.running_registrations().await? {
-            if !requests.contains(&r) {
-                requests.push(r);
+            if !boot.registrations.contains(&r) && !requests.contains(&r) {
+                discovered.push(r);
             }
         }
     }
-    requests.retain(|r| !boot.registrations.contains(r));
-    if !existing_session && !requests.is_empty() {
+    let first = requests.first().or_else(|| discovered.first());
+    if !existing_session && let Some(first) = first {
         // A first request selects the bus, but only the live controller
         // may admit it. It was never accepted by a retiring owner.
-        requests[0].validate()?;
-        boot.session = DesktopSession::from(&requests[0]);
+        first.validate()?;
+        boot.session = DesktopSession::from(first);
     }
     boot.source = Some(plan.publication.executable.clone());
+    // Only switching to different bytes supersedes earlier publications.
+    // A checkout may require a restart even for identical bytes. The saved
+    // rollback state is separate and must keep its pending installations.
+    if !same_code {
+        boot.deferred_updates.clear();
+    }
     report(format_args!(
         "starting monitor with {} known roots",
         boot.registrations.len()
     ));
     // Only a first install may wait for a queued root. Even if an identical
     // cached owner exits during publication, its session still defines the bus.
-    let needs_monitor = existing_session || !requests.is_empty();
-    if !same_code && needs_monitor {
+    let needs_monitor = existing_session || first.is_some();
+    if !reuse_cached && needs_monitor {
         spawn_monitor(&plan.candidate, &boot, directory).await?;
     }
-    Ok((boot, requests, needs_monitor))
+    Ok(Some(Selection {
+        launch: Launch::Selected {
+            image: plan.candidate.clone(),
+            required: needs_monitor,
+        },
+        boot,
+        requests,
+        discovered,
+    }))
 }
 
 /// Produce an update from explicit runtime inputs; the CLI only captures these.

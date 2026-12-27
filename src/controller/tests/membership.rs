@@ -27,6 +27,692 @@ fn checked(key: &str, eligibility: Result<bool, protocol::Failure>) -> ResultEve
     }
 }
 
+async fn scan_update(c: &mut Controller, now: u64) -> ResultEvent {
+    let (tx, mut rx) = mpsc::channel(4);
+    c.update_due = now;
+    c.check_update(now, &tx);
+    tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn same_image_recovery_keeps_deferred_files_until_a_scan_reads_them() {
+    use crate::runtime::cache;
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let r = registration(dir.path(), "registered.sock");
+    let key = r.root_key();
+    let image = cache::installed(dir.path());
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&image, b"approved").unwrap();
+    let digest = cache::fingerprint(&image).unwrap();
+    std::fs::remove_file(&image).unwrap();
+    c.defer_update(r.plugin_root.clone(), digest.clone(), 1)
+        .unwrap();
+    c.register(r, 2).unwrap();
+    c.result(checked(&key, Ok(true)), 3);
+    let missing = scan_update(&mut c, 4).await;
+    assert!(matches!(
+        &missing,
+        ResultEvent::Update {
+            candidate: None,
+            ..
+        }
+    ));
+    // Capture while the controller is waiting for the scan result, and
+    // again after it has learned that the file was temporarily absent.
+    let outstanding = Handoff::captured(c.runtime_info());
+    c.result(missing, 5);
+    let waiting = Handoff::captured(c.runtime_info());
+    std::fs::write(&image, b"approved").unwrap();
+    for state in [outstanding, waiting] {
+        let mut resumed = Controller::new(state).unwrap();
+        let early = scan_update(&mut resumed, 6).await;
+        assert!(matches!(
+            &early,
+            ResultEvent::Update {
+                candidate: None,
+                ..
+            }
+        ));
+        resumed.result(early, 7);
+        assert_eq!(
+            resumed.source_tracker.as_ref().unwrap().fingerprints_read(),
+            0
+        );
+        resumed.result(checked(&key, Ok(true)), 8);
+        let ResultEvent::Update { candidate, .. } = scan_update(&mut resumed, 9).await else {
+            unreachable!()
+        };
+        let selected = candidate.expect("lost pending switch during handoff");
+        assert_eq!(selected.image.digest, digest);
+    }
+}
+
+#[tokio::test]
+async fn failed_staging_cannot_turn_a_verified_publication_into_an_unrestricted_retry() {
+    use crate::runtime::cache;
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let r = registration(dir.path(), "deferred.sock");
+    let image = cache::installed(dir.path());
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&image, b"approved").unwrap();
+    let digest = cache::fingerprint(&image).unwrap();
+    let blocked = c.paths.state.join("bin");
+    std::fs::write(&blocked, b"not a cache directory").unwrap();
+    c.defer_update(dir.path().into(), digest, 1).unwrap();
+    c.register(r.clone(), 2).unwrap();
+    c.result(checked(&r.root_key(), Ok(true)), 3);
+    let failed = scan_update(&mut c, 4).await;
+    assert!(matches!(
+        &failed,
+        ResultEvent::Update {
+            candidate: None,
+            ..
+        }
+    ));
+    c.result(failed, 5);
+    assert_eq!(c.source_tracker.as_ref().unwrap().fingerprints_read(), 1);
+    std::fs::remove_file(blocked).unwrap();
+    std::fs::write(&image, b"not published").unwrap();
+    let different = scan_update(&mut c, 6).await;
+    assert!(matches!(
+        &different,
+        ResultEvent::Update {
+            candidate: None,
+            ..
+        }
+    ));
+    c.result(different, 7);
+    assert_eq!(c.source_tracker.as_ref().unwrap().fingerprints_read(), 2);
+}
+
+#[tokio::test]
+async fn repeated_publication_during_a_scan_still_needs_its_own_eligibility_check() {
+    use crate::runtime::cache;
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let r = registration(dir.path(), "registered.sock");
+    let key = r.root_key();
+    let image = cache::installed(dir.path());
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&image, b"approved").unwrap();
+    let digest = cache::fingerprint(&image).unwrap();
+    c.defer_update(r.plugin_root.clone(), digest.clone(), 1)
+        .unwrap();
+    c.register(r.clone(), 2).unwrap();
+    c.result(checked(&key, Ok(true)), 3);
+    let staged = scan_update(&mut c, 4).await;
+    assert!(matches!(
+        &staged,
+        ResultEvent::Update {
+            candidate: Some(_),
+            ..
+        }
+    ));
+    c.defer_update(r.plugin_root, digest, 5).unwrap();
+    c.result(staged, 6);
+    assert!(c.update_ticket.is_none());
+    let blocked = scan_update(&mut c, 7).await;
+    assert!(matches!(
+        &blocked,
+        ResultEvent::Update {
+            candidate: None,
+            ..
+        }
+    ));
+    c.result(blocked, 8);
+    let (tx, _rx) = mpsc::channel(8);
+    c.schedule(9, &tx);
+    c.root_jobs[&(key.clone(), 0)].abort();
+    c.result(checked(&key, Ok(true)), 10);
+    assert!(matches!(
+        scan_update(&mut c, 11).await,
+        ResultEvent::Update {
+            candidate: Some(_),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_new_configuration_does_not_turn_a_known_mismatch_into_a_source_update() {
+    use crate::runtime::cache;
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let source = cache::installed(dir.path());
+    c.source = source.clone();
+    c.source_tracker = Some(SourceTracker::new(
+        c.executable_digest.clone(),
+        source.clone(),
+    ));
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"not the published bytes").unwrap();
+    c.defer_update(dir.path().into(), "b".repeat(64), 0)
+        .unwrap();
+    let mut previous = None;
+    for (i, name) in ["first", "late"].into_iter().enumerate() {
+        let mut r = registration(dir.path(), name);
+        if i != 0 {
+            // Equivalent Path values must not get distinct fingerprint slots.
+            #[cfg(unix)]
+            r.plugin_root.push(".");
+            #[cfg(windows)]
+            {
+                // Windows parses the drive letter case-insensitively, not
+                // the rest of the path. Exercise a real file on that drive.
+                let mut alternate = r.plugin_root.to_str().unwrap().to_owned();
+                let drive = alternate.find(':').expect("local fixture drive") - 1;
+                let letter = &alternate[drive..=drive];
+                let other = if letter.as_bytes()[0].is_ascii_uppercase() {
+                    letter.to_ascii_lowercase()
+                } else {
+                    letter.to_ascii_uppercase()
+                };
+                alternate.replace_range(drive..=drive, &other);
+                r.plugin_root = alternate.into();
+            }
+            assert_eq!(r.plugin_root, dir.path());
+            assert_ne!(r.plugin_root.as_os_str(), dir.path().as_os_str());
+        }
+        r.env.insert("HERDR_CONFIG_PATH".into(), name.into());
+        let key = r.root_key();
+        let now = i as u64 * 5000;
+        c.register(r, now).unwrap();
+        if let Some(previous) = previous.replace(key.clone()) {
+            c.result(checked(&previous, Ok(false)), now);
+        }
+        c.result(checked(&key, Ok(true)), now);
+        let scan = scan_update(&mut c, now).await;
+        assert!(
+            matches!(
+                &scan,
+                ResultEvent::Update {
+                    candidate: None,
+                    ..
+                }
+            ),
+            "{name}"
+        );
+        c.result(scan, now);
+        assert!(c.runtime_info().deferred_updates.is_empty());
+        assert_eq!(c.source_tracker.as_ref().unwrap().fingerprints_read(), 1);
+    }
+    std::fs::write(&source, b"genuine edit").unwrap();
+    let ResultEvent::Update { candidate, .. } = scan_update(&mut c, 10000).await else {
+        unreachable!()
+    };
+    assert_eq!(
+        candidate.unwrap().image.digest,
+        cache::fingerprint(&source).unwrap()
+    );
+}
+
+async fn shared_relink(
+    dir: &std::path::Path,
+    sampled: bool,
+) -> (Controller, Registration, Registration) {
+    use crate::runtime::cache;
+    let mut c = controller(dir);
+    let mut a = registration(dir, "a.sock");
+    let mut b = registration(dir, "b.sock");
+    a.env.insert("HERDR_CONFIG_PATH".into(), "a".into());
+    b.env.insert("HERDR_CONFIG_PATH".into(), "b".into());
+    b.plugin_root = dir.join("other");
+    assert!(a.root_key() < b.root_key());
+    let target = cache::installed(&a.plugin_root);
+    let running = cache::installed(&b.plugin_root);
+    std::fs::create_dir_all(running.parent().unwrap()).unwrap();
+    std::fs::write(&running, b"running").unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    if sampled {
+        std::fs::write(&target, b"target").unwrap();
+    }
+    c.source_tracker = Some(SourceTracker::new(
+        cache::fingerprint(&running).unwrap(),
+        running,
+    ));
+    for r in [&a, &b] {
+        c.register(r.clone(), 0).unwrap();
+        c.result(checked(&r.root_key(), Ok(true)), 1);
+    }
+    let initial = scan_update(&mut c, 2).await;
+    assert!(matches!(
+        &initial,
+        ResultEvent::Update {
+            candidate: None,
+            ..
+        }
+    ));
+    c.result(initial, 3);
+    if !sampled {
+        std::fs::write(&target, b"target").unwrap();
+    }
+    c.result(
+        ResultEvent::RootPath {
+            key: b.root_key(),
+            generation: 0,
+            path: a.plugin_root.clone(),
+        },
+        4,
+    );
+    c.result(checked(&b.root_key(), Ok(true)), 5);
+    (c, a, b)
+}
+
+#[tokio::test]
+async fn a_failed_relink_must_not_consume_an_independent_rebuild() {
+    failed_relink(true).await;
+}
+
+#[tokio::test]
+async fn the_first_read_on_a_failed_relink_still_detects_a_subsequent_rebuild() {
+    failed_relink(false).await;
+}
+
+async fn failed_relink(sampled: bool) {
+    use crate::runtime::cache;
+    for staging in [true, false] {
+        for changed in [false, true] {
+            let dir = fixtures::tempdir();
+            let (mut c, a, b) = shared_relink(dir.path(), sampled).await;
+            let target = cache::installed(&a.plugin_root);
+            if sampled && changed {
+                std::fs::write(&target, b"rebuilt").unwrap();
+            }
+            let blocked = c.paths.state.join("bin");
+            if staging {
+                std::fs::write(&blocked, b"not a directory").unwrap();
+            }
+            c.executable = dir.path().join("missing-helper");
+            let first = scan_update(&mut c, 6).await;
+            assert_eq!(
+                matches!(
+                    &first,
+                    ResultEvent::Update {
+                        candidate: None,
+                        ..
+                    }
+                ),
+                staging
+            );
+            c.result(first, 7);
+            if staging {
+                std::fs::remove_file(blocked).unwrap();
+            } else {
+                assert!(c.update_error.is_some());
+            }
+            c.result(checked(&b.root_key(), Ok(false)), 8);
+            if !sampled && changed {
+                std::fs::write(&target, b"rebuilt").unwrap();
+            }
+            let ResultEvent::Update { candidate, .. } = scan_update(&mut c, 5006).await else {
+                unreachable!()
+            };
+            assert_eq!(candidate.is_some(), changed, "staging: {staging}");
+            if let Some(candidate) = candidate {
+                assert_eq!(candidate.registration.root_key(), a.root_key());
+                assert_eq!(candidate.image.digest, cache::fingerprint(&target).unwrap());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn returning_to_the_original_directory_cancels_the_staged_relink() {
+    use crate::runtime::cache;
+    let dir = fixtures::tempdir();
+    let (mut c, a, b) = shared_relink(dir.path(), true).await;
+    let source = cache::installed(&a.plugin_root);
+    std::fs::write(&source, b"independent change").unwrap();
+    let staged = scan_update(&mut c, 6).await;
+    assert!(matches!(
+        &staged,
+        ResultEvent::Update {
+            candidate: Some(_),
+            ..
+        }
+    ));
+    c.result(
+        ResultEvent::RootPath {
+            key: b.root_key(),
+            generation: 0,
+            path: b.plugin_root.clone(),
+        },
+        7,
+    );
+    c.result(checked(&b.root_key(), Ok(true)), 8);
+    // A worker for the superseded path would wait for the wrong registry.
+    c.executable = dir.path().join("missing-helper");
+    c.result(staged, 9);
+    assert!(!c.paths.state.join("updates").exists());
+    let ResultEvent::Update {
+        candidate: Some(candidate),
+        ..
+    } = scan_update(&mut c, 5006).await
+    else {
+        panic!("lost the independent edit");
+    };
+    assert_eq!(candidate.registration.root_key(), a.root_key());
+    assert_eq!(candidate.image.digest, cache::fingerprint(&source).unwrap());
+}
+
+#[tokio::test]
+async fn a_negative_result_before_launch_withdraws_only_the_relink() {
+    use crate::runtime::cache;
+    for changed in [false, true] {
+        let dir = fixtures::tempdir();
+        let (mut c, a, b) = shared_relink(dir.path(), true).await;
+        let source = cache::installed(&a.plugin_root);
+        if changed {
+            std::fs::write(&source, b"rebuilt").unwrap();
+        }
+        c.executable = dir.path().join("missing-helper");
+        let first = scan_update(&mut c, 6).await;
+        c.result(first, 7);
+        assert!(c.update_error.take().is_some());
+        let retry = scan_update(&mut c, 5006).await;
+        assert!(matches!(
+            &retry,
+            ResultEvent::Update {
+                candidate: Some(_),
+                ..
+            }
+        ));
+        c.result(checked(&b.root_key(), Ok(false)), 5007);
+        c.result(retry, 5008);
+        assert!(c.update_error.is_none(), "attempted an ineligible launch");
+        let ResultEvent::Update { candidate, .. } = scan_update(&mut c, 10006).await else {
+            unreachable!()
+        };
+        assert_eq!(candidate.is_some(), changed);
+        if let Some(candidate) = candidate {
+            assert_eq!(candidate.registration.root_key(), a.root_key());
+            assert_eq!(candidate.image.digest, cache::fingerprint(&source).unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_relink_uses_the_registry_that_changed_even_after_a_missed_read() {
+    use crate::runtime::cache;
+    for missing in [false, true] {
+        let dir = fixtures::tempdir();
+        let (mut c, a, b) = shared_relink(dir.path(), true).await;
+        let target = cache::installed(&a.plugin_root);
+        if missing {
+            std::fs::remove_file(&target).unwrap();
+            let absent = scan_update(&mut c, 6).await;
+            assert!(matches!(
+                &absent,
+                ResultEvent::Update {
+                    candidate: None,
+                    ..
+                }
+            ));
+            c.result(absent, 7);
+            std::fs::write(&target, b"target").unwrap();
+            // An inactive relink must not force A to switch to the same
+            // bytes that A had already sampled before B moved here.
+            c.result(checked(&b.root_key(), Ok(false)), 8);
+            let other = scan_update(&mut c, 9).await;
+            assert!(matches!(
+                &other,
+                ResultEvent::Update {
+                    candidate: None,
+                    ..
+                }
+            ));
+            c.result(other, 10);
+            c.result(checked(&b.root_key(), Ok(true)), 11);
+        }
+        // A successful scan is not yet a successful worker launch. A
+        // missing helper must not transfer B's relink to A at the next scan.
+        c.executable = dir.path().join("missing-helper");
+        for now in [5006, 10006] {
+            let scan = scan_update(&mut c, now).await;
+            let ResultEvent::Update {
+                candidate: Some(candidate),
+                ..
+            } = &scan
+            else {
+                panic!("missing relink at {now}");
+            };
+            assert_eq!(candidate.image.digest, cache::fingerprint(&target).unwrap());
+            assert_eq!(
+                candidate.registration.root_key(),
+                b.root_key(),
+                "missing: {missing}, now: {now}"
+            );
+            c.result(scan, now);
+            assert!(c.update_ticket.is_none());
+            assert_eq!(c.update_error.as_ref().unwrap().code, "update_failed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_relinked_peer_cannot_bypass_the_checksum_for_the_same_directory() {
+    relinked_peer(false).await;
+}
+
+#[tokio::test]
+async fn a_later_enable_must_not_compare_the_publication_to_another_directory() {
+    relinked_peer(true).await;
+}
+
+async fn relinked_peer(later: bool) {
+    use crate::runtime::cache;
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let mut a = registration(dir.path(), "a.sock");
+    a.env.insert("HERDR_CONFIG_PATH".into(), "first".into());
+    let mut b = registration(dir.path(), "b.sock");
+    b.plugin_root = dir.path().join("old");
+    let keys = [a.root_key(), b.root_key()];
+    c.register(a, 0).unwrap();
+    let old = cache::installed(&b.plugin_root);
+    c.register(b, 0).unwrap();
+    if later {
+        // B saw its own installation before joining A's directory. A will
+        // be the only enabled configuration when the new bytes are read.
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"previous installation").unwrap();
+        c.result(checked(&keys[1], Ok(true)), 0);
+        let initial = scan_update(&mut c, 0).await;
+        assert!(matches!(
+            &initial,
+            ResultEvent::Update {
+                candidate: None,
+                ..
+            }
+        ));
+        c.result(initial, 0);
+        assert_eq!(c.source_tracker.as_ref().unwrap().fingerprints_read(), 1);
+    }
+    c.result(
+        ResultEvent::RootPath {
+            key: keys[1].clone(),
+            generation: 0,
+            path: dir.path().into(),
+        },
+        1,
+    );
+    c.defer_update(dir.path().into(), "a".repeat(64), 2)
+        .unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    c.schedule(3, &tx);
+    for key in &keys {
+        c.root_jobs[&(key.clone(), 0)].abort();
+        c.result(checked(key, Ok(!later || key == &keys[0])), 4);
+    }
+    let source = cache::installed(dir.path());
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"different build").unwrap();
+    for now in [5, 5005] {
+        if now == 5005 && later {
+            assert!(c.runtime_info().deferred_updates.is_empty());
+            c.result(checked(&keys[0], Ok(false)), now);
+            c.result(checked(&keys[1], Ok(true)), now);
+        }
+        let result = scan_update(&mut c, now).await;
+        assert!(matches!(
+            &result,
+            ResultEvent::Update {
+                candidate: None,
+                ..
+            }
+        ));
+        c.result(result, now);
+    }
+    assert!(c.runtime_info().deferred_updates.is_empty());
+    // A subsequent real edit must still be detected, even with only B enabled.
+    std::fs::write(&source, b"new developer build").unwrap();
+    let ResultEvent::Update { candidate, .. } = scan_update(&mut c, 10005).await else {
+        unreachable!()
+    };
+    let selected = candidate.unwrap();
+    assert_eq!(selected.image.digest, cache::fingerprint(&source).unwrap());
+    if later {
+        assert_eq!(selected.registration.root_key(), keys[1]);
+    }
+}
+
+#[tokio::test]
+async fn deferred_update_requires_a_new_check_of_the_published_installation() {
+    use crate::runtime::cache;
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let registration = registration(dir.path(), "live.sock");
+    let key = registration.root_key();
+    let image = cache::installed(&registration.plugin_root);
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&image, b"verified peer").unwrap();
+    let digest = cache::fingerprint(&image).unwrap();
+    let notice = |digest| Operation::DeferUpdate {
+        plugin_root: dir.path().into(),
+        digest,
+    };
+    assert!(
+        apply(&mut c, 0, notice("not a digest".into()))
+            .error
+            .is_some()
+    );
+    c.register(registration.clone(), 0).unwrap();
+    c.result(checked(&key, Ok(true)), 0);
+    let (tx, _) = mpsc::channel(8);
+    let poll = |c: &mut Controller, now| {
+        // Let the real scheduler start the check, but supply its answer
+        // explicitly so a queued response can straddle the notification.
+        c.schedule(now, &tx);
+        c.root_jobs[&(key.clone(), 0)].abort();
+    };
+    poll(&mut c, 1);
+    let before = c.runtime_info();
+    assert!(apply(&mut c, 2, notice("a".repeat(64))).error.is_none());
+    assert!(apply(&mut c, 3, notice(digest.clone())).error.is_none());
+    assert_eq!(c.runtime_info().source, before.source);
+    assert_eq!(c.runtime_info().registrations, before.registrations);
+    assert_eq!(c.eligibility(3), (true, true));
+    let scan = async |c: &mut Controller, now| {
+        let ResultEvent::Update {
+            mut tracker,
+            candidate,
+        } = scan_update(c, now).await
+        else {
+            panic!("missing update result")
+        };
+        // Commit the scan without actually executing the staged test bytes.
+        let candidate = candidate.map(|staged| {
+            tracker.record_installed(staged.sample);
+            (staged.image, staged.registration)
+        });
+        c.result(
+            ResultEvent::Update {
+                tracker,
+                candidate: None,
+            },
+            now,
+        );
+        candidate
+    };
+    c.result(checked(&key, Ok(true)), 4);
+    assert!(scan(&mut c, 5).await.is_none());
+    assert_eq!(c.source_tracker.as_ref().unwrap().fingerprints_read(), 0);
+    poll(&mut c, 6);
+    c.result(checked(&key, Ok(false)), 7);
+    assert!(scan(&mut c, 8).await.is_none());
+    poll(&mut c, 5010);
+    c.result(checked(&key, Ok(true)), 5011);
+    let (candidate, origin) = scan(&mut c, 5012).await.unwrap();
+    assert_eq!(candidate.digest, digest);
+    assert_eq!(origin, registration);
+    assert_eq!(c.source_tracker.as_ref().unwrap().fingerprints_read(), 1);
+    assert!(scan(&mut c, 5013).await.is_none());
+}
+
+#[tokio::test]
+async fn a_continuously_enabled_peer_cannot_turn_a_deferral_into_a_tight_retry_loop() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let r = registration(dir.path(), "peer.sock");
+    let key = r.root_key();
+    c.register(r.clone(), 0).unwrap();
+    c.result(checked(&key, Ok(true)), 1);
+    c.update_due = 5000;
+    // The CLI saw a disabled installation. The socket still repeatedly
+    // answers enabled; a new worker must wait for the ordinary scan.
+    let notice = Operation::DeferUpdate {
+        plugin_root: r.plugin_root,
+        digest: "a".repeat(64),
+    };
+    assert!(apply(&mut c, 10, notice).error.is_none());
+    let (tx, _rx) = mpsc::channel(8);
+    c.schedule(20, &tx);
+    c.root_jobs[&(key.clone(), 0)].abort();
+    c.result(checked(&key, Ok(true)), 30);
+    c.check_update(100, &tx);
+    assert!(c.source_tracker.is_some(), "started a premature scan");
+    c.check_update(5000, &tx);
+    assert!(c.source_tracker.is_none(), "missed the next ordinary scan");
+}
+
+#[tokio::test]
+async fn a_disabled_publication_supersedes_an_already_staged_candidate() {
+    use crate::runtime::cache;
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let r = registration(dir.path(), "peer.sock");
+    c.register(r.clone(), 0).unwrap();
+    c.result(checked(&r.root_key(), Ok(true)), 1);
+    let source = cache::installed(dir.path());
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"published").unwrap();
+    c.source_tracker = Some(SourceTracker::new(
+        c.executable_digest.clone(),
+        source.clone(),
+    ));
+    let staged = scan_update(&mut c, 1).await;
+    assert!(matches!(
+        &staged,
+        ResultEvent::Update {
+            candidate: Some(_),
+            ..
+        }
+    ));
+    let notice = Operation::DeferUpdate {
+        plugin_root: r.plugin_root.clone(),
+        digest: cache::fingerprint(&source).unwrap(),
+    };
+    assert!(apply(&mut c, 2, notice).error.is_none());
+    c.result(staged, 3);
+    assert!(c.update_ticket.is_none());
+    assert!(!c.paths.state.join("updates").exists());
+}
+
 #[tokio::test]
 async fn accepted_new_installation_gets_its_first_check_without_extending_eligibility() {
     for answer in [Ok(true), Ok(false), Err(protocol::Failure::Timeout)] {
@@ -237,7 +923,13 @@ fn failed_rounds_cover_all_distinct_peers_even_if_agent_snapshots_keep_changing(
         if round % 2 == 0 {
             current.insert("live".into());
         }
-        let peers = eligibility_peers(registered.clone(), &discovered, &current, &mut cursor);
+        let peers = eligibility_peers(
+            registered.clone(),
+            &discovered,
+            &current,
+            "registered-00",
+            &mut cursor,
+        );
         assert_eq!(peers.len(), 8);
         assert_eq!(peers.iter().collect::<BTreeSet<_>>().len(), 8);
         if round == 0 {
@@ -256,10 +948,10 @@ fn a_failed_check_cannot_hide_current_peers_until_retention_expires() {
     for n in [1, 2, 8, 12] {
         let live: BTreeSet<_> = registered.iter().take(n).cloned().collect();
         let mut cursor = PeerCursor::default();
-        eligibility_peers(registered.clone(), &[], &live, &mut cursor);
+        eligibility_peers(registered.clone(), &[], &live, "peer-00", &mut cursor);
         let mut retried = BTreeSet::new();
         for _ in 0..5 {
-            let retry = eligibility_peers(registered.clone(), &[], &live, &mut cursor);
+            let retry = eligibility_peers(registered.clone(), &[], &live, "peer-00", &mut cursor);
             assert!(retry.iter().any(|p| live.contains(p)));
             retried.extend(retry);
         }
@@ -278,6 +970,7 @@ fn changing_membership_cannot_move_a_peer_between_retry_windows() {
             registered.clone(),
             &[new_peer.into()],
             &registered,
+            "peer-01",
             &mut cursor,
         );
         seen.extend(peers);

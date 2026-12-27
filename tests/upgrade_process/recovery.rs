@@ -3,8 +3,39 @@ use herdr_idle_inhibitor::runtime::{singleton::Owner, update};
 use std::{fs, os::unix::fs::OpenOptionsExt};
 
 impl Fixture {
-    fn extra(&mut self, label: &str) -> (Registration, Arc<AtomicUsize>) {
+    pub(super) async fn hold_queue(&self) -> fs::File {
+        let path = self.paths.runtime.join("queue.lock");
+        let writer = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        // A parallel fixture can fork while queue_if_pending holds the lock.
+        // Its child keeps the open file description until exec, even with CLOEXEC.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match writer.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
+                    Err(fs::TryLockError::Error(error)) => panic!("queue writer: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("fixture could not acquire the queue before publication");
+        writer
+    }
+
+    pub(super) fn extra(&mut self, label: &str) -> (Registration, Arc<AtomicUsize>) {
+        self.extra_at(label, self.root.clone())
+    }
+    pub(super) fn extra_at(
+        &mut self,
+        label: &str,
+        root: PathBuf,
+    ) -> (Registration, Arc<AtomicUsize>) {
         let mut r = self.registration.clone();
+        r.plugin_root = root;
         let dir = self._dir.path();
         r.herdr_bin = dir.join(label);
         fs::copy(&self.registration.herdr_bin, &r.herdr_bin).unwrap();
@@ -22,13 +53,16 @@ impl Fixture {
             sessions.to_string_lossy().into_owned(),
         );
         let calls = Arc::new(AtomicUsize::new(0));
-        let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":self.root});
-        self.servers
-            .push(spawn_peer(&r.endpoint, plugin, calls.clone()));
+        let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":r.plugin_root});
+        self.servers.push(spawn_peer(
+            &r.endpoint,
+            move || plugin.clone(),
+            calls.clone(),
+        ));
         (r, calls)
     }
 
-    async fn prepare(&mut self, failure: Option<&str>) -> PathBuf {
+    pub(super) async fn prepare(&mut self, failure: Option<&str>) -> PathBuf {
         if let Some(mode) = failure {
             let executable = self._dir.path().join("test-candidate");
             assert!(
@@ -47,7 +81,7 @@ impl Fixture {
         directory
     }
 
-    async fn finished(&mut self, success: bool) {
+    pub(super) async fn finished(&mut self, success: bool) {
         let index = self._dir.children_mut().len() - 1;
         self.finished_child(index, success).await;
     }
@@ -68,7 +102,7 @@ impl Fixture {
         assert!(!update::pending(&self.paths).unwrap());
     }
 
-    async fn observed(&mut self, servers: u64) -> ipc::Reply {
+    pub(super) async fn observed(&mut self, servers: u64) -> ipc::Reply {
         status(&mut self._dir, &self.paths.endpoint, |v| {
             v["observation"]["servers_current"] == servers
                 && v["observation"]["working_agents_observed"] == 2 * servers
@@ -76,7 +110,7 @@ impl Fixture {
         .await
     }
 
-    async fn verify_owner(
+    pub(super) async fn verify_owner(
         &mut self,
         servers: u64,
         previous: bool,
@@ -186,25 +220,8 @@ async fn restart_after_queue_wait(case: Restart) {
     let (queued, calls) = f.extra("waiting");
     let directory = f.prepare(restored.then_some("exit")).await;
     assert!(update::queue_if_pending(&f.paths, &queued).await.unwrap());
+    let writer = f.hold_queue().await;
     let path = f.paths.runtime.join("queue.lock");
-    let writer = fs::File::options()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    // A parallel fixture can fork while queue_if_pending holds the lock.
-    // Its child keeps the open file description until exec, even with CLOEXEC.
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            match writer.try_lock() {
-                Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
-                Err(fs::TryLockError::Error(error)) => panic!("queue writer: {error}"),
-            }
-        }
-    })
-    .await
-    .expect("fixture could not acquire the queue before publication");
     if restored {
         // The restored owner starts successfully but cannot verify its
         // inherited registration. Its normal startup deadline still applies.
@@ -403,8 +420,11 @@ async fn resume_without_discovery(recover: bool, relink: bool) {
         }
         other.plugin_root = f._dir.path().join("relinked");
         let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":other.plugin_root});
-        f.servers
-            .push(spawn_peer(&other.endpoint, plugin, traffic.clone()));
+        f.servers.push(spawn_peer(
+            &other.endpoint,
+            move || plugin.clone(),
+            traffic.clone(),
+        ));
         Some(writer)
     } else {
         None
@@ -900,6 +920,11 @@ async fn empty_cached_owner_exit_during_publication_does_not_create_a_new_sessio
     queued_session_for_empty_owner(EmptyUpdate::ReuseAfterExit).await;
 }
 
+#[tokio::test]
+async fn a_disabled_update_allows_the_first_desktop_on_the_original_bus() {
+    queued_session_for_empty_owner(EmptyUpdate::Disabled).await;
+}
+
 #[derive(PartialEq)]
 enum EmptyUpdate {
     Reuse,
@@ -908,10 +933,12 @@ enum EmptyUpdate {
     Foreign,
     ForeignDiscovery,
     Restore,
+    Disabled,
 }
 
 async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
     let fail = mode == EmptyUpdate::Restore;
+    let disabled = mode == EmptyUpdate::Disabled;
     let reuse = matches!(mode, EmptyUpdate::Reuse | EmptyUpdate::ReuseAfterExit);
     let foreign = matches!(mode, EmptyUpdate::Foreign | EmptyUpdate::ReuseAfterExit);
     let foreign_discovery = mode == EmptyUpdate::ForeignDiscovery;
@@ -945,6 +972,7 @@ async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
             effective_pause: None,
             source: Some(cache::installed(&f.root)),
             rejected_updates: Default::default(),
+            deferred_updates: Default::default(),
         },
     );
     f._dir
@@ -967,7 +995,11 @@ async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
         before.details.unwrap().runtime.unwrap().session.bus,
         owner_bus
     );
-    let (mut queued, calls) = f.extra("first");
+    let (mut queued, calls) = if disabled {
+        f.independent()
+    } else {
+        f.extra("first")
+    };
     if !foreign {
         queued.bus = owner_bus.clone();
     }
@@ -975,7 +1007,7 @@ async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
         f.candidate = f.old.clone();
     }
     let directory = f.prepare(fail.then_some("exit")).await;
-    if mode == EmptyUpdate::ReuseAfterExit {
+    if mode == EmptyUpdate::ReuseAfterExit || disabled {
         ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
             .await
             .unwrap();
@@ -994,7 +1026,7 @@ async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
         }
     }
     if !reuse {
-        f.publish("new-commit");
+        f.publish_with_state("new-commit", !disabled);
     } else {
         f.publish_registry("new-commit");
     }
@@ -1035,7 +1067,7 @@ async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
             == f.observed(1).await.status["monitor"]["instance_id"],
         mode == EmptyUpdate::Reuse
     );
-    let info = f.verify_owner(1, reuse || fail, &config).await;
+    let info = f.verify_owner(1, reuse || fail || disabled, &config).await;
     assert_eq!(info.session.bus, owner_bus);
     assert_eq!(info.registrations, [queued]);
     assert_eq!(info.rejected_updates.contains(&f.candidate.digest), fail);
@@ -1290,6 +1322,17 @@ async fn check_rehydrated_reply(near_limit: bool) {
     // Model a monitor that pruned the server rows for departed peers but
     // still has their registered fallback addresses. Size the real wire
     // envelope, including this fixture's paths, not just the transfer file.
+    if near_limit {
+        // Account for pending publications even for unregistered directories.
+        // Omitting these from the recovery projection would make it fit.
+        let info = reply.details.as_mut().unwrap().runtime.as_mut().unwrap();
+        for n in 0..32 {
+            info.deferred_updates.insert(
+                f.root.join(format!("pending-{n}")),
+                f.candidate.digest.clone(),
+            );
+        }
+    }
     let mut r = f.registration.clone();
     r.endpoint = f
         ._dir

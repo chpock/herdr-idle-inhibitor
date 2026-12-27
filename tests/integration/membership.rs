@@ -73,6 +73,7 @@ async fn discovered_survivor_can_verify_the_installation_after_eight_registratio
             effective_pause: None,
             source: None,
             rejected_updates: Default::default(),
+            deferred_updates: Default::default(),
         },
         Box::new(fake.clone()),
     ));
@@ -175,6 +176,7 @@ async fn removed_config_only_peer_cannot_supply_work_or_be_exported() {
             effective_pause: None,
             source: None,
             rejected_updates: Default::default(),
+            deferred_updates: Default::default(),
         },
         Box::new(fake.clone()),
     ));

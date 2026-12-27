@@ -734,6 +734,7 @@ async fn handoff_preserves_unsaved_pause_and_update_identity_without_rewriting_c
         effective_pause: Some(true),
         source: Some(source.clone()),
         rejected_updates: rejected.clone(),
+        deferred_updates: Default::default(),
     };
     let owner = tokio::spawn(herdr_idle_inhibitor::controller::serve_with_handoff(
         boot,
@@ -911,6 +912,7 @@ async fn upgrade_releases_before_unlock_and_replays_all_roots_without_changing_s
         effective_pause: None,
         source: None,
         rejected_updates: Default::default(),
+        deferred_updates: info.deferred_updates,
     };
     let new = tokio::spawn(herdr_idle_inhibitor::controller::serve_with_handoff(
         boot,

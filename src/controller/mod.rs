@@ -8,7 +8,8 @@ use crate::{
     runtime::{
         config::ConfigStore,
         ipc::{
-            DesktopSession, Details, Incoming, Operation, Outgoing, Reply, RuntimeInfo, ServerRow,
+            DesktopSession, Details, Incoming, Operation, Outgoing, ROOT_LIMIT, Reply, RuntimeInfo,
+            ServerRow, validate_publication,
         },
         paths::Paths,
         singleton::Owner,
@@ -21,6 +22,15 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
+
+// A result from a poll already in flight when the publication arrived is
+// still useful for monitoring, but cannot authorize this update.
+#[derive(PartialEq)]
+enum UpdateCheck {
+    Current,
+    Due,
+    Running,
+}
 
 struct Root {
     registration: Registration,
@@ -37,11 +47,16 @@ struct Root {
     endpoints: BTreeSet<String>,
     registered: BTreeSet<String>,
     relinked: bool,
+    update_check: UpdateCheck,
     legacy: bool,
 }
 impl Root {
     fn peers(&self) -> impl Iterator<Item = &String> {
         self.registered.union(&self.endpoints)
+    }
+
+    fn eligible_for_update(&self) -> bool {
+        self.enabled == Some(true) && self.update_check == UpdateCheck::Current
     }
 
     // A short sleep need not end the process while it retries silent peers.
@@ -67,6 +82,7 @@ fn eligibility_peers(
     registered: BTreeSet<String>,
     discovered: &[String],
     current: &BTreeSet<String>,
+    first_registered: &str,
     cursor: &mut PeerCursor,
 ) -> Vec<String> {
     let mut order: Vec<_> = registered.iter().collect();
@@ -104,8 +120,10 @@ fn eligibility_peers(
         preferred.extend(order);
         order = preferred;
     } else {
-        // Prefer registered peers on equal freshness, then discovery order.
-        order.sort_by_key(|e| !current.contains(*e));
+        // The updater puts its verified plugin.list responder first in
+        // the handoff. BTreeSet ordering must not bury it under snapshots
+        // from peers that never answer the eligibility query.
+        order.sort_by_key(|e| (!current.contains(*e), e.as_str() != first_registered));
         cursor.current = order
             .iter()
             .take(PEER_ATTEMPTS)
@@ -160,6 +178,13 @@ impl Server {
         }
     }
 }
+struct StagedUpdate {
+    image: crate::runtime::cache::Binary,
+    sample: crate::runtime::update::Observed,
+    registration: Registration,
+    direct: bool,
+}
+
 enum ResultEvent {
     Root {
         key: String,
@@ -180,7 +205,7 @@ enum ResultEvent {
     },
     Update {
         tracker: SourceTracker,
-        candidate: Option<Box<(crate::runtime::cache::Binary, Registration, bool)>>,
+        candidate: Option<Box<StagedUpdate>>,
     },
     Native {
         generation: u64,
@@ -362,6 +387,10 @@ pub struct Controller {
     update_due: u64,
     update_ticket: Option<crate::runtime::update::Ticket>,
     update_source: Option<(std::path::PathBuf, String)>,
+    deferred_updates: BTreeMap<std::path::PathBuf, String>,
+    // Track the initiating registration for each forced check. A new
+    // notification cancels the claim even if it names the same bytes again.
+    updates_in_scan: BTreeMap<std::path::PathBuf, String>,
     rejected_updates: BTreeSet<String>,
     update_error: Option<Issue>,
 }
@@ -428,6 +457,8 @@ impl Controller {
             update_due: now,
             update_ticket: None,
             update_source: None,
+            deferred_updates: boot.deferred_updates,
+            updates_in_scan: BTreeMap::new(),
             rejected_updates: boot.rejected_updates,
             update_error: None,
         };
@@ -585,7 +616,7 @@ impl Controller {
     fn insert_registration(&mut self, mut r: Registration, now: u64) -> anyhow::Result<()> {
         r.endpoint = crate::herdr::discovery::normalize_endpoint(&r.endpoint)?;
         anyhow::ensure!(
-            self.roots.len() < 128 || self.roots.contains_key(&r.root_key()),
+            self.roots.len() < ROOT_LIMIT || self.roots.contains_key(&r.root_key()),
             "too many roots"
         );
         if !self.roots.is_empty() && (self.desktop != r.desktop || self.bus != r.bus) {
@@ -621,6 +652,7 @@ impl Controller {
                     endpoints: BTreeSet::new(),
                     registered: BTreeSet::from([endpoint.clone()]),
                     relinked: false,
+                    update_check: UpdateCheck::Current,
                     legacy: false,
                 },
             );
@@ -660,6 +692,10 @@ impl Controller {
             Operation::SetPaused { paused } => self.config.set_paused(paused),
             Operation::ApplySettings { patch } => self.config.apply_settings(patch),
             Operation::ReloadSettings => self.config.reload().map(|()| self.reconcile_servers(now)),
+            Operation::DeferUpdate {
+                plugin_root,
+                digest,
+            } => self.defer_update(plugin_root, digest, now),
             Operation::PrepareUpgrade => {
                 details = true;
                 Ok(())
@@ -735,6 +771,45 @@ impl Controller {
         self.roots.get_mut(&key).unwrap().legacy = true;
         Ok(())
     }
+    fn defer_update(
+        &mut self,
+        plugin_root: std::path::PathBuf,
+        digest: String,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        validate_publication(&plugin_root, &digest)?;
+        // A disabled installation may not have sent its first hook yet. Keep
+        // the latest result per directory without registering it or reading
+        // any path until Herdr independently identifies that installation.
+        anyhow::ensure!(
+            self.deferred_updates.len() < ROOT_LIMIT
+                || self.deferred_updates.contains_key(&plugin_root),
+            "too many deferred installations"
+        );
+        for r in self
+            .roots
+            .values_mut()
+            .filter(|r| r.registration.plugin_root == plugin_root)
+        {
+            r.update_check = UpdateCheck::Due;
+            // The publication supersedes even an earlier, not-yet-scanned relink.
+            r.relinked = false;
+            r.due = now;
+        }
+        // A notice supersedes the running worker's decision for this
+        // directory, even if it published different bytes. A subsequent
+        // queue error is still reported, but does not reject the old image.
+        if self
+            .update_source
+            .as_ref()
+            .is_some_and(|(path, _)| *path == crate::runtime::cache::installed(&plugin_root))
+        {
+            self.update_source = None;
+        }
+        self.updates_in_scan.remove(&plugin_root);
+        self.deferred_updates.insert(plugin_root, digest);
+        Ok(())
+    }
     fn check_update(&mut self, now: u64, tx: &mpsc::Sender<ResultEvent>) {
         if let Some(ticket) = &mut self.update_ticket {
             if let Ok(Some(status)) = ticket.exited() {
@@ -750,6 +825,7 @@ impl Controller {
                         }
                     }
                 }
+                self.update_source = None;
                 self.update_ticket = None;
             } else {
                 return;
@@ -758,46 +834,156 @@ impl Controller {
         if now < self.update_due || crate::runtime::update::pending(&self.paths).unwrap_or(true) {
             return;
         }
-        self.update_due = now + 5000;
         let Some(mut tracker) = self.source_tracker.take() else {
             return;
         };
-        let roots: Vec<_> = self
-            .roots
-            .iter_mut()
-            .filter(|(_, r)| r.enabled == Some(true))
-            .map(|(key, r)| {
-                (
-                    key.clone(),
-                    r.registration.clone(),
-                    r.legacy,
-                    std::mem::take(&mut r.relinked),
-                )
-            })
-            .collect();
+        self.update_due = now + 5000;
+        // Inspect each installed file once. If B has just relinked to the
+        // file already used by A, B's registry must authorize that switch.
+        // Keep the existing scan order between unrelated installations.
+        let mut slots = BTreeMap::<_, Option<usize>>::new();
+        let mut selected: Vec<&Root> = Vec::new();
+        for r in self.roots.values() {
+            let source = crate::runtime::cache::installed(&r.registration.plugin_root);
+            let slot = slots.entry(source).or_insert(None);
+            if !r.eligible_for_update() {
+                continue;
+            }
+            match *slot {
+                None => {
+                    *slot = Some(selected.len());
+                    selected.push(r);
+                }
+                Some(i) if r.relinked && !selected[i].relinked => selected[i] = r,
+                Some(_) => (),
+            }
+        }
+        tracker.retain_sources(|path| slots.contains_key(path));
+        let mut roots = Vec::with_capacity(selected.len());
+        for r in selected {
+            let root = &r.registration.plugin_root;
+            let source = crate::runtime::cache::installed(root);
+            let expected = self.deferred_updates.get(root).cloned();
+            let forced = r.relinked || expected.is_some();
+            if forced {
+                self.updates_in_scan
+                    .insert(root.clone(), r.registration.root_key());
+                tracker.retry(&source);
+            }
+            roots.push((source, r.registration.clone(), r.legacy, expected, forced));
+        }
         let state = self.paths.state.clone();
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {
             let mut candidate = None;
-            for (key, registration, legacy, relinked) in roots {
-                let source = crate::runtime::cache::installed(&registration.plugin_root);
-                if relinked {
-                    tracker.retry(&source);
+            for (source, registration, direct, expected, forced) in roots {
+                let Ok(Some(sample)) = tracker.inspect_installed(&source) else {
+                    continue;
+                };
+                if expected.is_some_and(|digest| digest != sample.image.digest) {
+                    // Remember the mismatch, so a peer cannot later select
+                    // these same bytes as a new developer build.
+                    tracker.record_installed(sample);
+                    continue;
                 }
-                if let Ok(Some(_)) = tracker.inspect(&key, &source) {
-                    match crate::runtime::cache::stage(&source, &state) {
-                        Ok(image) => {
-                            candidate = Some(Box::new((image, registration, legacy)));
-                            break;
-                        }
-                        Err(_) => tracker.retry(&source),
-                    }
+                // Staging reopens the file. Don't accept substituted bytes.
+                if let Ok(image) = crate::runtime::cache::stage(&source, &state)
+                    && image.digest == sample.image.digest
+                {
+                    candidate = Some(Box::new(StagedUpdate {
+                        image,
+                        sample,
+                        registration,
+                        direct,
+                    }));
+                    break;
+                }
+                if forced {
+                    tracker.retry(&source);
                 }
             }
             let _ = tx.blocking_send(ResultEvent::Update { tracker, candidate });
         });
     }
+    fn launch_staged(&mut self, staged: StagedUpdate, tracker: &mut SourceTracker) {
+        let StagedUpdate {
+            image,
+            sample,
+            registration,
+            direct,
+        } = staged;
+        let key = registration.root_key();
+        // Herdr can report a relink or withdrawal while we copy the file.
+        // A worker for an obsolete registration could reject an image still
+        // valid for another configuration.
+        let current = &self.roots[&key];
+        if !current.eligible_for_update()
+            || current.registration.plugin_root != registration.plugin_root
+        {
+            return;
+        }
+        let plan = crate::runtime::update::Plan {
+            paths: self.paths.clone(),
+            publication: crate::runtime::update::Publication {
+                executable: sample.image.path.clone(),
+                digest: image.digest.clone(),
+                plugin_root: registration.plugin_root.clone(),
+                expected_commit: None,
+            },
+            candidate: image,
+            base: registration,
+            handoff: Some(Handoff::captured(self.runtime_info())),
+            prepare: false,
+            direct,
+            discover_root: false,
+            source_root: None,
+            timeout_ms: 30_000,
+        };
+        match crate::runtime::update::launch(&plan, &self.executable) {
+            Ok(ticket) => {
+                // Keep the relink with its initiating registry until launch.
+                // A failed launch must not force an unrelated peer to retry.
+                self.roots.get_mut(&key).unwrap().relinked = false;
+                tracker.record_installed(sample);
+                self.update_source = Some((plan.publication.executable, plan.publication.digest));
+                self.update_ticket = Some(ticket);
+            }
+            Err(_) => {
+                self.update_error = Some(Issue::new(
+                    "update_failed",
+                    "Automatic monitor replacement failed; inspect application logs",
+                ));
+            }
+        }
+    }
     fn runtime_info(&self) -> RuntimeInfo {
+        // The retiring monitor knows which sockets still respond. Preserve
+        // that information as probe order, not as permission to restart.
+        let now = clock::now_ms();
+        let mut registrations: Vec<_> = self
+            .roots
+            .values()
+            .filter(|r| !r.legacy)
+            .flat_map(|r| {
+                // At equal freshness keep the same first peer as the resident
+                // check. Sorting all names again could reverse a valid answer.
+                let first = &r.registration;
+                std::iter::once(first.clone()).chain(
+                    r.peers()
+                        .filter(move |e| **e != first.endpoint)
+                        .map(move |endpoint| Registration {
+                            endpoint: endpoint.clone(),
+                            ..first.clone()
+                        }),
+                )
+            })
+            .collect();
+        registrations.sort_by_key(|r| {
+            !self
+                .servers
+                .get(&r.endpoint)
+                .is_some_and(|s| s.observation.current(now))
+        });
         RuntimeInfo {
             paths: self.paths.clone(),
             executable: self.executable.clone(),
@@ -807,18 +993,7 @@ impl Controller {
                 desktop: self.desktop.clone(),
                 bus: self.bus.clone(),
             },
-            registrations: self
-                .roots
-                .values()
-                .filter(|r| !r.legacy)
-                .flat_map(|r| {
-                    r.peers().map(|endpoint| {
-                        let mut registration = r.registration.clone();
-                        registration.endpoint = endpoint.clone();
-                        registration
-                    })
-                })
-                .collect(),
+            registrations,
             legacy_endpoints: self
                 .roots
                 .values()
@@ -827,6 +1002,7 @@ impl Controller {
                 .collect(),
             effective_pause: self.config.unsaved_pause(),
             rejected_updates: self.rejected_updates.clone(),
+            deferred_updates: self.deferred_updates.clone(),
         }
     }
     fn reconcile_servers(&mut self, now: u64) {
@@ -906,6 +1082,9 @@ impl Controller {
         // with its own registrations and newly enumerated endpoints.
         let mut responders = None;
         for (key, r) in due.into_iter().take(ROOT_SLOTS - self.root_jobs.len()) {
+            if r.update_check == UpdateCheck::Due {
+                r.update_check = UpdateCheck::Running;
+            }
             r.busy = true;
             r.due = now + 5000;
             self.counters.discovery_attempts += 1;
@@ -939,7 +1118,13 @@ impl Controller {
                 };
                 // An unsuccessful enumeration does not revoke previously known peers.
                 let discovered = discovery.as_deref().unwrap_or(&previous);
-                let peers = eligibility_peers(registered, discovered, &current, &mut retry);
+                let peers = eligibility_peers(
+                    registered,
+                    discovered,
+                    &current,
+                    &registration.endpoint,
+                    &mut retry,
+                );
                 let eligibility = match protocol::installation(&peers).await {
                     Ok(Some((path, enabled))) => {
                         if path != registration.plugin_root {
@@ -1066,6 +1251,15 @@ impl Controller {
                 r.eligibility_checked = Some(now);
                 match eligibility {
                     Ok(enabled) => {
+                        // A socket can keep answering enabled while the CLI
+                        // disagrees. Only an actual transition warrants an
+                        // early scan; otherwise keep the five-second cadence.
+                        if enabled && r.enabled == Some(false) {
+                            self.update_due = now;
+                        }
+                        if r.update_check == UpdateCheck::Running {
+                            r.update_check = UpdateCheck::Current;
+                        }
                         r.enabled = Some(enabled);
                         r.plugin_failure = None;
                         r.retry = PeerCursor::default();
@@ -1141,49 +1335,46 @@ impl Controller {
                     && root.generation == generation
                     && root.registration.plugin_root != path
                 {
-                    root.relinked = true;
+                    root.relinked = !self.deferred_updates.contains_key(&path);
+                    if !root.relinked {
+                        root.update_check = UpdateCheck::Due;
+                        root.due = now;
+                    }
                     root.registration.plugin_root = path;
                 }
             }
-            ResultEvent::Update { tracker, candidate } => {
-                self.source_tracker = Some(tracker);
-                if let Some(candidate) = candidate {
-                    let (image, registration, direct) = *candidate;
-                    let boot = Handoff::captured(self.runtime_info());
-                    let plan = crate::runtime::update::Plan {
-                        paths: self.paths.clone(),
-                        candidate: image.clone(),
-                        publication: crate::runtime::update::Publication {
-                            executable: crate::runtime::cache::installed(&registration.plugin_root),
-                            digest: image.digest,
-                            plugin_root: registration.plugin_root.clone(),
-                            expected_commit: None,
-                        },
-                        base: registration,
-                        handoff: Some(boot),
-                        prepare: false,
-                        direct,
-                        discover_root: false,
-                        source_root: None,
-                        timeout_ms: 30_000,
-                    };
-                    self.update_source = Some((
-                        plan.publication.executable.clone(),
-                        plan.publication.digest.clone(),
-                    ));
-                    match crate::runtime::update::launch(&plan, &self.executable) {
-                        Ok(ticket) => self.update_ticket = Some(ticket),
-                        Err(_) => {
-                            self.update_error = Some(Issue::new(
-                                "update_failed",
-                                "Automatic monitor replacement failed; inspect application logs",
-                            ));
-                            if let Some(tracker) = &mut self.source_tracker {
-                                tracker.retry(&plan.publication.executable);
-                            }
-                        }
+            ResultEvent::Update {
+                mut tracker,
+                candidate,
+            } => {
+                // Keep a complete snapshot during the scan and while a staged
+                // switch is waiting for update.lock. Only a completed check
+                // with no switch (e.g. different bytes) consumes a notice here.
+                let scanned = std::mem::take(&mut self.updates_in_scan);
+                for (root, key) in &scanned {
+                    if tracker.take_retry(&crate::runtime::cache::installed(root))
+                        || candidate
+                            .as_ref()
+                            .is_some_and(|c| c.registration.plugin_root == *root)
+                    {
+                        continue;
+                    }
+                    self.deferred_updates.remove(root);
+                    if let Some(r) = self.roots.get_mut(key)
+                        && r.registration.plugin_root == *root
+                    {
+                        r.relinked = false;
                     }
                 }
+                if let Some(staged) = candidate {
+                    // A new publication during the scan withdraws its claim,
+                    // even if the new notification names the same digest.
+                    let root = &staged.registration.plugin_root;
+                    if !self.deferred_updates.contains_key(root) || scanned.contains_key(root) {
+                        self.launch_staged(*staged, &mut tracker);
+                    }
+                }
+                self.source_tracker = Some(tracker);
             }
             ResultEvent::Native {
                 generation,
@@ -1568,6 +1759,7 @@ fn initial_handoff(paths: Paths) -> Handoff {
         effective_pause: None,
         source: None,
         rejected_updates: Default::default(),
+        deferred_updates: Default::default(),
     }
 }
 
@@ -1578,6 +1770,7 @@ pub async fn serve(paths: Paths) -> anyhow::Result<()> {
 pub async fn serve_with(paths: Paths, backend: Box<dyn PowerBackend>) -> anyhow::Result<()> {
     serve_with_handoff(initial_handoff(paths), backend).await
 }
+
 pub async fn serve_with_handoff(
     boot: Handoff,
     backend: Box<dyn PowerBackend>,
