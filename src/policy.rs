@@ -21,42 +21,38 @@ impl Decision {
 pub struct Policy {
     normal_deadline: Option<u64>,
     witnessed_work: bool,
-    // Several servers may finish during the same clock tick. Track how many
-    // have reported that end, not a separate timer for every server.
+    // While work is live, count completions at the same timestamp. During
+    // release grace the timestamp identifies the supporting rows, or None
+    // if a normally retired peer already justifies the deadline on its own.
     ending_seen: Option<(u64, usize)>,
 }
 impl Policy {
-    pub(crate) fn starts_work(&self, observation: &Observation) -> bool {
-        observation.work == Work::Working && !self.witnessed_work
+    /// A confirmed end still supports its original deadline when the monitor
+    /// retires an absent server. Even one such end among ties makes the
+    /// deadline independent of the remaining rows. Never start a delay here.
+    pub(crate) fn retire_absent(&mut self, server: &ServerObservation) {
+        if self.normal_deadline.is_some()
+            && let Some((end, _)) = self.ending_seen
+            && server.ended_at == Some(end)
+        {
+            self.ending_seen = None;
+        }
     }
 
+    /// Evaluate after each observation change, using the rows that produced `o`.
+    /// A new period of work clears prior `ended_at` markers even if the clock
+    /// hasn't advanced.
+    ///
+    /// Keep each row for as long as its endpoint is monitored. On a failed
+    /// read, call [`ServerObservation::fail`] and continue passing the row.
+    /// Omitting a row withdraws it. If the endpoint returns, start with a new
+    /// `ServerObservation::default()` before committing its first snapshot:
+    /// even a fresh idle snapshot can retain an old completion marker.
     #[allow(clippy::too_many_arguments)]
-    pub fn evaluate(
+    pub fn evaluate<'a>(
         &mut self,
         o: &Observation,
-        servers: &[ServerObservation],
-        now: u64,
-        paused: bool,
-        eligible_to_acquire: bool,
-        owned: bool,
-        release_secs: u64,
-    ) -> Decision {
-        self.evaluate_borrowed(
-            o,
-            servers.iter(),
-            now,
-            paused,
-            eligible_to_acquire,
-            owned,
-            release_secs,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn evaluate_borrowed<'a>(
-        &mut self,
-        o: &Observation,
-        servers: impl Iterator<Item = &'a ServerObservation>,
+        servers: impl IntoIterator<Item = &'a mut ServerObservation>,
         now: u64,
         paused: bool,
         eligible_to_acquire: bool,
@@ -71,9 +67,13 @@ impl Policy {
             *self = Self::default();
             return Decision::off("ineligible");
         }
+        let starts_work = o.work == Work::Working && !self.witnessed_work;
         let mut latest_end = None;
         let mut retained_until = None;
         for s in servers {
+            if starts_work {
+                s.ended_at = None;
+            }
             if let Some(end) = s.ended_at {
                 latest_end = Some(match latest_end {
                     Some((last, count)) if last == end => (last, count + 1),
@@ -109,7 +109,7 @@ impl Policy {
             };
         }
         // A smaller count at the same time still supports the deadline.
-        // Only withdrawal of its last source cancels it.
+        // Only withdrawal of the last required source cancels it.
         if latest_end.map(|(t, _)| t) < self.ending_seen.map(|(t, _)| t) {
             self.normal_deadline = None;
         }
@@ -131,10 +131,8 @@ impl Policy {
                 retention_remaining_ms: None,
             };
         }
-        self.normal_deadline = None;
-        if !owned {
-            self.witnessed_work = false;
-        }
+        // The work interval is over even if the native release is still pending.
+        *self = Self::default();
         Decision::off(if o.work == Work::None {
             "no_work"
         } else {

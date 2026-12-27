@@ -1305,3 +1305,126 @@ fn only_completions_from_the_current_work_interval_can_support_grace() {
         }
     }
 }
+
+#[test]
+fn ordinary_row_expiry_preserves_the_earned_delay() {
+    completion_then_expiry(None);
+}
+
+#[test]
+fn a_retired_tied_completion_still_counts_after_the_other_source_is_withdrawn() {
+    completion_then_expiry(Some(1000));
+}
+
+#[test]
+fn retirement_of_an_earlier_completion_cannot_keep_a_withdrawn_delay_alive() {
+    completion_then_expiry(Some(1001));
+}
+
+// A finishes at 1 s, then disappears. B remains enabled and idle. If a
+// configured peer also finishes, remove it after A's observation expires.
+fn completion_then_expiry(extra_end: Option<u64>) {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let a = registration(dir.path(), "a.sock");
+    let b = registration(dir.path(), "b.sock");
+    let key = a.root_key();
+    assert_eq!(key, b.root_key());
+    c.register(a.clone(), 0).unwrap();
+    c.register(b.clone(), 0).unwrap();
+    let check = |endpoints| ResultEvent::Root {
+        key: key.clone(),
+        generation: 0,
+        discovery: Ok(endpoints),
+        eligibility: Ok(true),
+    };
+    let snapshot = |endpoint: &str, result| ResultEvent::Snapshot {
+        endpoint: endpoint.into(),
+        generation: 0,
+        request: 0,
+        result,
+    };
+    c.result(check(vec![a.endpoint.clone(), b.endpoint.clone()]), 0);
+
+    let mut config = c.config.snapshot();
+    config.release_delay_secs = 60;
+    let extra = registration(dir.path(), "extra.sock").endpoint;
+    if extra_end.is_some() {
+        config.additional_endpoints.push(extra.clone());
+    }
+    std::fs::write(&c.paths.config, toml::to_string(&config).unwrap()).unwrap();
+    assert!(apply(&mut c, 0, Operation::ReloadSettings).error.is_none());
+
+    c.native.owned = true;
+    c.native_busy = true;
+    let (native, mut commands) = mpsc::channel(8);
+    let working = || {
+        Ok(vec![Agent {
+            terminal_id: "a".into(),
+            agent_status: "working".into(),
+        }])
+    };
+    c.result(snapshot(&a.endpoint, working()), 0);
+    if extra_end.is_some() {
+        c.result(snapshot(&extra, working()), 0);
+    }
+    c.result(snapshot(&b.endpoint, Ok(vec![])), 0);
+    c.evaluate(0, &native);
+    c.native.backend = c.selected.as_ref().map(|kind| kind.name().to_owned());
+    c.result(snapshot(&a.endpoint, Ok(vec![])), 1000);
+    c.evaluate(1000, &native);
+    if let Some(end) = extra_end {
+        assert_eq!(c.decision.reason, "working");
+        c.result(snapshot(&extra, Ok(vec![])), end);
+        c.evaluate(end, &native);
+    }
+    assert_eq!(c.decision.release_in_ms, Some(60_000));
+
+    // Keep routine native checks out of the command channel. Withdrawal must
+    // still run as soon as the policy deadline expires, not when A is pruned.
+    c.native_busy = false;
+    c.native_due = 62_000;
+    c.result(snapshot(&a.endpoint, Err(protocol::Failure::Absent)), 2000);
+    let deadline = extra_end.unwrap_or(1000) + 60_000;
+    // Only a later, independently withdrawn end can cancel the delay.
+    let release_at = if extra_end == Some(1001) {
+        37_000
+    } else {
+        deadline
+    };
+    for now in (2000..release_at)
+        .step_by(5000)
+        .chain([release_at - 1, release_at])
+    {
+        c.last_tick = now;
+        c.result(check(vec![b.endpoint.clone()]), now);
+        c.result(snapshot(&b.endpoint, Ok(vec![])), now);
+        if now == 37_000 && extra_end.is_some() {
+            config.additional_endpoints.clear();
+            std::fs::write(&c.paths.config, toml::to_string(&config).unwrap()).unwrap();
+            assert!(c.config.poll(now).unwrap());
+        }
+        c.reconcile_servers(now);
+        assert_eq!(
+            c.servers.contains_key(&extra),
+            extra_end.is_some() && now < 37_000
+        );
+        assert_eq!(c.servers.contains_key(&a.endpoint), now < 32_000);
+        assert!(c.roots[&key].registered.contains(&a.endpoint));
+        c.evaluate(now, &native);
+        if now < release_at {
+            assert_eq!(
+                c.decision.release_in_ms,
+                Some(deadline - now),
+                "at {now} ms"
+            );
+            assert!(commands.try_recv().is_err());
+        }
+    }
+    assert_eq!(c.decision, Decision::off("no_work"));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(NativeCommand::Release { .. })
+    ));
+    assert!(commands.try_recv().is_err());
+}

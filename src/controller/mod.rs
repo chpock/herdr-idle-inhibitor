@@ -1081,8 +1081,11 @@ impl Controller {
                 server.absent_since = None;
                 false
             };
-            if !withdrawn && !expired {
-                return true;
+            if !withdrawn {
+                if !expired {
+                    return true;
+                }
+                self.policy.retire_absent(&server.observation);
             }
             if let Some(job) =
                 self.snapshot_jobs
@@ -1687,17 +1690,9 @@ impl Controller {
             self.policy = Policy::default();
             Decision::off("ineligible")
         } else {
-            if !settings.paused && self.policy.starts_work(&observation) {
-                // Only the controller owns the rows. A completion from a
-                // canceled interval cannot support a later delay if its real
-                // source is withdrawn, even when both ends share a timestamp.
-                for server in self.servers.values_mut() {
-                    server.observation.ended_at = None;
-                }
-            }
-            self.policy.evaluate_borrowed(
+            self.policy.evaluate(
                 &observation,
-                self.servers.values().map(|s| &s.observation),
+                self.servers.values_mut().map(|s| &mut s.observation),
                 now,
                 settings.paused,
                 fresh,
