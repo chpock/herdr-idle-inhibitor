@@ -86,7 +86,10 @@ These are illustrative paths, not defaults. URLs, NULs and Windows remote UNC pa
 
 Checks run in the existing monitor loop without an OS file-watcher service or additional thread. They are scheduling targets, not a hard real-time guarantee. `status --json` and passive popup refreshes only read monitor state; they do not trigger configuration checks or file creation.
 
-The application replaces configuration through a temporary file in the same directory. Unix configuration directories/files are user-private. No database or native ownership flag is persisted.
+The application saves settings by replacing `config.toml` with a temporary file in the same directory.
+On Unix, it creates the file with mode `0600`, subject to the process umask.
+It leaves existing directory permissions unchanged and uses the system defaults for new directories.
+No database or native ownership flag is persisted.
 
 ## Popup appearance
 

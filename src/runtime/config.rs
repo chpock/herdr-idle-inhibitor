@@ -329,19 +329,8 @@ impl ConfigStore {
             .parent()
             .ok_or_else(|| anyhow::anyhow!("config parent missing"))?;
         std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
         let bytes = toml::to_string_pretty(c)?.into_bytes();
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
         #[cfg(test)]
         {
             self.io.writes += 1;
@@ -437,6 +426,31 @@ mod tests {
                     .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + time)),
             )
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_settings_preserves_existing_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mode = || std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        let mut store = ConfigStore::open(path.clone());
+        assert!(store.valid);
+        assert_eq!(mode(), 0o750);
+        store.set_paused(true).unwrap();
+        assert_eq!(mode(), 0o750);
+        std::fs::remove_file(&path).unwrap();
+        assert!(store.poll(0).unwrap());
+        assert_eq!(mode(), 0o750);
+        assert!(
+            Config::parse(&std::fs::read_to_string(path).unwrap())
+                .unwrap()
+                .paused
+        );
     }
 
     #[test]
@@ -794,16 +808,8 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            assert_eq!(
-                std::fs::metadata(path.parent().unwrap())
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
             );
         }
     }
