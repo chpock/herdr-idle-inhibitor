@@ -763,6 +763,76 @@ fn a_reconnected_sleep_snapshot_must_be_applied_after_an_execution_gap() {
     ));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sleep_event_before_delayed_execution_gap_must_stay_withdrawn() {
+    for already_suspended in [false, true] {
+        let dir = fixtures::tempdir();
+        let mut c = controller(dir.path());
+        let (tx, mut commands) = mpsc::channel(8);
+        c.config
+            .apply_settings(ipc::SettingsPatch {
+                linux_backend: Some("gnome".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let r = registration(dir.path(), "gap.sock");
+        let key = r.root_key();
+        let endpoint = r.endpoint.clone();
+        c.register(r, 0).unwrap();
+
+        if already_suspended {
+            c.power_event(backend::PowerEvent::Suspend, 1, &tx);
+        }
+        let before = c.roots[&key].generation;
+        c.power_event(backend::PowerEvent::Suspend, 10001, &tx);
+        let suspended_generation = c.roots[&key].generation;
+        assert_eq!(suspended_generation, before + 1, "reset once for this gap");
+        c.power_event(backend::PowerEvent::Suspend, 10002, &tx);
+        assert_eq!(c.roots[&key].generation, suspended_generation);
+        c.observe_gap(10003);
+        let (generation, request) = {
+            let server = &c.servers[&endpoint];
+            (server.generation, server.request)
+        };
+        let root_generation = c.roots[&key].generation;
+        c.result(
+            ResultEvent::Root {
+                key,
+                generation: root_generation,
+                discovery: Ok(vec![]),
+                eligibility: Ok(true),
+            },
+            10004,
+        );
+        c.result(
+            ResultEvent::Snapshot {
+                endpoint,
+                generation,
+                request,
+                result: Ok(vec![Agent {
+                    terminal_id: "new".into(),
+                    agent_status: "working".into(),
+                }]),
+            },
+            10004,
+        );
+        c.evaluate(10004, &tx);
+        assert_eq!(c.observation(10004).work, Work::Working);
+        assert!(
+            commands.try_recv().is_err(),
+            "fresh work must not reacquire while sleep is still in progress"
+        );
+        assert!(
+            c.suspended,
+            "the delayed tick cleared a new sleep notification"
+        );
+        assert_eq!(c.decision, Decision::off("shutdown"));
+        c.observe_gap(20002);
+        assert!(!c.suspended, "a later gap must still provide the fallback");
+    }
+}
+
 #[test]
 fn only_an_execution_gap_beyond_the_threshold_retires_history() {
     let dir = fixtures::tempdir();

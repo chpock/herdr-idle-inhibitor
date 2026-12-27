@@ -678,6 +678,195 @@ async fn retained_after_failed_check_gets_a_new_retry_schedule_on_pause() {
 }
 
 #[tokio::test]
+async fn deferred_publication_withdraws_before_health_check_without_hot_retry() {
+    revalidation_withdrawal(false, false).await;
+}
+
+#[tokio::test]
+async fn revalidation_does_not_restart_withdrawal_for_a_desktop_conflict() {
+    revalidation_withdrawal(true, false).await;
+}
+
+#[tokio::test]
+async fn pause_during_release_retry_does_not_preserve_the_resolved_failure() {
+    revalidation_withdrawal(false, true).await;
+}
+
+fn lose_eligibility_during_revalidation(
+    c: &mut Controller,
+    dir: &std::path::Path,
+    commands: &mpsc::Sender<NativeCommand>,
+) {
+    // The real deferred-publication path forces this root's eligibility check.
+    let key = c.roots.keys().next().unwrap().clone();
+    c.defer_update(dir.to_path_buf(), "a".repeat(64), 4400)
+        .unwrap();
+    assert_eq!(c.roots[&key].due, 4400);
+    c.result(
+        ResultEvent::Root {
+            key,
+            generation: 0,
+            discovery: Ok(vec![]),
+            eligibility: Err((
+                protocol::Failure::Unavailable,
+                PeerCursor::default(),
+                vec![],
+            )),
+        },
+        4400,
+    );
+    assert_eq!(c.eligibility(4400), (false, true));
+    c.evaluate(4400, commands);
+    assert!(
+        c.decision.desired,
+        "retained eligibility keeps intent desired"
+    );
+}
+
+#[tokio::test]
+async fn a_late_failed_check_still_reports_loss_during_revalidation() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    c.revalidation_until = 5000;
+    prepare_eligible_work(&mut c, dir.path(), 3200);
+    let backend = ScriptBackend::default();
+    {
+        let mut script = backend.0.lock().unwrap();
+        script.states.extend([Some("accepted"), None, Some("none")]);
+        script.release_fails = true;
+    }
+    let (tx, mut results) = mpsc::channel(4);
+    let commands = native_worker(tx, Box::new(backend.clone()));
+    c.evaluate(3200, &commands);
+    c.result(next_result(&mut results).await, 3200);
+    c.evaluate(4200, &commands);
+    let check = next_result(&mut results).await;
+    lose_eligibility_during_revalidation(&mut c, dir.path(), &commands);
+    c.result(check, 4401);
+    c.evaluate(4401, &commands);
+    assert_eq!(backend.0.lock().unwrap().releases, 1);
+    assert_eq!(c.counters.native_failures, 1);
+    assert_eq!(c.counters.backend_losses, 1);
+    assert!(!c.native_busy);
+    let status = c.status(4401);
+    assert_eq!(status.inhibition.resource_owned, Some(false));
+    assert_eq!(
+        status
+            .inhibition
+            .last_error
+            .as_ref()
+            .map(|i| i.code.as_str()),
+        Some("backend_unavailable")
+    );
+    assert!(
+        status
+            .diagnostics
+            .unwrap()
+            .issues
+            .iter()
+            .any(|i| i.code == "backend_unavailable")
+    );
+    stop_worker(&commands).await;
+}
+
+async fn revalidation_withdrawal(conflict: bool, pause_during_retry: bool) {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    c.revalidation_until = 5000;
+    prepare_eligible_work(&mut c, dir.path(), 3200);
+
+    let backend = ScriptBackend::default();
+    {
+        let mut script = backend.0.lock().unwrap();
+        script
+            .states
+            .extend([Some("accepted"), Some("accepted"), Some("accepted")]);
+        script.release_fails = true;
+    }
+    let (tx, mut results) = mpsc::channel(4);
+    let commands = native_worker(tx, Box::new(backend.clone()));
+
+    // Late startup admission makes the first routine check due at 4.2 s.
+    c.evaluate(3200, &commands);
+    c.result(next_result(&mut results).await, 3200);
+    assert!(c.native.owned);
+    assert_eq!(c.counters.native_acquires, 1);
+    c.evaluate(4200, &commands);
+    c.result(next_result(&mut results).await, 4200);
+    assert_eq!(c.native_due, 5200);
+
+    if conflict {
+        let other = request(dir.path(), "another desktop", c.bus.clone());
+        assert!(c.register(other, 4300).is_err());
+        c.evaluate(4300, &commands);
+        c.result(next_result(&mut results).await, 4300);
+        assert_eq!(backend.0.lock().unwrap().releases, 1);
+        assert_eq!(c.native_due, 5300);
+    }
+
+    lose_eligibility_during_revalidation(&mut c, dir.path(), &commands);
+    if !conflict {
+        assert!(
+            c.native_busy,
+            "the first withdrawal must not wait for the health check"
+        );
+        c.result(next_result(&mut results).await, 4400);
+    }
+    assert_eq!(backend.0.lock().unwrap().releases, 1);
+    assert!(c.native.owned, "failed release still owns the same request");
+    assert_eq!(c.status(4400).inhibition.resource_owned, Some(true));
+    let due = if conflict { 5300 } else { 5400 };
+    assert_eq!(c.native_due, due);
+
+    for now in [4400, 5000, due - 1] {
+        c.evaluate(now, &commands);
+        assert!(
+            !c.native_busy,
+            "release retried before its deadline at {now}"
+        );
+        assert_eq!(backend.0.lock().unwrap().releases, 1);
+    }
+    // The five-second revalidation window has ended, but the failed release
+    // still has to finish. A routine Check here would retain the request.
+    backend.0.lock().unwrap().release_fails = false;
+    c.evaluate(due, &commands);
+    let result = next_result(&mut results).await;
+    if pause_during_retry {
+        c.config.set_paused(true).unwrap();
+        c.evaluate(due + 1, &commands);
+        assert_eq!(
+            c.status(due + 1).inhibition.last_error.unwrap().code,
+            "backend_unavailable"
+        );
+    }
+    c.result(result, due + 2);
+    assert_eq!(backend.0.lock().unwrap().releases, 2);
+    assert_eq!(c.counters.native_releases, 1);
+    assert!(!c.native.owned);
+    c.evaluate(due + 3, &commands);
+    let status = c.status(due + 3);
+    assert_eq!(
+        status
+            .inhibition
+            .last_error
+            .as_ref()
+            .map(|i| i.code.as_str()),
+        conflict.then_some("desktop_context_conflict")
+    );
+    assert!(
+        !status
+            .diagnostics
+            .unwrap()
+            .issues
+            .iter()
+            .any(|i| i.code == "backend_unavailable")
+    );
+    assert!(!c.decision.desired);
+    assert!(!c.native_busy);
+    stop_worker(&commands).await;
+}
+
+#[tokio::test]
 async fn release_retry_schedule_throttles_retained_resource_until_each_due_time() {
     let dir = fixtures::tempdir();
     let mut c = controller(dir.path());

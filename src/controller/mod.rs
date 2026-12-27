@@ -1521,7 +1521,8 @@ impl Controller {
                 issue,
             } => {
                 self.native_busy = false;
-                let ownership_changed = owned != self.native.owned;
+                let was_owned = self.native.owned;
+                let current = generation == self.native_generation;
                 self.native.owned = owned;
                 self.native.request_state = state;
                 if acquired {
@@ -1530,20 +1531,39 @@ impl Controller {
                 if released {
                     self.counters.native_releases += 1;
                 }
-                // A late check still describes this request. Clear suppression
-                // once lifted or released, not on an inconclusive state read.
-                if (released
-                    || matches!(self.native.request_state.as_str(), "accepted" | "pending"))
-                    && self
-                        .native
-                        .last_error
-                        .as_ref()
-                        .is_some_and(|i| i.code == "desktop_suppressed")
+                // A change of intent cannot replace the one outstanding request.
+                // Even a late release can resolve its failure, but it does not
+                // qualify a desktop, and an unrequested loss is not a success.
+                if self
+                    .native
+                    .last_error
+                    .as_ref()
+                    .is_some_and(|issue| match issue.code.as_str() {
+                        "desktop_suppressed" => {
+                            released
+                                || matches!(
+                                    self.native.request_state.as_str(),
+                                    "accepted" | "pending"
+                                )
+                        }
+                        "backend_unavailable" => released && !failed && !lost,
+                        _ => false,
+                    })
                 {
                     self.native.last_error = None;
                 }
                 if failed {
                     self.counters.native_failures += 1;
+                    // A late check or release still describes the resource we
+                    // held. A failed probe for an obsolete acquisition does not.
+                    if current || was_owned {
+                        self.native.last_error = issue.or_else(|| {
+                            Some(Issue::new(
+                                "backend_unavailable",
+                                "Native operation failed; request is not confirmed",
+                            ))
+                        });
+                    }
                 }
                 if lost {
                     self.counters.backend_losses += 1;
@@ -1551,21 +1571,15 @@ impl Controller {
                 if !owned {
                     self.native_obsolete = false;
                 }
-                if generation != self.native_generation {
+                if !current {
                     self.native_obsolete = owned;
                     self.counters.old_results_ignored += 1;
                     self.native_due = now;
                 } else if failed {
-                    self.native.last_error = issue.or_else(|| {
-                        Some(Issue::new(
-                            "backend_unavailable",
-                            "Native operation failed; request is not confirmed",
-                        ))
-                    });
                     // Only repeat a failure streak while trying the same
                     // operation. A failed first check with successful cleanup
                     // leaves us unowned, so it is still an acquisition retry.
-                    if ownership_changed {
+                    if owned != was_owned {
                         self.native_errors = 0;
                     } else {
                         self.native_errors += 1;
@@ -1591,6 +1605,9 @@ impl Controller {
         now: u64,
         native: &mpsc::Sender<NativeCommand>,
     ) {
+        // A fresh notification can beat the overdue timer. Consume the gap
+        // first so it cannot undo this event on the next tick or result.
+        let reset = self.observe_gap(now);
         let suspended = matches!(event, backend::PowerEvent::Suspend);
         // A repeated sleep snapshot must not keep restarting discovery.
         // Always honor an explicit resume: its suspend may have been missed.
@@ -1598,15 +1615,19 @@ impl Controller {
             return;
         }
         self.suspended = suspended;
-        self.wake(now);
+        if !reset {
+            self.wake(now);
+        }
         self.evaluate(now, native);
     }
-    fn observe_gap(&mut self, now: u64) {
-        if now.saturating_sub(self.last_tick) > CHECK_FRESH_MS {
-            self.suspended = false;
-            self.wake(now);
-            self.last_tick = now;
+    fn observe_gap(&mut self, now: u64) -> bool {
+        if now.saturating_sub(self.last_tick) <= CHECK_FRESH_MS {
+            return false;
         }
+        self.suspended = false;
+        self.wake(now);
+        self.last_tick = now;
+        true
     }
     fn change_native_intent(&mut self, now: u64) {
         self.native_generation += 1;
@@ -1684,8 +1705,17 @@ impl Controller {
                 settings.release_delay_secs,
             )
         };
+        // During revalidation, loss of fresh eligibility invalidates even a
+        // request the ordinary retention policy would keep. Start withdrawal
+        // now and keep retrying it past the window until ownership ends.
+        let changing = self.native.backend.as_deref() != selected.as_ref().ok().map(Kind::name);
+        let invalidate =
+            decision.desired && !fresh && now < self.revalidation_until && !self.native_obsolete;
+        self.native_obsolete |= invalidate;
         if selected.as_ref().ok() != self.selected.as_ref()
             || decision.desired != self.decision.desired
+            // A backend mismatch already started this withdrawal.
+            || invalidate && !changing
         {
             self.change_native_intent(now);
             self.selected = selected.as_ref().ok().cloned();
@@ -1706,15 +1736,11 @@ impl Controller {
         if self.native_busy {
             return;
         }
-        let changing = self.native.backend.as_deref() != self.selected.as_ref().map(Kind::name);
         // New intent, backend, wake or obsolete completion makes native_due
         // immediate. Only a retry of the same withdrawal waits for backoff.
         let operation = if self.native.owned
             && now >= self.native_due
-            && (!self.decision.desired
-                || changing
-                || self.native_obsolete
-                || self.revalidation_until > now && !fresh)
+            && (!self.decision.desired || changing || self.native_obsolete)
         {
             // A retry cannot resolve an inconclusive ownership result until it returns.
             if self.native.request_state != "unknown" {
