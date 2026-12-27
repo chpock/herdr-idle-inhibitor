@@ -78,7 +78,12 @@ Microsoft documents the conditions in [PowerSetRequest](https://learn.microsoft.
 
 Native resources normally disappear after their owner terminates, subject to the precise PowerDevil exception above. A frozen/stopped process is not a dead process and can keep a request; application deadlines cannot execute while it is stopped.
 
-Herdr does not supervise the detached monitor. A later server startup or matching agent/lifecycle event starts it again; the optional `start` action requests an immediate launch. There is no finite automatic restart guarantee without another event. Fresh observation is required after sleep/recovery; the plugin does not restore remembered work from disk. See [How it works](behavior.md#timing-and-recovery).
+Herdr does not supervise the detached monitor. A later server startup or matching agent/lifecycle event starts it again; the optional `start` action requests an immediate launch. There is no finite automatic restart guarantee without another event.
+
+After a restart or a detected wake, the monitor needs fresh responses from Herdr. It does not restore work from disk.
+On macOS the monitor does not subscribe to sleep or wake notifications.
+It detects a gap only if more than 10 seconds have elapsed since its last timer tick, including time asleep.
+For gaps of 10 seconds or less, the [usual freshness and retention limits](behavior.md#timing-and-recovery) apply.
 
 ## Distribution and OS security
 

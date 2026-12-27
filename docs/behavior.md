@@ -76,11 +76,16 @@ Neither another event nor waking the computer restarts this window.
 There is no startup retry if Herdr reports the plugin disabled or absent, rejects the request or returns an invalid reply.
 The monitor cannot request sleep prevention until at least one installation is confirmed enabled.
 
-When the monitor detects a wake or a large gap in execution, it discards earlier observations.
+The monitor discards earlier observations when it receives a wake notification or detects an execution gap of **more than 10 seconds**.
+It measures elapsed time since its last timer tick, including time asleep. A long process stall can also trigger this reset.
 Before requesting sleep prevention again, it needs fresh replies to both `agent.list` (at least one working agent) and `plugin.list` (plugin enabled).
 These replies can come from different servers.
 A server known only through `additional_endpoints` can report work but cannot confirm that the plugin is enabled.
 No cached work is loaded from disk.
+
+On macOS the monitor relies on the gap check alone. A short sleep can go undetected.
+If the gap is 10 seconds or less, the usual freshness and retention limits still apply.
+For example, if you clear Pause before Herdr replies, the monitor can request sleep prevention using a still-fresh snapshot from before sleep.
 
 If `herdr session list --json` fails, the monitor still checks known servers directly.
 It does not wait for every configuration to return a list before protecting confirmed work.
