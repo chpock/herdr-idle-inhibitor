@@ -441,6 +441,20 @@ mod tests {
             let _ = self.child.wait();
         }
     }
+
+    async fn assert_disconnected(observer: &Connection, name: &str) {
+        // Closing a socket does not wait for the bus to retire its unique
+        // name. A query on a different connection can overtake that cleanup.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let bus = zbus::fdo::DBusProxy::new(observer).await.unwrap();
+            while bus.name_has_owner(name.try_into().unwrap()).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("D-Bus did not confirm disconnection of the inhibitor client");
+    }
+
     struct PowerManager {
         sleeping: Arc<AtomicBool>,
         read_started: Option<Arc<tokio::sync::Notify>>,
@@ -1051,7 +1065,8 @@ mod tests {
         );
         r.release().await.unwrap();
         assert_eq!(*released.lock().unwrap(), vec![7]);
-        assert!(owner(&service, &name).await.is_err());
+        assert_eq!(r.state().await.unwrap(), "none");
+        assert_disconnected(&service, &name).await;
     }
     #[tokio::test]
     async fn kde_pending_active_suppressed_and_service_loss() {
@@ -1100,13 +1115,14 @@ mod tests {
     async fn failed_cookie_release_still_closes_sole_connection() {
         let bus = Bus::start();
         let service = bus.connect().await;
+        let released = Arc::new(Mutex::new(vec![]));
         service
             .object_server()
             .at(
                 "/org/gnome/SessionManager",
                 Gnome {
                     calls: Default::default(),
-                    released: Default::default(),
+                    released: released.clone(),
                     delay: Default::default(),
                     release_fail: Arc::new(AtomicBool::new(true)),
                 },
@@ -1122,8 +1138,9 @@ mod tests {
             .unwrap();
         let name = r.conn.as_ref().unwrap().unique_name().unwrap().to_string();
         assert!(r.release().await.is_err());
-        assert!(owner(&service, &name).await.is_err());
+        assert_eq!(*released.lock().unwrap(), vec![7]);
         assert_eq!(r.state().await.unwrap(), "none");
+        assert_disconnected(&service, &name).await;
     }
     struct BusBackend {
         address: String,
@@ -1215,7 +1232,7 @@ mod tests {
         assert_eq!(*old_releases.lock().unwrap(), vec![7]);
         assert!(replacement_releases.lock().unwrap().is_empty());
         let client = worker_name.unwrap();
-        assert!(owner(&old_service, &client).await.is_err());
+        assert_disconnected(&old_service, &client).await;
     }
     #[tokio::test]
     async fn replacement_owner_cannot_receive_old_cookie_release() {
@@ -1287,6 +1304,6 @@ mod tests {
         let conn = bus.connect().await;
         let name = conn.unique_name().unwrap().to_string();
         assert!(Resource::acquire_on(&Kind::Gnome, conn).await.is_err());
-        assert!(owner(&service, &name).await.is_err());
+        assert_disconnected(&service, &name).await;
     }
 }
