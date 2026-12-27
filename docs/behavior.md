@@ -34,7 +34,7 @@ A working count with incomplete observation is a lower bound, not an exact machi
 
 | Situation | Behavior |
 | --- | --- |
-| Fresh working agent, freshly enabled installation, not paused | Request idle-sleep prevention through the selected native mechanism |
+| Fresh work on any monitored server, at least one registered installation freshly confirmed enabled, and Pause off | Request idle-sleep prevention even if the session list is incomplete |
 | One server stops working but another still works | Keep the shared request |
 | Last reported work ends | Release after the configured delay; default five seconds |
 | New work arrives during release delay | Cancel release and keep the existing request |
@@ -76,7 +76,15 @@ Neither another event nor waking the computer restarts this window.
 There is no startup retry if Herdr reports the plugin disabled or absent, rejects the request or returns an invalid reply.
 The monitor cannot request sleep prevention until at least one installation is confirmed enabled.
 
-After sleep or a large execution gap, stale observations are invalidated. Fresh discovery and work evidence are required before reacquiring. No cached work is loaded from disk.
+When the monitor detects a wake or a large gap in execution, it discards earlier observations.
+Before requesting sleep prevention again, it needs fresh replies to both `agent.list` (at least one working agent) and `plugin.list` (plugin enabled).
+These replies can come from different servers.
+A server known only through `additional_endpoints` can report work but cannot confirm that the plugin is enabled.
+No cached work is loaded from disk.
+
+If `herdr session list --json` fails, the monitor still checks known servers directly.
+It does not wait for every configuration to return a list before protecting confirmed work.
+Status shows `complete=false`: the observed working count is a lower bound, and without a confirmed working agent the work state is `unknown`.
 
 The monitor normally exits after 30 seconds with no running servers once discovery/retirement establishes that state, or after 120 seconds without useful observation/discovery recovery. It also exits when all tracked installations lose eligibility. Pause keeps it alive while Herdr remains present, but failed enabled-state checks cannot keep an old request alive indefinitely.
 

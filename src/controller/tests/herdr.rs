@@ -267,6 +267,83 @@ async fn required_method_failures_are_distinct_private_and_clear_on_recovery() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn after_wake_failed_enumeration_limits_coverage_not_direct_evidence() {
+    for working in [true, false] {
+        let dir = fixtures::tempdir();
+        let mut c = controller(dir.path());
+        c.config
+            .apply_settings(ipc::SettingsPatch {
+                linux_backend: Some("hypridle".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let cli = dir.path().join("herdr");
+        std::fs::write(&cli, []).unwrap();
+        let mut peers = vec![];
+        for name in ["a", "b"] {
+            let mut r = registration(dir.path(), name);
+            r.herdr_bin = cli.clone();
+            r.env.insert("HERDR_CONFIG_PATH".into(), name.into());
+            r.plugin_root = dir.path().join(name).with_extension("plugin");
+            peers.push((peer::listen(&r.endpoint), r.plugin_root.clone()));
+            c.register(r, 0).unwrap();
+        }
+        let (native, mut commands) = mpsc::channel(4);
+        c.power_event(backend::PowerEvent::Suspend, 1, &native);
+        // Both session-list commands will fail, but the registered servers
+        // are still reachable. Only A enables the plugin. Only B can have work.
+        std::fs::remove_file(cli).unwrap();
+        c.power_event(backend::PowerEvent::Resume, 2, &native);
+        let (tx, mut rx) = mpsc::channel(4);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            c.schedule(3, &tx);
+            for (i, (listener, root)) in peers.iter().enumerate() {
+                for _ in 0..2 {
+                    let mut stream = listener.accept().await.unwrap();
+                    let req: Value = peer::read(&mut stream).await.unwrap();
+                    let frame = match req["method"].as_str().unwrap() {
+                        "plugin.list" => json!({"result":{"type":"plugin_list","plugins":[{
+                            "plugin_id":"herdr-idle-inhibitor", "enabled":i == 0, "plugin_root":root
+                        }]}}),
+                        "agent.list" => agents(if i == 1 && working { "working" } else { "idle" }),
+                        method => panic!("unexpected method: {method}"),
+                    };
+                    reply((stream, req["id"].clone()), frame).await;
+                    c.result(rx.recv().await.unwrap(), 4);
+                    c.evaluate(4, &native);
+                }
+                if i == 0 {
+                    assert!(
+                        commands.try_recv().is_err(),
+                        "eligibility alone is insufficient"
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let status = c.status(4);
+        let observed = status.observation;
+        assert_eq!(c.counters.discovery_failures, 2);
+        assert_eq!(c.counters.snapshot_resume, 2);
+        assert_eq!(observed.servers_current, Some(2));
+        assert!(!observed.complete);
+        assert_eq!(observed.working_agents_observed, Some(u64::from(working)));
+        assert_eq!(status.inhibition.desired, Some(working));
+        if working {
+            assert_eq!(observed.work, Work::Working);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(NativeCommand::Acquire { .. })
+            ));
+        } else {
+            assert_eq!(observed.work, Work::Unknown);
+        }
+        assert!(commands.try_recv().is_err());
+    }
+}
+
 // Drive the controller's clock explicitly. Keep snapshot traffic out of
 // the fixture so each connection witnesses an enabled-state check.
 fn startup(dir: &std::path::Path) -> (Controller, String, Listener) {
