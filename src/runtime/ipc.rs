@@ -52,6 +52,34 @@ pub struct Details {
     pub runtime: Option<RuntimeInfo>,
 }
 
+/// The monitor has a desktop session even before it knows any Herdr servers.
+/// An absent bus address must not be replaced by the installer's address.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopSession {
+    pub desktop: String,
+    // Require the field: `null` explicitly clears the address on resume.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub bus: Option<String>,
+}
+
+impl DesktopSession {
+    pub fn current() -> Self {
+        Self {
+            desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
+        }
+    }
+}
+
+impl From<&Registration> for DesktopSession {
+    fn from(r: &Registration) -> Self {
+        Self {
+            desktop: r.desktop.clone(),
+            bus: r.bus.clone(),
+        }
+    }
+}
+
 /// Monitor identity and live state carried only in private, detailed replies.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeInfo {
@@ -59,6 +87,7 @@ pub struct RuntimeInfo {
     pub executable: PathBuf,
     pub source: PathBuf,
     pub digest: String,
+    pub session: DesktopSession,
     pub registrations: Vec<Registration>,
     pub legacy_endpoints: Vec<String>,
     pub effective_pause: Option<bool>,

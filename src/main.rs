@@ -110,7 +110,10 @@ async fn main() -> ExitCode {
             }
         }
         Commands::Capabilities => {
-            println!("{{\"update_protocol\":1}}");
+            println!(
+                "{{\"update_protocol\":{}}}",
+                herdr_idle_inhibitor::runtime::update::UPDATE_PROTOCOL
+            );
             Ok(())
         }
         Commands::Status { .. } => unreachable!(),
@@ -118,7 +121,8 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "{}",
                 herdr_idle_inhibitor::diagnostics::sanitize(&e.to_string())
             );

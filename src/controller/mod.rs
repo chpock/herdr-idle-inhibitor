@@ -7,7 +7,9 @@ use crate::{
     policy::{Decision, Policy},
     runtime::{
         config::ConfigStore,
-        ipc::{Details, Incoming, Operation, Outgoing, Reply, RuntimeInfo, ServerRow},
+        ipc::{
+            DesktopSession, Details, Incoming, Operation, Outgoing, Reply, RuntimeInfo, ServerRow,
+        },
         paths::Paths,
         singleton::Owner,
         update::{Handoff, SourceTracker},
@@ -410,8 +412,8 @@ impl Controller {
             instance: uuid::Uuid::new_v4().to_string(),
             seq: 0,
             evaluated_at: clock::unix_ms(),
-            desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
-            bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
+            desktop: boot.session.desktop,
+            bus: boot.session.bus,
             conflict: false,
             logger,
             server_epoch: 0,
@@ -430,7 +432,7 @@ impl Controller {
             update_error: None,
         };
         for registration in boot.registrations {
-            controller.register(registration, clock::now_ms())?;
+            controller.insert_registration(registration, clock::now_ms())?;
         }
         for endpoint in boot.legacy_endpoints {
             controller.register_legacy(endpoint, clock::now_ms())?;
@@ -573,8 +575,14 @@ impl Controller {
             }),
         }
     }
-    fn register(&mut self, mut r: Registration, now: u64) -> anyhow::Result<()> {
+    fn register(&mut self, r: Registration, now: u64) -> anyhow::Result<()> {
         r.validate()?;
+        self.insert_registration(r, now)
+    }
+
+    // Live requests require a present CLI. A validated handoff can also
+    // contain known sockets whose CLI disappeared after retirement.
+    fn insert_registration(&mut self, mut r: Registration, now: u64) -> anyhow::Result<()> {
         r.endpoint = crate::herdr::discovery::normalize_endpoint(&r.endpoint)?;
         anyhow::ensure!(
             self.roots.len() < 128 || self.roots.contains_key(&r.root_key()),
@@ -637,8 +645,8 @@ impl Controller {
     }
     fn control(&mut self, incoming: Incoming, now: u64, native: &mpsc::Sender<NativeCommand>) {
         let mut details = false;
-        let mut written = None;
         let readonly = matches!(incoming.request.operation, Operation::GetStatus { .. });
+        let retiring = matches!(incoming.request.operation, Operation::PrepareUpgrade);
         if !readonly {
             self.observe_gap(now);
         }
@@ -653,14 +661,11 @@ impl Controller {
             Operation::ApplySettings { patch } => self.config.apply_settings(patch),
             Operation::ReloadSettings => self.config.reload().map(|()| self.reconcile_servers(now)),
             Operation::PrepareUpgrade => {
-                let (done, wait) = tokio::sync::oneshot::channel();
-                written = Some(done);
-                self.upgrade_write = Some(wait);
                 details = true;
                 Ok(())
             }
         };
-        if !readonly && self.upgrade_write.is_none() {
+        if !readonly && !retiring {
             self.evaluate(now, native);
         }
         let error = result.err().map(|_| {
@@ -684,14 +689,37 @@ impl Controller {
                 })
                 .collect(),
         });
-        let reply = Reply {
+        let mut reply = Reply {
             protocol_version: 1,
             request_id: incoming.request.request_id,
             status: serde_json::to_value(self.status(now)).unwrap(),
             error,
             details,
         };
-        let _ = incoming.reply.send(Outgoing { reply, written });
+        if retiring {
+            if crate::runtime::update::check_retirement(&reply).is_ok() {
+                let (done, wait) = tokio::sync::oneshot::channel();
+                let outgoing = Outgoing {
+                    reply,
+                    written: Some(done),
+                };
+                // The connection can expire while the snapshot is checked.
+                // Without a writer the updater cannot take over recovery.
+                if incoming.reply.send(outgoing).is_ok() {
+                    self.upgrade_write = Some(wait);
+                }
+                return;
+            }
+            reply.error = Some(Issue::new(
+                "control_failed",
+                "Monitor state cannot be restored; update cancelled",
+            ));
+            reply.details = None;
+        }
+        let _ = incoming.reply.send(Outgoing {
+            reply,
+            written: None,
+        });
     }
     fn register_legacy(&mut self, endpoint: String, now: u64) -> anyhow::Result<()> {
         let registration = Registration {
@@ -775,6 +803,10 @@ impl Controller {
             executable: self.executable.clone(),
             source: self.source.clone(),
             digest: self.executable_digest.clone(),
+            session: DesktopSession {
+                desktop: self.desktop.clone(),
+                bus: self.bus.clone(),
+            },
             registrations: self
                 .roots
                 .values()
@@ -1117,15 +1149,7 @@ impl Controller {
                 self.source_tracker = Some(tracker);
                 if let Some(candidate) = candidate {
                     let (image, registration, direct) = *candidate;
-                    let info = self.runtime_info();
-                    let boot = Handoff {
-                        paths: info.paths,
-                        registrations: info.registrations,
-                        legacy_endpoints: info.legacy_endpoints,
-                        effective_pause: info.effective_pause,
-                        source: Some(info.source),
-                        rejected_updates: info.rejected_updates,
-                    };
+                    let boot = Handoff::captured(self.runtime_info());
                     let plan = crate::runtime::update::Plan {
                         paths: self.paths.clone(),
                         candidate: image.clone(),
@@ -1538,6 +1562,7 @@ fn backoff(errors: u32) -> u64 {
 fn initial_handoff(paths: Paths) -> Handoff {
     Handoff {
         paths,
+        session: DesktopSession::current(),
         registrations: vec![],
         legacy_endpoints: vec![],
         effective_pause: None,
@@ -1557,7 +1582,7 @@ pub async fn serve_with_handoff(
     boot: Handoff,
     backend: Box<dyn PowerBackend>,
 ) -> anyhow::Result<()> {
-    boot.validate()?;
+    boot.validate_resume()?;
     let Some(owner) = Owner::claim(boot.paths.clone())? else {
         return Ok(());
     };

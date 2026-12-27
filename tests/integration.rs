@@ -728,6 +728,7 @@ async fn handoff_preserves_unsaved_pause_and_update_identity_without_rewriting_c
     let rejected = std::collections::BTreeSet::from(["ab".repeat(32)]);
     let boot = Handoff {
         paths: paths.clone(),
+        session: ipc::DesktopSession::current(),
         registrations: vec![],
         legacy_endpoints: vec![],
         effective_pause: Some(true),
@@ -904,6 +905,7 @@ async fn upgrade_releases_before_unlock_and_replays_all_roots_without_changing_s
     assert_eq!(std::fs::read(&paths.config).unwrap(), original);
     let boot = Handoff {
         paths: paths.clone(),
+        session: info.session,
         registrations: info.registrations,
         legacy_endpoints: vec![],
         effective_pause: None,

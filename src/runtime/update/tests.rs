@@ -1,6 +1,42 @@
 use super::*;
 use std::{fs, time::Duration};
 
+#[test]
+fn resume_requires_a_session_even_when_the_bus_is_unset() {
+    let mut state = serde_json::json!({
+        "paths": {"config":"config","state":"state","runtime":"runtime","endpoint":"control"},
+        "registrations":[], "legacy_endpoints":[]
+    });
+    assert!(serde_json::from_value::<Handoff>(state.clone()).is_err());
+    state["session"] = serde_json::json!({"desktop":"test"});
+    assert!(serde_json::from_value::<Handoff>(state.clone()).is_err());
+    state["session"]["bus"] = serde_json::Value::Null;
+    let boot: Handoff = serde_json::from_value(state).unwrap();
+    assert!(boot.session.bus.is_none());
+}
+
+#[tokio::test]
+async fn unfinished_queue_files_do_not_count_as_committed_activations() {
+    let dir = crate::fixtures::tempdir();
+    let paths = super::super::paths::Paths {
+        config: dir.path().join("config"),
+        state: dir.path().join("state"),
+        runtime: dir.path().join("runtime"),
+        endpoint: dir.path().join("unused").to_string_lossy().into_owned(),
+    };
+    let pending = paths.runtime.join("pending");
+    crate::local::private_dir(&pending).unwrap();
+    use std::io::Write;
+    let mut unfinished = tempfile::NamedTempFile::new_in(&pending).unwrap();
+    unfinished.write_all(b"{").unwrap();
+    replay_pending(&paths).await.unwrap();
+    assert_eq!(fs::read(unfinished.path()).unwrap(), b"{");
+    let published = pending.join(format!("{}.json", uuid::Uuid::new_v4()));
+    write_json(&published, &false).unwrap();
+    assert!(replay_pending(&paths).await.is_err());
+    assert!(published.is_file());
+}
+
 // Restore the write time after a same-size overwrite. On Windows this produces
 // an actual stamp collision. Unix also tracks ctime, so pass the original stamp
 // to the checks below to model the same filesystem observation on every host.

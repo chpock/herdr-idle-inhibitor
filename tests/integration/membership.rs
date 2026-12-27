@@ -67,6 +67,7 @@ async fn discovered_survivor_can_verify_the_installation_after_eight_registratio
     let owner = tokio::spawn(serve_with_handoff(
         Handoff {
             paths: paths.clone(),
+            session: ipc::DesktopSession::current(),
             registrations,
             legacy_endpoints: vec![],
             effective_pause: None,
@@ -168,6 +169,7 @@ async fn removed_config_only_peer_cannot_supply_work_or_be_exported() {
     let owner = tokio::spawn(serve_with_handoff(
         Handoff {
             paths: paths.clone(),
+            session: ipc::DesktopSession::current(),
             registrations: vec![],
             legacy_endpoints: vec![active.clone()],
             effective_pause: None,

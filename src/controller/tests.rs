@@ -23,6 +23,70 @@ fn registration(dir: &std::path::Path, n: &str) -> Registration {
         bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
     }
 }
+#[test]
+fn cancelled_upgrade_keeps_the_owner_available_for_a_retry() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    c.register(registration(dir.path(), "peer"), 0).unwrap();
+    let (native, _commands) = mpsc::channel(4);
+    let prepare = |reply| Incoming {
+        request: ipc::Request {
+            protocol_version: 1,
+            request_id: "retire".into(),
+            operation: Operation::PrepareUpgrade,
+        },
+        reply,
+    };
+
+    // Expiry of the connection deadline drops the receiver even if the
+    // request is still waiting in the controller's inbox.
+    let (reply, expired) = tokio::sync::oneshot::channel();
+    drop(expired);
+    c.control(prepare(reply), 10, &native);
+    assert!(c.upgrade_write.is_none());
+
+    let (reply, mut live) = tokio::sync::oneshot::channel();
+    c.control(prepare(reply), 11, &native);
+    let outgoing = live.try_recv().unwrap();
+    assert!(outgoing.reply.error.is_none());
+    let runtime = outgoing.reply.details.unwrap().runtime.unwrap();
+    assert_eq!(runtime.registrations.len(), 1);
+    outgoing.written.unwrap().send(()).unwrap();
+    c.upgrade_write.take().unwrap().try_recv().unwrap();
+}
+
+#[test]
+fn retirement_refuses_a_final_snapshot_over_the_resume_limit() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let (native, _commands) = mpsc::channel(4);
+    let prepare = |c: &mut Controller| {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        c.control(
+            Incoming {
+                request: ipc::Request {
+                    protocol_version: 1,
+                    request_id: "final".into(),
+                    operation: Operation::PrepareUpgrade,
+                },
+                reply,
+            },
+            10,
+            &native,
+        );
+        rx.try_recv().unwrap().reply
+    };
+    // The preparatory query succeeded. A hook can still add a registration
+    // before the controller handles the request that actually stops it.
+    for n in 0..=1024 {
+        c.register(registration(dir.path(), &format!("peer-{n}")), 0)
+            .unwrap();
+    }
+    assert!(prepare(&mut c).error.is_some());
+    assert!(c.upgrade_write.is_none());
+    assert_eq!(c.runtime_info().registrations.len(), 1025);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn idle_desktop_selection_reports_only_current_setup_and_native_problems() {

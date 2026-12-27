@@ -51,10 +51,31 @@ impl Registration {
         Ok(r)
     }
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.validate_fields()?;
+        anyhow::ensure!(
+            self.herdr_bin.is_file(),
+            "Herdr binary must exist at an absolute path"
+        );
+        Ok(())
+    }
+
+    // A previously accepted endpoint can still answer while its discovery
+    // CLI is missing. Retain the exact root and retry only its absolute path.
+    pub(crate) fn validate_inherited(&self) -> anyhow::Result<()> {
+        self.validate_fields()?;
+        match std::fs::metadata(&self.herdr_bin) {
+            Ok(metadata) => anyhow::ensure!(metadata.is_file(), "Herdr binary must be a file"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    fn validate_fields(&self) -> anyhow::Result<()> {
         validate_endpoint(&self.endpoint)?;
         anyhow::ensure!(
-            self.herdr_bin.is_absolute() && self.herdr_bin.is_file(),
-            "Herdr binary must exist at an absolute path"
+            self.herdr_bin.is_absolute(),
+            "Herdr binary path must be absolute"
         );
         anyhow::ensure!(
             self.plugin_root.is_absolute(),
@@ -67,6 +88,14 @@ impl Registration {
         anyhow::ensure!(
             self.env.values().all(|s| s.len() < 32768),
             "oversized registration"
+        );
+        // A queued registration can supply the first monitor's environment.
+        // Reject invalid OS strings before it can select the session.
+        anyhow::ensure!(
+            !self.desktop.contains('\0')
+                && !self.bus.as_deref().is_some_and(|s| s.contains('\0'))
+                && self.env.values().all(|s| !s.contains('\0')),
+            "invalid registration environment"
         );
         Ok(())
     }
@@ -220,6 +249,32 @@ pub fn normalize_endpoint(endpoint: &str) -> anyhow::Result<String> {
 mod tests {
     use super::{Object, Sessions};
     use serde_json::json;
+
+    #[test]
+    fn inheritance_only_tolerates_a_missing_file_at_the_original_absolute_path() {
+        let dir = crate::fixtures::tempdir();
+        let socket = dir.path().join("peer.sock");
+        let mut r = super::Registration {
+            endpoint: socket.to_string_lossy().into_owned(),
+            herdr_bin: dir.path().join("absent"),
+            plugin_root: dir.path().into(),
+            env: Default::default(),
+            desktop: String::new(),
+            bus: None,
+        };
+        assert!(r.validate().is_err());
+        r.validate_inherited().unwrap();
+        r.env.insert("PATH".into(), "replacement".into());
+        assert!(r.validate_inherited().is_err());
+        r.env.clear();
+        r.endpoint = "https://remote".into();
+        assert!(r.validate_inherited().is_err());
+        r.endpoint = socket.to_string_lossy().into_owned();
+        r.herdr_bin = "herdr".into();
+        assert!(r.validate_inherited().is_err());
+        r.herdr_bin = dir.path().into();
+        assert!(r.validate_inherited().is_err());
+    }
 
     #[test]
     fn discovery_accepts_additions_but_requires_named_session_fields() {

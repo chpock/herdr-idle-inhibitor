@@ -93,7 +93,23 @@ Long-lived monitors execute immutable, content-addressed copies under the applic
 
 The resident monitor checks for updates without waiting for a new Herdr event. It reads the executable when its path or file metadata changes. A same-size rewrite can leave the timestamps unchanged, so the monitor also rereads the file on the first check at least a minute after the last full read. It compares contents, not package versions. Identical contents do not restart it. Separate unchanged installations do not make it oscillate between them.
 
+During an update, repeated requests with identical connection and session details share one pending registration on disk.
+Different servers and configurations remain separate. The updater removes each registration only after a running monitor accepts it.
+
+Each attempt processes at most 1,024 published registration files, including damaged files.
+If there are more, the attempt reports an error and leaves unconfirmed registrations on disk.
+The next attempt starts a new scan. If the same 1,024 files keep failing, a new server can remain unmonitored until the backlog is cleared.
+
 During replacement, the old process releases its native resource before giving up shared-monitor ownership. The new process inherits registered/discovered sessions and effective Pause, including an unsaved live Pause, and loads settings from the same configuration file. It then obtains fresh observations rather than treating old work evidence as permission to acquire. Configuration files are not rewritten to transfer state; invalid startup settings still prevent acquisition.
+
+On Linux, replacement and recovery preserve the previous monitor's desktop session, including an unset D-Bus session address.
+The update can switch processes before the first Herdr server registers.
+The new monitor still checks that first server against the original session bus.
+
+If the monitor detects a missing Herdr executable before it stops, it cancels the switch and keeps running.
+If the file disappears later, both the replacement and the previous monitor during recovery can still poll known servers through their sockets.
+They report incomplete discovery until they can list sessions again at the original executable path.
+New registrations still require the file.
 
 This is not a zero-gap operation: this plugin's sleep request can briefly be absent and JSON status can temporarily be unavailable.
 

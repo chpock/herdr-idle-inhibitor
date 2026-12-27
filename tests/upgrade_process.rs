@@ -39,7 +39,7 @@ struct Fixture {
     old: cache::Binary,
     registration: Registration,
     snapshots: Arc<AtomicUsize>,
-    server: tokio::task::JoinHandle<()>,
+    servers: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -52,9 +52,58 @@ impl Drop for Fixture {
                 ._dir
                 .preserve("upgrade process fixture panicked; see original assertion");
         }
-        self.server.abort();
+        for server in &self.servers {
+            server.abort();
+        }
     }
 }
+
+fn spawn_peer(
+    session: &str,
+    plugin: serde_json::Value,
+    counter: Arc<AtomicUsize>,
+) -> tokio::task::JoinHandle<()> {
+    let listener = peer::listen(session);
+    tokio::spawn(async move {
+        loop {
+            let Ok(mut stream) = listener.accept().await else {
+                break;
+            };
+            let plugin = plugin.clone();
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let request: serde_json::Value = peer::read(&mut stream).await.unwrap();
+                let id = request["id"].clone();
+                let value = match request["method"].as_str().unwrap() {
+                    "plugin.list" => {
+                        serde_json::json!({"id":id,"result":{"type":"plugin_list","plugins":[plugin]}})
+                    }
+                    "ping" => {
+                        let mut v: serde_json::Value =
+                            serde_json::from_str(include_str!("fixtures/herdr-0.9.3/ping.json"))
+                                .unwrap();
+                        v["id"] = id;
+                        v
+                    }
+                    "agent.list" => {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let mut v: serde_json::Value = serde_json::from_str(include_str!(
+                            "fixtures/herdr-0.9.3/agent-list.json"
+                        ))
+                        .unwrap();
+                        v["id"] = id;
+                        v
+                    }
+                    method => panic!("unexpected Herdr method {method}"),
+                };
+                let mut bytes = serde_json::to_vec(&value).unwrap();
+                bytes.push(b'\n');
+                stream.write_all(&bytes).await.unwrap();
+            });
+        }
+    })
+}
+
 fn private_json(path: &Path, value: &impl serde::Serialize) {
     std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -144,6 +193,9 @@ impl Fixture {
         Self::with_extra_endpoints(0).await
     }
     async fn with_extra_endpoints(count: usize) -> Self {
+        Self::launch(count, true, true).await
+    }
+    async fn launch(count: usize, cached: bool, saved_pause: bool) -> Self {
         let mut dir = Diagnostics::new(fixtures::tempdir(), None);
         let root = dir.path().join("installed");
         let executable = cache::installed(&root);
@@ -176,7 +228,7 @@ impl Fixture {
         };
         // Never acquire a real native power request in these process tests.
         let config = herdr_idle_inhibitor::runtime::config::Config {
-            paused: true,
+            paused: saved_pause,
             release_delay_secs: 17,
             ..Default::default()
         };
@@ -223,54 +275,15 @@ impl Fixture {
             &PathBuf::from(format!("{}.plugins", sessions.display())),
             &serde_json::json!({"result":{"plugins":[plugin.clone()]}}),
         );
-        let listener = peer::listen(&session);
         let snapshots = Arc::new(AtomicUsize::new(0));
-        let counter = snapshots.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok(mut stream) = listener.accept().await else {
-                    break;
-                };
-                let plugin = plugin.clone();
-                let counter = counter.clone();
-                tokio::spawn(async move {
-                    let request: serde_json::Value = peer::read(&mut stream).await.unwrap();
-                    let id = request["id"].clone();
-                    let value = match request["method"].as_str().unwrap() {
-                        "plugin.list" => {
-                            serde_json::json!({"id":id,"result":{"type":"plugin_list","plugins":[plugin]}})
-                        }
-                        "ping" => {
-                            let mut v: serde_json::Value = serde_json::from_str(include_str!(
-                                "fixtures/herdr-0.9.3/ping.json"
-                            ))
-                            .unwrap();
-                            v["id"] = id;
-                            v
-                        }
-                        "agent.list" => {
-                            counter.fetch_add(1, Ordering::SeqCst);
-                            let mut v: serde_json::Value = serde_json::from_str(include_str!(
-                                "fixtures/herdr-0.9.3/agent-list.json"
-                            ))
-                            .unwrap();
-                            v["id"] = id;
-                            v
-                        }
-                        method => panic!("unexpected Herdr method {method}"),
-                    };
-                    let mut bytes = serde_json::to_vec(&value).unwrap();
-                    bytes.push(b'\n');
-                    stream.write_all(&bytes).await.unwrap();
-                });
-            }
-        });
+        let server = spawn_peer(&session, plugin, snapshots.clone());
         let mut boot = Handoff {
             paths: paths.clone(),
+            session: (&registration).into(),
             registrations: vec![registration.clone()],
             legacy_endpoints: vec![],
-            effective_pause: None,
-            source: Some(executable),
+            effective_pause: (!saved_pause).then_some(true),
+            source: Some(executable.clone()),
             rejected_updates: Default::default(),
         };
         for i in 0..count {
@@ -284,7 +297,7 @@ impl Fixture {
         private_json(&boot_path, &boot);
         dir.spawn(
             "monitor",
-            Command::new(&old.path)
+            Command::new(if cached { &old.path } else { &executable })
                 .env("TOKIO_WORKER_THREADS", "2")
                 .arg("_resume")
                 .arg(&boot_path),
@@ -302,17 +315,20 @@ impl Fixture {
             old,
             registration,
             snapshots,
-            server,
+            servers: vec![server],
         }
     }
     async fn monitor_exit(&mut self) -> std::process::ExitStatus {
+        self.wait_for_exit(0).await
+    }
+    async fn wait_for_exit(&mut self, index: usize) -> std::process::ExitStatus {
         self._dir.record(
             "wait",
             serde_json::json!({"kind":"monitor exit", "deadline_seconds":5}),
         );
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(status) = self._dir.children_mut()[0].try_wait().unwrap() {
+                if let Some(status) = self._dir.children_mut()[index].try_wait().unwrap() {
                     return status;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -341,6 +357,12 @@ impl Fixture {
         }
     }
     fn worker(&mut self, plan: &Plan) -> PathBuf {
+        let mut command = Command::new(&self.old.path);
+        if let Some(bus) = &plan.base.bus {
+            command.env("DBUS_SESSION_BUS_ADDRESS", bus);
+        } else {
+            command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        }
         let count = self._dir.children_mut().len();
         let directory = self._dir.path().join(format!("worker-{count}"));
         std::fs::create_dir(&directory).unwrap();
@@ -351,8 +373,10 @@ impl Fixture {
         self._dir
             .spawn(
                 "upgrade-worker",
-                Command::new(&self.old.path)
+                command
                     .env("TOKIO_WORKER_THREADS", "2")
+                    .env("IDLE_TEST_RUNTIME", &self.paths.runtime)
+                    .env("IDLE_TEST_ENDPOINT", &self.paths.endpoint)
                     .arg("_upgrade_worker")
                     .arg(path),
             )
@@ -364,14 +388,43 @@ impl Fixture {
         let replacement = target.with_extension("new");
         std::fs::copy(&self.candidate.path, &replacement).unwrap();
         std::fs::rename(replacement, target).unwrap();
+        self.publish_registry(commit);
+    }
+    fn publish_registry(&self, commit: &str) {
+        // A concurrent fake CLI must read one complete JSON response. Writing
+        // in place makes the registry briefly empty between truncate and write.
+        let registry = PathBuf::from(format!(
+            "{}.plugins",
+            self.registration.env["HERDR_CONFIG_PATH"]
+        ));
+        let next = tempfile::NamedTempFile::new_in(self._dir.path()).unwrap();
         private_json(
-            &PathBuf::from(format!(
-                "{}.plugins",
-                self.registration.env["HERDR_CONFIG_PATH"]
-            )),
+            next.path(),
             &serde_json::json!({"result":{"plugins":[{"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":self.root,"source":{"kind":"github","resolved_commit":commit}}]}}),
         );
+        next.persist(registry).unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_cli_reader_already_in_progress_keeps_a_complete_registry_snapshot() {
+    use std::io::Read;
+    let f = Fixture::new().await;
+    let path = PathBuf::from(format!(
+        "{}.plugins",
+        f.registration.env["HERDR_CONFIG_PATH"]
+    ));
+    let mut reader = std::fs::File::open(&path).unwrap();
+    let mut first = [0; 1];
+    reader.read_exact(&mut first).unwrap();
+    f.publish("new-commit");
+    let mut buf = first.to_vec();
+    reader.read_to_end(&mut buf).unwrap();
+    let commit = |bytes: &[u8]| {
+        serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["result"]["plugins"][0]["source"]["resolved_commit"].clone()
+    };
+    assert_eq!(commit(&buf), "old-commit");
+    assert_eq!(commit(&std::fs::read(path).unwrap()), "new-commit");
 }
 
 #[tokio::test]
@@ -529,13 +582,7 @@ async fn identical_artifact_does_not_restart_the_cached_owner() {
     plan.publication.digest = fixture.old.digest.clone();
     let directory = fixture.worker(&plan);
     marker(&mut fixture._dir, &directory.join("ready.json")).await;
-    private_json(
-        &PathBuf::from(format!(
-            "{}.plugins",
-            fixture.registration.env["HERDR_CONFIG_PATH"]
-        )),
-        &serde_json::json!({"result":{"plugins":[{"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":fixture.root,"source":{"kind":"github","resolved_commit":"new-commit"}}]}}),
-    );
+    fixture.publish_registry("new-commit");
     marker(&mut fixture._dir, &directory.join("complete.json")).await;
     let after = status(&mut fixture._dir, &fixture.paths.endpoint, |_| true).await;
     assert_eq!(
@@ -701,7 +748,7 @@ async fn failed_new_process_restores_the_previous_cached_artifact_and_pause() {
     let mut fixture = Fixture::new().await;
     let config = std::fs::read(&fixture.paths.config).unwrap();
     let bad = fixture._dir.path().join("bad-application");
-    std::fs::write(&bad, "#!/bin/sh\ncase \"$1\" in\n--version) echo 'herdr-idle-inhibitor 0.1.0';;\n_capabilities) echo '{\"update_protocol\":1}';;\n*) exit 77;;\nesac\n").unwrap();
+    std::fs::write(&bad, "#!/bin/sh\ncase \"$1\" in\n--version) echo 'herdr-idle-inhibitor 0.1.0';;\n_capabilities) echo '{\"update_protocol\":2}';;\n*) exit 77;;\nesac\n").unwrap();
     std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).unwrap();
     fixture.candidate = cache::stage(&bad, &fixture.paths.state).unwrap();
     let directory = fixture.worker(&fixture.plan(5000));
@@ -811,22 +858,36 @@ async fn failed_preparation_replays_activation_even_before_the_owner_was_describ
     );
 }
 
-#[tokio::test]
-async fn queued_activation_is_removed_only_after_a_live_owner_acknowledges_it() {
-    let mut fixture = Fixture::new().await;
+fn block_publication(paths: &Paths) -> std::fs::File {
     let gate = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(fixture.paths.runtime.join("update.lock"))
+        .open(paths.runtime.join("update.lock"))
         .unwrap();
     std::fs::set_permissions(
-        fixture.paths.runtime.join("update.lock"),
+        paths.runtime.join("update.lock"),
         std::fs::Permissions::from_mode(0o600),
     )
     .unwrap();
     gate.try_lock().unwrap();
+    gate
+}
+
+async fn hints_received(fixture: &mut Fixture) -> u64 {
+    status(&mut fixture._dir, &fixture.paths.endpoint, |_| true)
+        .await
+        .status["diagnostics"]["counters"]["hints_received"]
+        .as_u64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn queued_activation_is_removed_only_after_a_live_owner_acknowledges_it() {
+    use herdr_idle_inhibitor::runtime::update;
+    let mut fixture = Fixture::new().await;
+    let gate = block_publication(&fixture.paths);
     let mut queued = fixture.registration.clone();
     queued.env.insert(
         "XDG_STATE_HOME".into(),
@@ -837,11 +898,14 @@ async fn queued_activation_is_removed_only_after_a_live_owner_acknowledges_it() 
             .to_string_lossy()
             .into_owned(),
     );
-    assert!(
-        herdr_idle_inhibitor::runtime::update::queue_if_pending(&fixture.paths, &queued)
-            .await
-            .unwrap()
-    );
+    let before = hints_received(&mut fixture).await;
+    for _ in 0..32 {
+        assert!(
+            update::queue_if_pending(&fixture.paths, &queued)
+                .await
+                .unwrap()
+        );
+    }
     drop(gate);
     let mut absent = fixture.paths.clone();
     absent.endpoint = fixture
@@ -850,20 +914,15 @@ async fn queued_activation_is_removed_only_after_a_live_owner_acknowledges_it() 
         .join("absent.sock")
         .to_string_lossy()
         .into_owned();
-    assert!(
-        herdr_idle_inhibitor::runtime::update::replay_pending(&absent)
-            .await
-            .is_err()
-    );
+    assert!(update::replay_pending(&absent).await.is_err());
+    let retained = std::fs::read_dir(fixture.paths.runtime.join("pending"))
+        .unwrap()
+        .count();
+    update::replay_pending(&fixture.paths).await.unwrap();
     assert_eq!(
-        std::fs::read_dir(fixture.paths.runtime.join("pending"))
-            .unwrap()
-            .count(),
-        1
+        (retained, hints_received(&mut fixture).await - before),
+        (1, 1)
     );
-    herdr_idle_inhibitor::runtime::update::replay_pending(&fixture.paths)
-        .await
-        .unwrap();
     assert_eq!(
         std::fs::read_dir(fixture.paths.runtime.join("pending"))
             .unwrap()
@@ -883,12 +942,92 @@ async fn queued_activation_is_removed_only_after_a_live_owner_acknowledges_it() 
 }
 
 #[tokio::test]
+async fn replay_reports_overflow_after_one_bounded_batch_and_keeps_the_remainder() {
+    use herdr_idle_inhibitor::runtime::update;
+    let mut f = Fixture::new().await;
+    let pending = f.paths.runtime.join("pending");
+    std::fs::create_dir(&pending).unwrap();
+    std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Use identical published copies so the count does not depend on directory
+    // order and the monitor can acknowledge a full batch with one live reply.
+    for _ in 0..1025 {
+        private_json(
+            &pending.join(format!("{}.json", uuid::Uuid::new_v4())),
+            &f.registration,
+        );
+    }
+    let before = hints_received(&mut f).await;
+    let error = update::replay_pending(&f.paths).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("activation queue exceeds replay limit"),
+        "{error:#}"
+    );
+    assert_eq!(hints_received(&mut f).await - before, 1);
+    let remaining: Vec<_> = std::fs::read_dir(&pending)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        std::fs::read(&remaining[0]).unwrap(),
+        serde_json::to_vec(&f.registration).unwrap()
+    );
+
+    // Only another explicit attempt may deliver the record outside the batch.
+    update::replay_pending(&f.paths).await.unwrap();
+    assert_eq!(hints_received(&mut f).await - before, 2);
+    assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn replay_checks_the_record_key_and_acknowledges_old_and_new_copies_together() {
+    use herdr_idle_inhibitor::runtime::update;
+    let mut f = Fixture::new().await;
+    let pending = f.paths.runtime.join("pending");
+    let gate = block_publication(&f.paths);
+    let mut registration = f.registration.clone();
+    registration
+        .env
+        .insert("XDG_STATE_HOME".into(), "different".into());
+    assert!(
+        update::queue_if_pending(&f.paths, &registration)
+            .await
+            .unwrap()
+    );
+    drop(gate);
+    let original = std::fs::read_dir(&pending)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let old = pending.join(format!("{}.json", uuid::Uuid::new_v4()));
+    private_json(&old, &registration);
+    // Valid registration under a different registration's key must not run.
+    let wrong = pending.join(format!("{}.json", "0".repeat(64)));
+    private_json(&wrong, &f.registration);
+    let before = hints_received(&mut f).await;
+    let result = update::replay_pending(&f.paths).await;
+    assert_eq!(hints_received(&mut f).await - before, 1);
+    assert!(result.is_err());
+    assert!(!original.exists() && !old.exists() && wrong.exists());
+}
+
+#[tokio::test]
 async fn unsupported_handoff_candidate_is_rejected_without_retiring_the_owner() {
+    for response in ["exit 77", "echo '{\"update_protocol\":1}'"] {
+        reject_unsupported_handoff(response).await;
+    }
+}
+
+async fn reject_unsupported_handoff(response: &str) {
     let mut fixture = Fixture::new().await;
     let original = std::fs::read(&fixture.paths.config).unwrap();
     let before = status(&mut fixture._dir, &fixture.paths.endpoint, |_| true).await;
     let unsupported = fixture._dir.path().join("pre-handoff-application");
-    std::fs::write(&unsupported, "#!/bin/sh\ncase \"$1\" in\n--version) echo 'herdr-idle-inhibitor 0.1.0';;\n_capabilities) exit 77;;\n*) exit 77;;\nesac\n").unwrap();
+    std::fs::write(&unsupported, format!("#!/bin/sh\ncase \"$1\" in\n--version) echo 'herdr-idle-inhibitor 0.1.0';;\n_capabilities) {response};;\n*) exit 77;;\nesac\n")).unwrap();
     std::fs::set_permissions(&unsupported, std::fs::Permissions::from_mode(0o700)).unwrap();
     fixture.candidate = cache::stage(&unsupported, &fixture.paths.state).unwrap();
     let directory = fixture.worker(&fixture.plan(1000));
@@ -1080,3 +1219,6 @@ async fn monitor_without_handover_metadata_is_rejected_without_changing_registra
     );
     assert_eq!(std::fs::read(registry).unwrap(), original_registry);
 }
+
+#[path = "upgrade_process/recovery.rs"]
+mod recovery;

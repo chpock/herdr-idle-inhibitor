@@ -214,15 +214,12 @@ fn rejected_artifact_is_not_automatically_retried_but_new_contents_are() {
     assert!(tracker.inspect("root", &image).unwrap().is_some());
 }
 
-#[tokio::test]
-async fn bootstrap_guard_prevents_an_update_from_overtaking_activation() {
-    use herdr_idle_inhibitor::{
-        herdr::discovery::Registration,
-        runtime::{
-            paths::Paths,
-            update::{activation_guard, pending},
-        },
-    };
+fn activation_fixture() -> (
+    tempfile::TempDir,
+    herdr_idle_inhibitor::runtime::paths::Paths,
+    herdr_idle_inhibitor::herdr::discovery::Registration,
+) {
+    use herdr_idle_inhibitor::{herdr::discovery::Registration, runtime::paths::Paths};
     let dir = fixtures::tempdir();
     let paths = Paths {
         config: dir.path().join("config.toml"),
@@ -242,6 +239,13 @@ async fn bootstrap_guard_prevents_an_update_from_overtaking_activation() {
         desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
         bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
     };
+    (dir, paths, registration)
+}
+
+#[tokio::test]
+async fn bootstrap_guard_prevents_an_update_from_overtaking_activation() {
+    use herdr_idle_inhibitor::runtime::update::{activation_guard, pending};
+    let (_dir, paths, registration) = activation_fixture();
     let guard = activation_guard(&paths, &registration)
         .await
         .unwrap()
@@ -283,4 +287,68 @@ async fn bootstrap_guard_prevents_an_update_from_overtaking_activation() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn publication_retains_one_record_per_complete_registration() {
+    use herdr_idle_inhibitor::runtime::update::{activation_guard, queue_if_pending};
+    let (dir, paths, registration) = activation_fixture();
+    let updater = activation_guard(&paths, &registration)
+        .await
+        .unwrap()
+        .unwrap();
+    updater.unlock().unwrap();
+    updater.try_lock().unwrap();
+    assert!(queue_if_pending(&paths, &registration).await.unwrap());
+
+    // One busy server must not consume the entire replay budget with repeats.
+    let pending = paths.runtime.join("pending");
+    let original = std::fs::read_dir(&pending)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::File::options()
+        .write(true)
+        .open(&original)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+        .unwrap();
+    let stamp = std::fs::metadata(&original).unwrap().modified().unwrap();
+    for _ in 0..1024 {
+        assert!(queue_if_pending(&paths, &registration).await.unwrap());
+    }
+    assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::metadata(&original).unwrap().modified().unwrap(),
+        stamp
+    );
+
+    // Neither a discovery root nor a socket uniquely identifies a registration.
+    let mut peer = registration.clone();
+    peer.endpoint = dir.path().join("other.sock").to_string_lossy().into_owned();
+    let mut root = registration.clone();
+    root.env.insert("XDG_STATE_HOME".into(), "different".into());
+    let mut session = registration.clone();
+    session.bus = Some(format!(
+        "{}-other",
+        registration.bus.as_deref().unwrap_or_default()
+    ));
+    let mut desktop = registration.clone();
+    desktop.desktop.push_str("-other");
+    let mut binary = registration.clone();
+    binary.herdr_bin = dir.path().join("another-cli");
+    std::fs::write(&binary.herdr_bin, b"cli").unwrap();
+    let mut plugin = registration.clone();
+    plugin.plugin_root = dir.path().join("another-plugin");
+    for distinct in [&peer, &root, &session, &desktop, &binary, &plugin] {
+        assert!(queue_if_pending(&paths, distinct).await.unwrap());
+    }
+    assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 7);
+
+    // Do not silently overwrite an unreadable, unacknowledged record.
+    std::fs::write(&original, b"{").unwrap();
+    assert!(activation_guard(&paths, &registration).await.is_err());
+    assert_eq!(std::fs::read(original).unwrap(), b"{");
 }
