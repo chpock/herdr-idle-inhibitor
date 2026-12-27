@@ -41,6 +41,9 @@ struct Root {
     last_check: Option<u64>,
     eligibility_checked: Option<u64>,
     retry: PeerCursor,
+    // Keep this marker until completion: busy with a retry is cancellable
+    // at the startup deadline, busy with an ordinary check is not.
+    startup_retry: Option<StartupRetry>,
     enabled: Option<bool>,
     plugin_failure: Option<protocol::Failure>,
     last_enabled: Option<(u64, u64)>, // confirmation time and wake generation
@@ -59,6 +62,29 @@ impl Root {
         self.enabled == Some(true) && self.update_check == UpdateCheck::Current
     }
 
+    fn record_path(&mut self, path: std::path::PathBuf, deferred: bool, recheck_at: u64) {
+        if self.registration.plugin_root != path {
+            self.relinked = !deferred;
+            if deferred {
+                self.update_check = UpdateCheck::Due;
+                self.due = recheck_at;
+            }
+            self.registration.plugin_root = path;
+        }
+    }
+
+    fn record_enabled(&mut self, enabled: bool, now: u64) {
+        if self.update_check == UpdateCheck::Running {
+            self.update_check = UpdateCheck::Current;
+        }
+        self.enabled = Some(enabled);
+        self.plugin_failure = None;
+        self.retry = PeerCursor::default();
+        // A later error cannot restore permission revoked by a valid
+        // negative, including an authoritative empty list.
+        self.last_enabled = enabled.then_some((now, self.generation));
+    }
+
     // A short sleep need not end the process while it retries silent peers.
     // It never renews this interval or lets old evidence authorize a request.
     fn recently_enabled(&self, now: u64) -> bool {
@@ -69,6 +95,12 @@ impl Root {
 
 const ROOT_SLOTS: usize = 8;
 const PEER_ATTEMPTS: usize = 8;
+const STARTUP_MS: u64 = 5000;
+
+struct StartupRetry {
+    due: u64,
+    peers: Vec<String>,
+}
 
 // Only failed rounds need a cursor. Names, unlike indices, survive inserts
 // and removals in the next enumeration.
@@ -190,7 +222,12 @@ enum ResultEvent {
         key: String,
         generation: u64,
         discovery: anyhow::Result<Vec<String>>,
-        eligibility: Result<bool, (protocol::Failure, PeerCursor)>,
+        eligibility: Result<bool, (protocol::Failure, PeerCursor, Vec<String>)>,
+    },
+    StartupRetry {
+        key: String,
+        generation: u64,
+        installation: Result<Option<(std::path::PathBuf, bool)>, protocol::Failure>,
     },
     Snapshot {
         endpoint: String,
@@ -434,7 +471,7 @@ impl Controller {
             suspended: false,
             started: now,
             last_tick: now,
-            revalidation_until: now + 5000,
+            revalidation_until: now + STARTUP_MS,
             last_useful: now,
             gone_since: None,
             scope_established: false,
@@ -646,6 +683,7 @@ impl Controller {
                     last_check: None,
                     eligibility_checked: None,
                     retry: PeerCursor::default(),
+                    startup_retry: None,
                     plugin_failure: None,
                     enabled: None,
                     last_enabled: None,
@@ -1069,13 +1107,24 @@ impl Controller {
             && !self.roots.values().any(|r| r.recently_enabled(now))
             && self.roots.values().any(|r| r.eligibility_checked.is_none());
         // Bounded jobs must also get a turn when earlier keys are due again.
-        let mut due: Vec<_> = self
-            .roots
-            .iter_mut()
-            .filter(|(_, r)| {
-                !r.busy && r.due <= now && (!first_only || r.eligibility_checked.is_none())
-            })
-            .collect();
+        let mut due = Vec::new();
+        for (key, r) in &mut self.roots {
+            // A tick can win the race with a queued retry result. Reclaim
+            // its slot before selecting ordinary work, even for other roots.
+            if r.startup_retry.is_some() && now >= self.started + STARTUP_MS {
+                r.startup_retry = None;
+                if r.busy {
+                    self.root_jobs
+                        .remove(&(key.clone(), r.generation))
+                        .expect("busy retry owns a root job")
+                        .abort();
+                    r.busy = false;
+                }
+            }
+            if !r.busy && r.due <= now && (!first_only || r.eligibility_checked.is_none()) {
+                due.push((key, r));
+            }
+        }
         due.sort_by_key(|(_, r)| r.due);
         // Discovery can return a peer already observed via a different
         // source. Share the snapshot across due jobs; each intersects it
@@ -1086,6 +1135,7 @@ impl Controller {
                 r.update_check = UpdateCheck::Running;
             }
             r.busy = true;
+            r.startup_retry = None; // A fresh poll supersedes an outstanding retry.
             r.due = now + 5000;
             self.counters.discovery_attempts += 1;
             let (key, generation, registration, tx) = (
@@ -1139,7 +1189,7 @@ impl Controller {
                         Ok(enabled)
                     }
                     Ok(None) => Ok(false),
-                    Err(e) => Err((e, retry)),
+                    Err(e) => Err((e, retry, peers)),
                 };
                 let _ = tx
                     .send(ResultEvent::Root {
@@ -1152,6 +1202,7 @@ impl Controller {
             });
             self.root_jobs.insert(job_key, job.abort_handle());
         }
+        self.retry_startup(now, tx);
         self.probe_versions(now);
         for (endpoint, s) in &mut self.servers {
             if s.busy || s.due > now || self.snapshot_jobs.len() >= 8 {
@@ -1182,6 +1233,53 @@ impl Controller {
             self.snapshot_jobs.insert(job_key, job.abort_handle());
         }
     }
+    // Sleeping inside the original job would occupy one of eight slots
+    // and delay the first check of other registrations. Only use free slots
+    // after regular work, without moving the next discovery or its cursor.
+    fn retry_startup(&mut self, now: u64, tx: &mpsc::Sender<ResultEvent>) {
+        let deadline = self.started + STARTUP_MS;
+        if now >= deadline {
+            return;
+        }
+        for (key, root) in &mut self.roots {
+            if self.root_jobs.len() == ROOT_SLOTS {
+                break;
+            }
+            let Some(retry) = &mut root.startup_retry else {
+                continue;
+            };
+            if root.busy || retry.due > now {
+                continue;
+            }
+            let peers = std::mem::take(&mut retry.peers);
+            root.busy = true;
+            let generation = root.generation;
+            let job_key = (key.clone(), generation);
+            let key = key.clone();
+            let tx = tx.clone();
+            let job = tokio::spawn(async move {
+                let remaining = deadline.saturating_sub(clock::now_ms());
+                let installation = if remaining == 0 {
+                    Err(protocol::Failure::Timeout)
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep(Duration::from_millis(remaining)) => Err(protocol::Failure::Timeout),
+                        result = protocol::installation(&peers) => result,
+                    }
+                };
+                let _ = tx
+                    .send(ResultEvent::StartupRetry {
+                        key,
+                        generation,
+                        installation,
+                    })
+                    .await;
+            });
+            self.root_jobs.insert(job_key, job.abort_handle());
+        }
+    }
+
     // Probe once per uninterrupted series of valid observations. These jobs
     // have their own limit so a stalled ping never occupies a snapshot slot.
     fn probe_versions(&mut self, now: u64) {
@@ -1248,6 +1346,7 @@ impl Controller {
                 }
                 // A failed first check ends the registration wait too. Only
                 // enabled == Some(true) can make this time positive evidence.
+                let first = r.eligibility_checked.is_none();
                 r.eligibility_checked = Some(now);
                 match eligibility {
                     Ok(enabled) => {
@@ -1257,17 +1356,22 @@ impl Controller {
                         if enabled && r.enabled == Some(false) {
                             self.update_due = now;
                         }
-                        if r.update_check == UpdateCheck::Running {
-                            r.update_check = UpdateCheck::Current;
-                        }
-                        r.enabled = Some(enabled);
-                        r.plugin_failure = None;
-                        r.retry = PeerCursor::default();
-                        // A later error cannot restore permission revoked by a
-                        // valid negative, including an authoritative empty list.
-                        r.last_enabled = enabled.then_some((now, generation));
+                        r.record_enabled(enabled, now);
                     }
-                    Err((failure, retry)) => {
+                    Err((failure, retry, peers)) => {
+                        let due = now + 1000;
+                        if first
+                            && generation == 0
+                            && due < self.started + STARTUP_MS
+                            && matches!(
+                                failure,
+                                protocol::Failure::Absent
+                                    | protocol::Failure::Unavailable
+                                    | protocol::Failure::Timeout
+                            )
+                        {
+                            r.startup_retry = Some(StartupRetry { due, peers });
+                        }
                         r.enabled = None;
                         r.plugin_failure = Some(failure);
                         r.retry = retry;
@@ -1277,6 +1381,41 @@ impl Controller {
                 if removed {
                     // Policy runs immediately after a result, before the next tick.
                     self.prune_servers(now);
+                }
+            }
+            ResultEvent::StartupRetry {
+                key,
+                generation,
+                installation,
+            } => {
+                let Some(r) = self.roots.get_mut(&key) else {
+                    return;
+                };
+                // The next regular job may already own this (key, generation).
+                if r.generation != generation || r.startup_retry.is_none() {
+                    self.counters.old_results_ignored += 1;
+                    return;
+                }
+                self.root_jobs.remove(&(key, generation));
+                r.startup_retry = None;
+                r.busy = false;
+                // The reply may have waited in the channel past the deadline.
+                // A wake resets revalidation_until, not the process start time.
+                if now >= self.started + STARTUP_MS {
+                    self.counters.old_results_ignored += 1;
+                    return;
+                }
+                r.eligibility_checked = Some(now);
+                match installation {
+                    Ok(Some((path, enabled))) => {
+                        let deferred = self.deferred_updates.contains_key(&path);
+                        // A deferred publication still needs verification, but
+                        // the retry itself must not trigger another discovery.
+                        r.record_path(path, deferred, r.due);
+                        r.record_enabled(enabled, now);
+                    }
+                    Ok(None) => r.record_enabled(false, now),
+                    Err(failure) => r.plugin_failure = Some(failure),
                 }
             }
             ResultEvent::Snapshot {
@@ -1333,14 +1472,9 @@ impl Controller {
             } => {
                 if let Some(root) = self.roots.get_mut(&key)
                     && root.generation == generation
-                    && root.registration.plugin_root != path
                 {
-                    root.relinked = !self.deferred_updates.contains_key(&path);
-                    if !root.relinked {
-                        root.update_check = UpdateCheck::Due;
-                        root.due = now;
-                    }
-                    root.registration.plugin_root = path;
+                    let deferred = self.deferred_updates.contains_key(&path);
+                    root.record_path(path, deferred, now);
                 }
             }
             ResultEvent::Update {
@@ -1498,6 +1632,7 @@ impl Controller {
             r.busy = false;
             r.healthy = false;
             r.enabled = None;
+            r.startup_retry = None;
             r.plugin_failure = None;
             r.due = now;
         }

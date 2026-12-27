@@ -3,6 +3,104 @@ use herdr_idle_inhibitor::{controller::serve_with_handoff, runtime::update::Hand
 use serde_json::{Value, json};
 
 #[tokio::test]
+async fn a_single_lost_plugin_reply_recovers_without_a_second_start() {
+    let dir = fixtures::tempdir();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let paths = Paths {
+        config: dir.path().join("config.toml"),
+        state: dir.path().join("state"),
+        runtime: dir.path().join("runtime"),
+        endpoint: path("control.sock"),
+    };
+    std::fs::write(&paths.config, "[linux]\nbackend='hypridle'\n").unwrap();
+    let endpoint = path("active.sock");
+    let root = path("");
+    let listener = peer::listen(&endpoint);
+    let checks = Arc::new(AtomicUsize::new(0));
+    let requests = checks.clone();
+    let server = tokio::spawn(async move {
+        let agents: Value =
+            serde_json::from_str(include_str!("../fixtures/herdr-0.9.5/agent-list.json")).unwrap();
+        loop {
+            let mut stream = listener.accept().await.unwrap();
+            let req: Value = peer::read(&mut stream).await.unwrap();
+            let result = match req["method"].as_str().unwrap() {
+                "agent.list" => agents["result"].clone(),
+                "ping" => json!({"type":"pong","version":"0.9.5"}),
+                "plugin.list" => {
+                    if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                        continue; // Close just the first enabled-state request without replying.
+                    }
+                    json!({"type":"plugin_list","plugins":[{
+                        "plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":root
+                    }]})
+                }
+                method => panic!("unexpected method: {method}"),
+            };
+            let frame = json!({"id":req["id"], "result":result});
+            stream
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let fake = Fake::default();
+    let mut owner = tokio::spawn(serve_with_handoff(
+        Handoff {
+            paths: paths.clone(),
+            session: ipc::DesktopSession::current(),
+            registrations: vec![],
+            legacy_endpoints: vec![endpoint],
+            effective_pause: None,
+            source: None,
+            rejected_updates: Default::default(),
+            deferred_updates: Default::default(),
+        },
+        Box::new(fake.clone()),
+    ));
+    let unavailable = |s: &Value| {
+        s["diagnostics"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "plugin_list_unavailable")
+    };
+    let first = wait_status(&paths.endpoint, |s| {
+        unavailable(s) && s["observation"]["working_agents_observed"] == 5
+    })
+    .await;
+    assert_eq!(first["inhibition"]["desired"], false);
+    assert_eq!(fake.acquires.load(Ordering::SeqCst), 0);
+    let after = tokio::select! {
+        result = &mut owner => panic!("monitor exited after {} plugin checks: {result:?}", checks.load(Ordering::SeqCst)),
+        status = wait_status(&paths.endpoint, |s| s["inhibition"]["resource_owned"] == true) => status,
+    };
+    assert_eq!(
+        first["monitor"]["instance_id"],
+        after["monitor"]["instance_id"]
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    assert_eq!(after["diagnostics"]["counters"]["discovery_attempts"], 1);
+    assert!(!unavailable(&after));
+    assert_eq!(fake.acquires.load(Ordering::SeqCst), 1);
+    assert!(
+        ipc::query(&paths.endpoint, Operation::PrepareUpgrade)
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(4), owner)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fake.releases.load(Ordering::SeqCst), 1);
+    assert!(!server.is_finished());
+    server.abort();
+}
+
+#[tokio::test]
 async fn discovered_survivor_can_verify_the_installation_after_eight_registrations_depart() {
     let dir = fixtures::tempdir();
     let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();

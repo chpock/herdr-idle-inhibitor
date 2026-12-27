@@ -67,6 +67,15 @@ Windows power policy and Modern Standby on battery can defeat an ordinary reques
 
 These are scheduling targets, not hard real-time guarantees. Request acquisition/release can still be in progress while policy changes. Polling cannot prevent sleep that starts before new work is observed.
 
+When a monitor starts, including after an update, it checks whether the plugin is enabled in each registered Herdr configuration.
+If the first check fails because the servers are unreachable, close the connection or time out, the monitor schedules one retry after a second.
+It repeats only `plugin.list`, using the same list of up to eight server addresses in the same order.
+The retry must fit within the first five seconds of the process. It does not cut short the original check or delay the next regular poll.
+Neither another event nor waking the computer restarts this window.
+
+There is no startup retry if Herdr reports the plugin disabled or absent, rejects the request or returns an invalid reply.
+The monitor cannot request sleep prevention until at least one installation is confirmed enabled.
+
 After sleep or a large execution gap, stale observations are invalidated. Fresh discovery and work evidence are required before reacquiring. No cached work is loaded from disk.
 
 The monitor normally exits after 30 seconds with no running servers once discovery/retirement establishes that state, or after 120 seconds without useful observation/discovery recovery. It also exits when all tracked installations lose eligibility. Pause keeps it alive while Herdr remains present, but failed enabled-state checks cannot keep an old request alive indefinitely.

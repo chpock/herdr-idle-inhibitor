@@ -23,7 +23,7 @@ fn checked(key: &str, eligibility: Result<bool, protocol::Failure>) -> ResultEve
         key: key.into(),
         generation: 0,
         discovery: Ok(vec![]),
-        eligibility: eligibility.map_err(|e| (e, PeerCursor::default())),
+        eligibility: eligibility.map_err(|e| (e, PeerCursor::default(), vec![])),
     }
 }
 
@@ -1053,7 +1053,11 @@ fn a_short_sleep_keeps_the_remaining_recheck_window_but_not_permission_to_inhibi
         };
         if first_failed {
             c.result(
-                check(Err((protocol::Failure::Absent, PeerCursor::default()))),
+                check(Err((
+                    protocol::Failure::Absent,
+                    PeerCursor::default(),
+                    vec![],
+                ))),
                 1200,
             );
         }

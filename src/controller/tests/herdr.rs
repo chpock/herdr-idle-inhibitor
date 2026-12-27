@@ -266,3 +266,283 @@ async fn required_method_failures_are_distinct_private_and_clear_on_recovery() {
     .await
     .unwrap();
 }
+
+// Drive the controller's clock explicitly. Keep snapshot traffic out of
+// the fixture so each connection witnesses an enabled-state check.
+fn startup(dir: &std::path::Path) -> (Controller, String, Listener) {
+    let mut c = controller(dir);
+    let start = clock::now_ms();
+    c.started = start;
+    c.last_tick = start;
+    c.revalidation_until = start + 5000;
+    let r = registration(dir, "first.sock");
+    let listener = peer::listen(&r.endpoint);
+    let key = r.root_key();
+    c.register(r, start).unwrap();
+    c.roots.get_mut(&key).unwrap().legacy = true;
+    (c, key, listener)
+}
+
+fn poll_roots(c: &mut Controller, elapsed: u64, tx: &mpsc::Sender<ResultEvent>) {
+    for server in c.servers.values_mut() {
+        server.due = u64::MAX;
+    }
+    c.schedule(c.started + elapsed, tx);
+}
+
+#[tokio::test]
+async fn startup_retry_reuses_peer_order_and_preserves_the_ordinary_poll() {
+    let dir = fixtures::tempdir();
+    let (mut c, key, first) = startup(dir.path());
+    let start = c.started;
+    let b = registration(dir.path(), "second.sock");
+    let second = peer::listen(&b.endpoint);
+    c.register(b, start).unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        poll_roots(&mut c, 100, &tx);
+        for peer in [&first, &second] {
+            drop(receive(peer, "plugin.list").await);
+        }
+        c.result(rx.recv().await.unwrap(), start + 200);
+        assert_eq!(c.eligibility(start + 200), (false, false));
+        assert_eq!(c.roots[&key].last_check, Some(start + 200));
+        assert!(c.root_jobs.is_empty());
+
+        // A later hook sorts ahead of the second peer. It must neither
+        // postpone the retry nor insert another socket into the saved round.
+        let late = registration(dir.path(), "a.sock");
+        let unexpected = peer::listen(&late.endpoint);
+        c.register(late, start + 800).unwrap();
+        poll_roots(&mut c, 1199, &tx);
+        assert!(!c.roots[&key].busy);
+        poll_roots(&mut c, 1200, &tx);
+        assert!(c.roots[&key].busy, "missing startup retry");
+        let second_request = tokio::select! {
+            biased;
+            _ = unexpected.accept() => panic!("retry contacted a later registration"),
+            call = async {
+                drop(receive(&first, "plugin.list").await);
+                receive(&second, "plugin.list").await
+            } => call,
+        };
+        let moved = dir.path().join("new");
+        reply(
+            second_request,
+            json!({"result":{"type":"plugin_list","plugins":[{
+                "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":moved
+            }]}}),
+        )
+        .await;
+        while c.roots[&key].busy {
+            c.result(rx.recv().await.unwrap(), start + 1210);
+        }
+        assert_eq!(c.eligibility(start + 1210), (true, true));
+        assert_eq!(c.roots[&key].registration.plugin_root, moved);
+        assert_eq!(c.roots[&key].last_check, Some(start + 200));
+        assert_eq!(c.counters.discovery_attempts, 1);
+        poll_roots(&mut c, 5099, &tx);
+        assert!(!c.roots[&key].busy);
+        poll_roots(&mut c, 5100, &tx);
+        assert_eq!(c.counters.discovery_attempts, 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_retry_finding_a_deferred_relink_preserves_the_regular_verification() {
+    for enabled in [false, true] {
+        let dir = fixtures::tempdir();
+        let (mut c, key, listener) = startup(dir.path());
+        let start = c.started;
+        let moved = dir.path().join("published");
+        // A publication can be known before any registration points to it.
+        c.defer_update(moved.clone(), "b".repeat(64), start)
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            poll_roots(&mut c, 100, &tx);
+            drop(receive(&listener, "plugin.list").await);
+            c.result(rx.recv().await.unwrap(), start + 200);
+            poll_roots(&mut c, 1200, &tx);
+            let response = |enabled: bool| {
+                json!({"result":{"type":"plugin_list","plugins":[{
+                    "plugin_id":"herdr-idle-inhibitor", "enabled":enabled, "plugin_root":moved
+                }]}})
+            };
+            reply(receive(&listener, "plugin.list").await, response(enabled)).await;
+            c.result(rx.recv().await.unwrap(), start + 1210);
+            assert_eq!(c.eligibility(start + 1210), (enabled, enabled));
+            assert_eq!(c.roots[&key].registration.plugin_root, moved);
+            assert!(!c.roots[&key].eligible_for_update());
+            poll_roots(&mut c, 1300, &tx);
+            assert_eq!(c.counters.discovery_attempts, 1, "enabled={enabled}");
+            if !enabled {
+                assert!(c.retire_and_exit(start + 5000));
+                return;
+            }
+            poll_roots(&mut c, 5100, &tx);
+            assert_eq!(c.counters.discovery_attempts, 2);
+            reply(receive(&listener, "plugin.list").await, response(true)).await;
+            c.result(rx.recv().await.unwrap(), start + 5110);
+            assert!(c.roots[&key].eligible_for_update());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_expired_retry_cannot_block_or_finish_the_next_regular_check() {
+    let dir = fixtures::tempdir();
+    let (mut c, key, listener) = startup(dir.path());
+    let start = c.started;
+    let (tx, mut rx) = mpsc::channel(8);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        poll_roots(&mut c, 0, &tx);
+        drop(receive(&listener, "plugin.list").await);
+        c.result(rx.recv().await.unwrap(), start + 100);
+
+        // Another enabled installation keeps the monitor alive at five seconds.
+        let other = registration(dir.path(), "other.sock").endpoint;
+        let sibling = peer::listen(&other);
+        c.register_legacy(other, start + 200).unwrap();
+        poll_roots(&mut c, 200, &tx);
+        let enabled = json!({"result":{"type":"plugin_list","plugins":[{
+            "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":dir.path()
+        }]}});
+        reply(receive(&sibling, "plugin.list").await, enabled.clone()).await;
+        while !c.root_jobs.is_empty() {
+            c.result(rx.recv().await.unwrap(), start + 210);
+        }
+        poll_roots(&mut c, 1100, &tx);
+        reply(receive(&listener, "plugin.list").await, enabled).await;
+        let queued = rx.recv().await.unwrap();
+        // The tick and the retry result are ready in the same select.
+        poll_roots(&mut c, 5000, &tx);
+        assert!(!c.retire_and_exit(start + 5000));
+        assert_eq!(c.counters.discovery_attempts, 3);
+        c.result(queued, start + 5000);
+        assert!(c.roots[&key].busy);
+        assert_eq!(c.roots[&key].enabled, None);
+        assert_eq!(c.root_jobs.len(), 1);
+        reply(
+            receive(&listener, "plugin.list").await,
+            json!({"result":{"type":"plugin_list","plugins":[]}}),
+        )
+        .await;
+        c.result(rx.recv().await.unwrap(), start + 5010);
+        assert_eq!(c.roots[&key].enabled, Some(false));
+        assert!(c.root_jobs.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn startup_retry_cannot_repeat_extend_exit_or_accept_late_or_pre_sleep_evidence() {
+    for case in ["persistent", "late", "wake", "wake-before-retry"] {
+        let dir = fixtures::tempdir();
+        let (mut c, key, listener) = startup(dir.path());
+        let start = c.started;
+        let (tx, mut rx) = mpsc::channel(8);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            poll_roots(&mut c, 100, &tx);
+            drop(receive(&listener, "plugin.list").await);
+            c.result(rx.recv().await.unwrap(), start + 200);
+            if case == "wake-before-retry" {
+                c.wake(start + 300);
+                poll_roots(&mut c, 300, &tx);
+                drop(receive(&listener, "plugin.list").await);
+                c.result(rx.recv().await.unwrap(), start + 400);
+                poll_roots(&mut c, 1400, &tx);
+                assert!(!c.roots[&key].busy, "wake must not grant a startup retry");
+                return;
+            }
+            poll_roots(&mut c, 1200, &tx);
+            assert!(c.roots[&key].busy, "{case}: missing startup retry");
+            let request = receive(&listener, "plugin.list").await;
+            if case == "persistent" {
+                drop(request);
+                c.result(rx.recv().await.unwrap(), start + 1300);
+                let r = c.roots[&key].registration.clone();
+                c.register(r, start + 1400).unwrap();
+                poll_roots(&mut c, 2300, &tx);
+                assert!(!c.roots[&key].busy);
+                assert!(c.retire_and_exit(start + 5000));
+            } else {
+                let moved = dir.path().join("stale");
+                reply(
+                    request,
+                    json!({"result":{"type":"plugin_list","plugins":[{
+                        "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":moved
+                    }]}}),
+                )
+                .await;
+                let queued = rx.recv().await.unwrap();
+                let elapsed = if case == "wake" {
+                    c.wake(start + 1300);
+                    1400
+                } else {
+                    assert!(c.retire_and_exit(start + 5000));
+                    5000
+                };
+                c.result(queued, start + elapsed);
+                assert_eq!(c.roots[&key].registration.plugin_root, dir.path());
+                assert!(!c.roots[&key].busy);
+            }
+            assert_eq!(c.eligibility(start + 5000), (false, false));
+            assert_eq!(c.counters.discovery_attempts, 1);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn startup_negative_api_error_or_late_failure_gets_no_extra_check() {
+    for (frame, at) in [
+        (
+            Some(json!({"result":{"type":"plugin_list","plugins":[]}})),
+            200,
+        ),
+        (
+            Some(json!({"result":{"type":"plugin_list","plugins":[{
+                "plugin_id":"herdr-idle-inhibitor","plugin_root":std::env::temp_dir(),"enabled":false
+            }]}})),
+            200,
+        ),
+        (
+            Some(json!({"error":{"code":"unavailable","message":"refused"}})),
+            200,
+        ),
+        (
+            Some(json!({"result":{"type":"plugin_list","plugins":false}})),
+            200,
+        ),
+        (None, 4000),
+    ] {
+        let dir = fixtures::tempdir();
+        let (mut c, key, listener) = startup(dir.path());
+        let start = c.started;
+        let (tx, mut rx) = mpsc::channel(8);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            poll_roots(&mut c, 100, &tx);
+            let call = receive(&listener, "plugin.list").await;
+            match frame {
+                Some(response) => reply(call, response).await,
+                None => drop(call),
+            }
+            while c.roots[&key].busy {
+                c.result(rx.recv().await.unwrap(), start + at);
+            }
+            poll_roots(&mut c, at + 1000, &tx);
+            assert!(!c.roots[&key].busy);
+            assert_eq!(c.eligibility(start + at + 1000), (false, false));
+            assert!(c.retire_and_exit(start + 5000));
+        })
+        .await
+        .unwrap();
+    }
+}
