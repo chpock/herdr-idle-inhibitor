@@ -860,6 +860,191 @@ async fn first_launch_cli_loss(queued: bool) {
 }
 
 #[tokio::test]
+async fn first_install_reuses_live_acceptance_of_a_discovered_registration() {
+    first_install_overlap(false).await;
+}
+
+#[tokio::test]
+async fn first_install_reuses_live_acceptance_of_a_temporary_request() {
+    first_install_overlap(true).await;
+}
+
+async fn first_install_overlap(temporary: bool) {
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
+        .await
+        .unwrap();
+    assert!(f.monitor_exit().await.success());
+    f.prepare(None).await;
+    if temporary {
+        let reply = ipc::query(
+            &f.paths.endpoint,
+            Operation::RegisterAndRefresh {
+                registration: f.registration.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(reply, Err(e) if e.exit == 3));
+    }
+    // Another registration for the same socket is not necessarily a duplicate.
+    let mut other = f.registration.clone();
+    other
+        .env
+        .insert("XDG_STATE_HOME".into(), "/different-state".into());
+    for r in [&f.registration, &other] {
+        assert!(update::queue_if_pending(&f.paths, r).await.unwrap());
+    }
+    let pending = f.paths.runtime.join("pending");
+    assert_eq!(fs::read_dir(&pending).unwrap().count(), 2);
+    f.publish("new-commit");
+    f.finished(true).await;
+    let hints = hints_received(&mut f).await;
+    let info = f.verify_owner(1, false, &config).await;
+    assert!(info.registrations.contains(&f.registration));
+    assert!(info.registrations.contains(&other));
+    assert_eq!(fs::read_dir(pending).unwrap().count(), 0);
+    assert_eq!(hints, 2, "one live acceptance per distinct registration");
+}
+
+#[tokio::test]
+async fn a_different_replay_owner_must_accept_the_remaining_registrations_itself() {
+    replay_loses_owner(false).await;
+}
+
+#[tokio::test]
+async fn a_lost_replay_connection_cannot_acknowledge_the_remaining_registrations() {
+    replay_loses_owner(true).await;
+}
+
+async fn replay_loses_owner(disconnect: bool) {
+    let mut f = Fixture::new().await;
+    let mut reply = f.observed(1).await;
+    ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
+        .await
+        .unwrap();
+    assert!(f.monitor_exit().await.success());
+    // Model a cached, initially empty owner using a real status frame. Its
+    // first registration comes from installer discovery. Another request
+    // on disk exposes the change of owner before we reach either duplicate.
+    reply
+        .details
+        .as_mut()
+        .unwrap()
+        .runtime
+        .as_mut()
+        .unwrap()
+        .registrations
+        .clear();
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(f.paths.runtime.join("owner.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let listener = peer::listen(&f.paths.endpoint);
+    f.candidate = f.old.clone();
+    let startup = f.registration.clone();
+    let (disk, _) = f.extra("disk");
+    let (change, _) = f.extra("change");
+    let pending = f.paths.runtime.join("pending");
+    let mut confirmed = false;
+    let mut changed = false;
+    let mut received = Vec::new();
+    let serve = async {
+        loop {
+            let mut stream = listener.accept().await.unwrap();
+            let req: ipc::Request = peer::read(&mut stream).await.unwrap();
+            let info = reply.details.as_mut().unwrap().runtime.as_mut().unwrap();
+            match req.operation {
+                Operation::GetStatus { details: true } => {
+                    confirmed |= info.registrations.contains(&startup)
+                }
+                Operation::RegisterAndRefresh { registration } => {
+                    if registration == change {
+                        assert!(confirmed && info.registrations.contains(&disk));
+                        changed = true;
+                        info.registrations.clear();
+                        reply.status["monitor"]["instance_id"] = "replacement".into();
+                    }
+                    if changed {
+                        if disconnect {
+                            continue;
+                        }
+                        received.push(registration.clone());
+                    }
+                    info.registrations.push(registration);
+                }
+                op => panic!("unexpected operation: {op:?}"),
+            }
+            reply.request_id = req.request_id;
+            let mut frame = serde_json::to_vec(&reply).unwrap();
+            frame.push(b'\n');
+            stream.write_all(&frame).await.unwrap();
+        }
+    };
+    let records = tokio::select! {
+        _ = serve => unreachable!(),
+        records = async {
+            f.prepare(None).await;
+            let files = queue_in_replay_order(&pending, &[&disk, &change, &startup, &disk]);
+            f.publish_registry("new-commit");
+            f.finished(!disconnect).await;
+            files
+        } => records,
+    };
+    assert!(changed);
+    assert!(!records[0].exists());
+    if disconnect {
+        assert!(records[1..].iter().all(|path| path.is_file()));
+    } else {
+        assert_eq!(received, [change, startup, disk]);
+        assert_eq!(fs::read_dir(pending).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn inherited_state_is_not_a_live_acknowledgment_of_a_queued_hook() {
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    f.prepare(None).await;
+    assert!(
+        update::queue_if_pending(&f.paths, &f.registration)
+            .await
+            .unwrap()
+    );
+    f.publish("new-commit");
+    f.finished(true).await;
+    let hints = hints_received(&mut f).await;
+    let info = f.verify_owner(1, false, &config).await;
+    assert_eq!(info.registrations, std::slice::from_ref(&f.registration));
+    assert_eq!(hints, 2, "restoration plus one live refresh");
+    assert_eq!(
+        fs::read_dir(f.paths.runtime.join("pending"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_existing_candidate_must_still_be_in_a_private_cache_directory() {
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let before = f.observed(1).await.status["monitor"]["instance_id"].clone();
+    fs::set_permissions(
+        f.candidate.path.parent().unwrap(),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let directory = f.worker(&f.plan(5000));
+    f.finished(false).await;
+    assert!(!directory.join("ready.json").exists());
+    assert_eq!(f.observed(1).await.status["monitor"]["instance_id"], before);
+    f.verify_owner(1, true, &config).await;
+}
+
+#[tokio::test]
 async fn first_install_with_only_a_queued_session_starts_and_acknowledges_it() {
     let mut f = Fixture::new().await;
     let config = fs::read(&f.paths.config).unwrap();
@@ -1200,10 +1385,19 @@ async fn same_image_starts_a_queued_session_if_the_old_monitor_exits_during_publ
 
 #[tokio::test]
 async fn same_image_exit_during_final_query_requires_confirmed_free_ownership() {
+    disconnect_during_final_query(true).await;
+}
+
+#[tokio::test]
+async fn same_image_disconnect_with_ownership_held_must_not_start_a_competitor() {
+    disconnect_during_final_query(false).await;
+}
+
+async fn disconnect_during_final_query(release: bool) {
     let mut f = Fixture::new().await;
     let config = fs::read(&f.paths.config).unwrap();
     f.candidate = f.old.clone();
-    f.prepare(None).await;
+    let directory = f.prepare(None).await;
     ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
         .await
         .unwrap();
@@ -1223,10 +1417,20 @@ async fn same_image_exit_during_final_query_requires_confirmed_free_ownership() 
     let req: ipc::Request = peer::read(&mut stream).await.unwrap();
     assert!(matches!(req.operation, Operation::GetStatus { .. }));
     drop(listener);
-    drop(owner);
+    if release {
+        // Closing this descriptor need not release the lock: a parallel
+        // fixture's child can share it until exec. Signal exit before EOF.
+        owner.unlock().unwrap();
+    }
     drop(stream);
-    f.finished(true).await;
-    f.verify_owner(1, true, &config).await;
+    f.finished(release).await;
+    if release {
+        f.verify_owner(1, true, &config).await;
+    } else {
+        assert!(directory.join("error.json").is_file());
+        assert!(!directory.join("resume.json").exists());
+        assert!(Owner::claim(f.paths.clone()).unwrap().is_none());
+    }
 }
 
 #[tokio::test]
@@ -1465,6 +1669,27 @@ async fn reject_handoff(f: &mut Fixture, mut reply: ipc::Reply, oversized: bool)
     assert!(Owner::claim(f.paths.clone()).unwrap().is_some());
 }
 
+// Assign contents in the fixture directory's iteration order. UUID names
+// don't encode the payload, unlike the current content-keyed records.
+fn queue_in_replay_order(pending: &Path, records: &[&Registration]) -> Vec<PathBuf> {
+    fs::create_dir(pending).unwrap();
+    for _ in records {
+        private_json(
+            &pending.join(format!("{}.json", uuid::Uuid::new_v4())),
+            &false,
+        );
+    }
+    let files: Vec<_> = fs::read_dir(pending)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), records.len());
+    for (path, record) in files.iter().zip(records) {
+        private_json(path, record);
+    }
+    files
+}
+
 #[tokio::test]
 async fn queued_only_startup_skips_invalid_endpoints_and_session_environment() {
     let mut f = Fixture::new().await;
@@ -1491,24 +1716,10 @@ async fn queued_only_startup_skips_invalid_endpoints_and_session_environment() {
         .insert("HERDR_CONFIG_PATH".into(), "invalid\0config".into());
     let pending = f.paths.runtime.join("pending");
     let directory = f.prepare(None).await;
-    // Use UUID records to put all invalid requests ahead of the valid one
-    // in directory order without invalidating a published content key.
-    fs::create_dir(&pending).unwrap();
-    let records = [&invalid, &bad_desktop, &bad_bus, &bad_env, &good];
-    for _ in records {
-        private_json(
-            &pending.join(format!("{}.json", uuid::Uuid::new_v4())),
-            &false,
-        );
-    }
-    let files: Vec<_> = fs::read_dir(&pending)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert_eq!(files.len(), records.len());
-    for (path, record) in files.iter().zip(records) {
-        private_json(path, record);
-    }
+    let files = queue_in_replay_order(
+        &pending,
+        &[&invalid, &bad_desktop, &bad_bus, &bad_env, &good],
+    );
     fs::write(parent, b"not a directory").unwrap();
     f.publish("new-commit");
     f.finished(false).await;

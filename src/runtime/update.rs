@@ -546,7 +546,7 @@ pub async fn queue_if_pending(
     Ok(activation_guard(paths, registration).await?.is_none())
 }
 
-async fn register(paths: &Paths, registration: Registration) -> anyhow::Result<()> {
+async fn register(paths: &Paths, registration: Registration) -> anyhow::Result<String> {
     let reply = ipc::query(
         &paths.endpoint,
         Operation::RegisterAndRefresh { registration },
@@ -557,7 +557,10 @@ async fn register(paths: &Paths, registration: Registration) -> anyhow::Result<(
         reply.error.is_none() && reply.status["available"] == true,
         "queued activation was rejected"
     );
-    Ok(())
+    Ok(reply.status["monitor"]["instance_id"]
+        .as_str()
+        .context("missing activation owner")?
+        .to_owned())
 }
 
 struct ActivationDrain<'a> {
@@ -568,17 +571,31 @@ struct ActivationDrain<'a> {
     // Temporary and disk arrivals share a probe order for this drain only.
     // A socket here is not a registration accepted by the retiring owner.
     admission_peers: BTreeMap<String, Vec<String>>,
+    // A new owner's first live requests can also be on disk. Only the
+    // same instance's successful replies count, never inherited state.
+    startup_acks: Vec<(String, Registration)>,
 }
 
 impl ActivationDrain<'_> {
+    fn remember_startup(&mut self, instance: String, registration: Registration) {
+        // Only an initially empty owner requires a live session query at
+        // replay. Don't add a query or reuse replies across disabled admission.
+        if matches!(self.launch, Launch::Selected { .. })
+            && self.boot.registrations.is_empty()
+            && self.boot.legacy_endpoints.is_empty()
+        {
+            self.startup_acks.push((instance, registration));
+        }
+    }
+
     // Apply the same admission rule to temporary IPC and disk records, even
     // after an earlier hook started the monitor. An inactive foreign desktop
     // must not leave the new owner's session in conflict.
-    async fn deliver(&mut self, registration: Registration) -> anyhow::Result<bool> {
+    async fn deliver(&mut self, registration: Registration) -> anyhow::Result<Option<String>> {
         if let Launch::Disabled { publisher, .. } = self.launch {
             let key = registration.root_key();
             if key == publisher.key || registration.plugin_root == publisher.directory {
-                return Ok(false);
+                return Ok(None);
             }
             let peers = self.admission_peers.entry(key).or_insert_with_key(|key| {
                 self.boot
@@ -597,7 +614,7 @@ impl ActivationDrain<'_> {
             let ordered = peers.iter().map(|endpoint| (None, endpoint)).collect();
             let Some((root, _)) = enabled_installation(ordered, Duration::from_secs(1)).await?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             anyhow::ensure!(
                 root == registration.plugin_root,
@@ -608,7 +625,7 @@ impl ActivationDrain<'_> {
             // authorizes a restart for this independently verified hook.
             if self.running {
                 match register(&self.boot.paths, registration.clone()).await {
-                    Ok(()) => return Ok(true),
+                    Ok(instance) => return Ok(Some(instance)),
                     Err(error) if Owner::claim(self.boot.paths.clone())?.is_none() => {
                         return Err(error);
                     }
@@ -620,8 +637,7 @@ impl ActivationDrain<'_> {
             self.start(&registration).await?;
             self.running = true;
         }
-        register(&self.boot.paths, registration).await?;
-        Ok(true)
+        register(&self.boot.paths, registration).await.map(Some)
     }
 
     async fn start(&mut self, registration: &Registration) -> anyhow::Result<()> {
@@ -657,6 +673,23 @@ impl ActivationDrain<'_> {
         self.boot.session = DesktopSession::from(registration);
         spawn_monitor(image, self.boot, self.directory).await
     }
+}
+
+// The queue lock predates the live requests, so a newer hook cannot be
+// covered by them. Confirm the same instance and actual socket identity:
+// resolving a temporary request through a symlink can change its endpoint.
+fn confirmed_startup(
+    replies: &[(String, Registration)],
+    instance: &str,
+    current: &[Registration],
+) -> anyhow::Result<BTreeSet<Vec<u8>>> {
+    let mut accepted = BTreeSet::new();
+    for (owner, registration) in replies {
+        if owner == instance && current.contains(registration) {
+            accepted.insert(serde_json::to_vec(registration)?);
+        }
+    }
+    Ok(accepted)
 }
 
 // Called under queue.lock. A crash can leave NamedTempFile entries behind;
@@ -698,6 +731,8 @@ async fn replay_queued(
     // A previous writer could publish several UUID records for one request.
     // Share only successful replies within this drain, never across retries.
     let mut acknowledged = BTreeSet::new();
+    let mut startup = BTreeSet::new();
+    let mut replay_owner = None;
     // A stale disk request is not proof of another active desktop. Use
     // the established owner's session for the whole batch. An empty owner
     // still decides its first registration (including the bus check) live.
@@ -711,7 +746,13 @@ async fn replay_queued(
         let reply = ipc::query(&paths.endpoint, Operation::GetStatus { details: true })
             .await
             .map_err(|e| anyhow::anyhow!("cannot verify replay owner: {}", e.code))?;
+        replay_owner = reply.status["monitor"]["instance_id"]
+            .as_str()
+            .map(str::to_owned);
         let info = runtime_info(reply, paths)?;
+        if let (Some(d), Some(instance)) = (&drain, &replay_owner) {
+            startup = confirmed_startup(&d.startup_acks, instance, &info.registrations)?;
+        }
         (!info.registrations.is_empty() || !info.legacy_endpoints.is_empty())
             .then_some(info.session)
     };
@@ -743,12 +784,25 @@ async fn replay_queued(
                 return Ok(()); // Leave the record for its own desktop.
             }
             let accepted_session = DesktopSession::from(&registration);
-            if let Some(drain) = &mut drain {
-                if !drain.deliver(registration).await? {
-                    return Ok(()); // No live ACK. Keep the record.
+            // Match the entire normalized request, including its environment
+            // and bus. An endpoint alone is not a registration identity.
+            if startup.is_empty() || !startup.contains(&serde_json::to_vec(&registration)?) {
+                let delivery = match &mut drain {
+                    Some(drain) => drain.deliver(registration).await,
+                    None => register(paths, registration).await.map(Some),
+                };
+                match delivery {
+                    Ok(None) => return Ok(()), // Not admitted. Keep the record.
+                    Ok(Some(id)) if replay_owner.as_ref() == Some(&id) => (),
+                    other => {
+                        // The queue lock serializes writers, not monitor lifetime.
+                        // Neither a different instance nor a failed delivery
+                        // can vouch for the previous instance's acceptances.
+                        startup.clear();
+                        acknowledged.clear();
+                        replay_owner = other?;
+                    }
                 }
-            } else {
-                register(paths, registration).await?;
             }
             replay_session = Some(accepted_session);
             acknowledged.insert(key);
@@ -1481,15 +1535,19 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
                         directory,
                         running: matches!(state, Activation::Running),
                         admission_peers: BTreeMap::new(),
+                        startup_acks: Vec::new(),
                     };
                     // Process temporary requests first: on a first install
                     // one of them may already have selected the desktop.
                     for request in requests.drain(..) {
                         match session.deliver(request.clone()).await {
-                            Ok(true) => continue,
+                            Ok(Some(instance)) => {
+                                session.remember_startup(instance, request);
+                                continue;
+                            }
                             Err(error) if error.is::<UnresolvedChild>() => return Err(error),
                             Err(error) => activation = activation.and(Err(error)),
-                            Ok(false) => (),
+                            Ok(None) => (),
                         }
                         // The temporary listener has no live ACK. Persist what
                         // we couldn't deliver, but don't strand other hooks if
@@ -1502,7 +1560,10 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
                     // Installer discovery only runs with a selected image and
                     // a verified owner. A rejection is not a pending hook.
                     for registration in discovered.drain(..) {
-                        activation = activation.and(register(&plan.paths, registration).await);
+                        match register(&plan.paths, registration.clone()).await {
+                            Ok(instance) => session.remember_startup(instance, registration),
+                            Err(error) => activation = activation.and(Err(error)),
+                        }
                     }
                     drain = Some(session);
                 }
@@ -1649,14 +1710,25 @@ async fn switch(
     if let Some(info) = current {
         existing_session = true;
         plan.paths = info.paths.clone();
-        let candidate = super::cache::stage(&plan.candidate.path, &plan.paths.state)?;
-        anyhow::ensure!(
-            candidate.digest == plan.candidate.digest,
-            "replacement cache identity changed"
-        );
-        plan.candidate = candidate;
+        // Preparation and the resident monitor already staged and verified
+        // the candidate. Only a different owner cache needs another copy.
+        let bin = plan.paths.state.join("bin");
+        let cache_dir = bin.join(&plan.candidate.digest);
+        if plan.candidate.path == cache_dir.join(super::cache::FILENAME) {
+            crate::local::private_dir(&plan.paths.state)?;
+            crate::local::private_dir(&bin)?;
+            crate::local::private_dir(&cache_dir)?;
+            verify_image(&plan.candidate)?;
+        } else {
+            let candidate = super::cache::stage(&plan.candidate.path, &plan.paths.state)?;
+            anyhow::ensure!(
+                candidate.digest == plan.candidate.digest,
+                "replacement cache identity changed"
+            );
+            plan.candidate = candidate;
+        }
         same_code = info.digest == plan.candidate.digest;
-        if info.executable.starts_with(plan.paths.state.join("bin")) {
+        if info.executable.starts_with(&bin) {
             cached = Some(Binary {
                 path: info.executable.clone(),
                 digest: info.digest.clone(),

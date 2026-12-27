@@ -43,6 +43,35 @@ fn resume_validates_unregistered_publications_without_opening_them() {
     assert!(!root.exists());
 }
 
+#[test]
+fn startup_acceptance_is_specific_to_the_instance_and_its_actual_endpoint() {
+    let dir = crate::fixtures::tempdir();
+    let registration = Registration {
+        endpoint: dir.path().join("original").display().to_string(),
+        herdr_bin: std::env::current_exe().unwrap(),
+        plugin_root: dir.path().into(),
+        env: Default::default(),
+        desktop: "test".into(),
+        bus: None,
+    };
+    let mut other = registration.clone();
+    other.endpoint = dir.path().join("other").display().to_string();
+    let acks = [("first".into(), registration.clone())];
+    let current = std::slice::from_ref(&registration);
+    assert!(
+        confirmed_startup(&acks, "second", current)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        confirmed_startup(&acks, "first", &[other])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(confirmed_startup(&[], "first", current).unwrap().is_empty());
+    assert_eq!(confirmed_startup(&acks, "first", current).unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn unfinished_queue_files_do_not_count_as_committed_activations() {
     let dir = crate::fixtures::tempdir();
