@@ -131,7 +131,10 @@ async fn discovery_retries_malformed_replies_but_stops_on_a_valid_empty_list() {
         };
         let client = async {
             let answer = protocol::installation(&peers).await;
-            assert_eq!(answer, Ok(expected));
+            assert_eq!(
+                answer.map(|entry| entry.map(|i| (i.path, i.enabled))),
+                Ok(expected)
+            );
         };
         tokio::time::timeout(std::time::Duration::from_secs(4), async {
             tokio::join!(client, server)

@@ -79,7 +79,11 @@ A linked directory is the installation, not a temporary input that Herdr copies 
 
 ### Update a linked bundle
 
-Extract the replacement bundle into a persistent directory and link that directory with `--enabled`, as above. The resident monitor detects a changed registered directory or executable automatically, preserving settings and Pause. Do not overwrite a running Windows popup's executable in place; close that popup first, or use a new directory.
+Extract the replacement bundle into a persistent directory and link that directory with `--enabled`, as above.
+The resident monitor detects a changed registered directory or executable and switches automatically between compatible builds, preserving settings and Pause.
+For an earlier alpha, check [update compatibility](troubleshooting.md#automatic-update) before relinking.
+
+Do not overwrite a running Windows popup's executable in place; close that popup first, or use a new directory.
 
 For a linked source checkout, follow [the rebuild instructions](development.md#change-and-rebuild-a-linked-checkout) instead. Common process-switch behavior and its brief protection gap are described in [How it works](behavior.md#automatic-updates).
 

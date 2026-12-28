@@ -51,11 +51,20 @@ Edit source, then rebuild the artifact referenced by the manifest:
 cargo build --release --locked --target-dir target
 ```
 
-`cargo build` without `--release` updates the debug artifact, not the installed plugin executable. The monitor independently checks the linked release executable and detects changed contents, even if you keep the same package version. The process switches automatically, preserving registered sessions, settings and Pause, then obtains fresh observations. No disable/enable cycle is required. The popup can close during the switch.
+`cargo build` without `--release` updates the debug artifact, not the installed plugin executable.
+The monitor checks enabled linked checkouts for changed contents, even if you keep the same package version.
+Compatible builds switch automatically, preserve registered sessions, settings and Pause, then obtain fresh observations.
+The popup can close during the switch.
+
+Before rebuilding over an earlier alpha, check [update compatibility](troubleshooting.md#automatic-update).
+An incompatible monitor can keep running while the new popup reports it unavailable.
 
 On Windows, close the current plugin popup before rebuilding its installed `.exe` in place. The long-lived monitor runs from a private cached copy, but the popup still executes from the checkout. GitHub installation builds in a separate directory and handles its clients automatically; an in-place developer build is different.
 
-An unchanged executable does not trigger a restart. A failing replacement is not endlessly retried automatically; correct the code and produce a new artifact, or retry the normal Herdr installation/link operation. Read [automatic-update behavior](behavior.md#automatic-updates) and [update troubleshooting](troubleshooting.md#automatic-update) for recovery semantics.
+Rebuilding identical contents does not restart the cached monitor.
+If it rejects a replacement, relinking the same executable does not clear that rejection.
+Correct the problem and produce a changed executable.
+See [automatic-update behavior](behavior.md#automatic-updates) and [update troubleshooting](troubleshooting.md#automatic-update).
 
 ## Run checks safely
 

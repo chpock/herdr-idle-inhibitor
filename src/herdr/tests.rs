@@ -84,8 +84,24 @@ fn monitoring_requires_registry_fields_but_not_publication_metadata() {
         .unwrap()
     };
     let plugin = json!({"plugin_id":"herdr-idle-inhibitor","plugin_root":"/root",
-        "enabled":true,"source":{"resolved_commit":{"new_format":true}}});
+        "enabled":true,"source":{"resolved_commit":{"new_format":true},"installed_unix_ms":"unknown"}});
     assert!(parse_plugins(&frame(plugin.clone()), "p").unwrap()[0].enabled);
+    for (source, managed) in [
+        (json!({"kind": "github", "extra": true}), true),
+        (json!({"resolved_commit": "abc", "extra": true}), true),
+        (json!(null), false),
+        (json!("not an object"), false),
+        (json!(["abc"]), false),
+        (json!({"kind": 1, "resolved_commit": false}), false),
+        (json!({"resolved_commit": ""}), false),
+    ] {
+        let mut record = plugin.clone();
+        record["source"] = source;
+        assert_eq!(
+            parse_plugins(&frame(record), "p").unwrap()[0].managed,
+            managed
+        );
+    }
     for key in ["plugin_id", "enabled", "plugin_root"] {
         let mut bad = plugin.clone();
         bad.as_object_mut().unwrap().remove(key);
@@ -170,6 +186,10 @@ async fn direct_publication_checks_id_and_error_without_requiring_a_result_tag()
     relative["plugin_root"] = json!("relative");
     let mut positional_source = plugin.clone();
     positional_source["source"] = json!(["abc"]);
+    let mut invalid_stamp = plugin.clone();
+    invalid_stamp["source"]["installed_unix_ms"] = json!(-1);
+    let mut github_without_revision = plugin.clone();
+    github_without_revision["source"] = json!({"kind":"github", "installed_unix_ms":42});
     for (mut reply, valid) in [
         (
             json!({"result":{"plugins":[{"plugin_id":"other","enabled":true,"plugin_root":root},plugin]}}),
@@ -183,6 +203,11 @@ async fn direct_publication_checks_id_and_error_without_requiring_a_result_tag()
             false,
         ),
         (json!({"result":{"plugins":[positional_source]}}), false),
+        (json!({"result":{"plugins":[invalid_stamp]}}), false),
+        (
+            json!({"result":{"plugins":[github_without_revision]}}),
+            false,
+        ),
         (json!({"result":{"plugins":[relative]}}), false),
     ] {
         let client = endpoint_plugin(&endpoint);

@@ -18,37 +18,36 @@ There is no public `watch`, outbound command hook, HTTP endpoint, or remote addr
 
 ## Finding the executable
 
-Herdr's action command launches asynchronously and does **not** return the plugin's JSON stdout or exit code. For a machine-readable result, call the executable directly. It can run outside Herdr without a plugin invocation environment, and can be added to your own PATH if desired.
+Herdr's action command launches asynchronously and does **not** return the plugin's JSON stdout or exit code.
+Call the executable directly. It does not require a plugin invocation environment.
 
-### GitHub installation on Linux/macOS
-
-With Herdr's default configuration directory:
-
-```sh
-"$HOME/.config/herdr/plugins/github/herdr-idle-inhibitor-47c45c649c56/target/release/herdr-idle-inhibitor" status --json
-```
-
-If `XDG_CONFIG_HOME` is set for Herdr, replace `$HOME/.config` with that directory. The installation suffix comes from the plugin ID and stays the same on updates; it is not a version or commit identifier.
-
-### GitHub installation on Windows
-
-With Herdr's default configuration directory, use PowerShell:
-
-```powershell
-& "$env:APPDATA\herdr\plugins\github\herdr-idle-inhibitor-47c45c649c56\target\release\herdr-idle-inhibitor.exe" status --json
-```
-
-If `XDG_CONFIG_HOME` is set for Herdr, it takes precedence over `APPDATA`; use that directory instead.
-
-### Linked bundles, checkouts and custom locations
-
-Find the registered installation:
+For GitHub installations, linked bundles and source checkouts, find the registered directory with:
 
 ```sh
 herdr plugin list --plugin herdr-idle-inhibitor --json
 ```
 
-Read `plugin_root` from `result.plugins`. The executable is `target/release/herdr-idle-inhibitor` beneath that directory (`herdr-idle-inhibitor.exe` on Windows). A linked installation uses the directory you supplied, not the GitHub installation directory. `herdr plugin config-dir` reports a separate settings directory, not the executable location.
+Read `plugin_root` from the matching entry in `result.plugins`.
+Use the same Herdr configuration as the installation. `herdr plugin config-dir` reports a separate settings directory.
+Look up the path again after an update: Herdr can register a different directory even when the version number stays the same.
+
+### Linux and macOS
+
+Replace the example directory with the value of `plugin_root`:
+
+```sh
+plugin_root='/path/to/installation'
+"$plugin_root/target/release/herdr-idle-inhibitor" status --json
+```
+
+### Windows
+
+In PowerShell, use the Windows path from `plugin_root`:
+
+```powershell
+$pluginRoot = 'C:\path\to\installation'
+& "$pluginRoot\target\release\herdr-idle-inhibitor.exe" status --json
+```
 
 Exit **3** (`monitor_unavailable`) confirms that no monitor answered. Use it when checking that a disabled monitor has stopped, but never treat it as proof that no agents are working or that all OS sleep requests are gone. Full [exit-code semantics](#exit-codes-and-compatibility) are below.
 

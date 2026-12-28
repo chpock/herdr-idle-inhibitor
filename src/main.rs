@@ -95,7 +95,7 @@ async fn main() -> ExitCode {
         }
         Commands::PrepareUpdate => herdr_idle_inhibitor::runtime::update::prepare().await,
         Commands::UpgradeWorker { plan } => {
-            herdr_idle_inhibitor::runtime::update::worker(&plan).await
+            return herdr_idle_inhibitor::runtime::update::worker_command(&plan).await;
         }
         Commands::Resume { handoff } => {
             match herdr_idle_inhibitor::runtime::update::read_handoff(&handoff) {

@@ -90,13 +90,18 @@ Herdr acknowledges launching an action, not successful monitor startup or sleep 
 
 ## Update
 
-Run the install command again:
+If a monitor from an earlier alpha is running, check [update compatibility](docs/troubleshooting.md#automatic-update) first.
+For a compatible update, run the install command again:
 
 ```sh
 herdr plugin install chpock/herdr-idle-inhibitor
 ```
 
-The background monitor switches to the updated code automatically, preserving settings, sessions and Pause. No manual restart, Pause or disable/enable cycle is needed. An identical executable does not cause a restart; changing code is detected even if its version number stays the same.
+For an enabled installation, the monitor switches automatically and keeps its sessions, settings and Pause.
+It compares executable contents, not version numbers. A monitor running from its normal cached copy stays running if the contents match.
+
+Updating a disabled installation changes its files but does not switch the shared monitor to that version.
+See [what happens after re-enabling](docs/behavior.md#installation-and-process-switch).
 
 Sleep protection can briefly be absent while the old process hands over to the new one. A Windows popup may close during replacement; reopen it with the usual popup command. If installation fails, inspect [update troubleshooting](docs/troubleshooting.md#automatic-update) and retry after fixing the reported error. The plugin does not undo Herdr's file installation.
 

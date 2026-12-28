@@ -407,7 +407,8 @@ async fn startup_retry_reuses_peer_order_and_preserves_the_ordinary_poll() {
         reply(
             second_request,
             json!({"result":{"type":"plugin_list","plugins":[{
-                "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":moved
+                "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":moved,
+                "source":{"resolved_commit":"abc","extra":true}
             }]}}),
         )
         .await;
@@ -416,12 +417,129 @@ async fn startup_retry_reuses_peer_order_and_preserves_the_ordinary_poll() {
         }
         assert_eq!(c.eligibility(start + 1210), (true, true));
         assert_eq!(c.roots[&key].registration.plugin_root, moved);
+        assert!(!c.roots[&key].relinked);
         assert_eq!(c.roots[&key].last_check, Some(start + 200));
         assert_eq!(c.counters.discovery_attempts, 1);
         poll_roots(&mut c, 5099, &tx);
         assert!(!c.roots[&key].busy);
         poll_roots(&mut c, 5100, &tx);
         assert_eq!(c.counters.discovery_attempts, 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_path_change_only_forces_a_local_relink() {
+    for managed in [false, true] {
+        let dir = fixtures::tempdir();
+        let (mut c, key, listener) = startup(dir.path());
+        let start = c.started;
+        let (tx, mut rx) = mpsc::channel(8);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            poll_roots(&mut c, 100, &tx);
+            let moved = dir.path().join("moved");
+            let mut plugin =
+                json!({"plugin_id":"herdr-idle-inhibitor", "enabled":true,"plugin_root":moved});
+            if managed {
+                plugin["source"] = json!({"kind":"github","extra":true});
+            }
+            reply(
+                receive(&listener, "plugin.list").await,
+                json!({"result":{"type":"plugin_list","plugins":[plugin]}}),
+            )
+            .await;
+            while c.roots[&key].busy {
+                c.result(rx.recv().await.unwrap(), start + 200);
+            }
+            assert_eq!(c.roots[&key].registration.plugin_root, moved);
+            assert_eq!(c.roots[&key].relinked, !managed);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_moved_disabled_installation_never_inherits_the_previous_paths_enablement() {
+    let dir = fixtures::tempdir();
+    let (mut c, key, listener) = startup(dir.path());
+    let (tx, mut rx) = mpsc::channel(8);
+    let moved = dir.path().join("new");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        for (elapsed, path, enabled) in [(100, dir.path(), true), (5100, moved.as_path(), false)] {
+            poll_roots(&mut c, elapsed, &tx);
+            reply(
+                receive(&listener, "plugin.list").await,
+                json!({"result":{"type":"plugin_list","plugins":[{
+                    "plugin_id":"herdr-idle-inhibitor", "enabled":enabled, "plugin_root":path
+                }]}}),
+            )
+            .await;
+            // A control request may be handled between any two results.
+            while c.roots[&key].busy {
+                c.result(rx.recv().await.unwrap(), c.started + elapsed + 1);
+                assert!(!c.scan_eligible(&key, &moved));
+            }
+            assert_eq!(c.scan_eligible(&key, path), enabled);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn switching_source_at_the_same_path_withdraws_a_staged_linked_build() {
+    use super::membership::scan_update;
+    use crate::runtime::cache;
+    let dir = fixtures::tempdir();
+    let (mut c, key, listener) = startup(dir.path());
+    let start = c.started;
+    let source = cache::installed(dir.path());
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"different bytes").unwrap();
+    c.source_tracker = Some(SourceTracker::new(c.executable_digest.clone(), source));
+    c.executable = dir.path().join("missing-helper");
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut staged = None;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        for (elapsed, managed) in [(100, false), (5100, true), (10100, false)] {
+            // These are ordinary ticks, not an execution gap before the third poll.
+            c.last_tick = start + elapsed;
+            poll_roots(&mut c, elapsed, &tx);
+            let metadata = managed.then(|| json!({"kind":"github"}));
+            reply(
+                receive(&listener, "plugin.list").await,
+                json!({"result":{"type":"plugin_list","plugins":[{
+                    "plugin_id":"herdr-idle-inhibitor", "enabled":true,
+                    "plugin_root":dir.path(), "source":metadata
+                }]}}),
+            )
+            .await;
+            let now = start + elapsed + 50;
+            while c.roots[&key].busy {
+                c.result(rx.recv().await.unwrap(), now);
+            }
+            assert_eq!(c.counters.old_results_ignored, 0);
+            if let Some(earlier) = staged.take() {
+                c.result(earlier, now);
+                assert!(
+                    !c.paths.state.join("updates").exists(),
+                    "launched a stale helper"
+                );
+            }
+            let scan = scan_update(&mut c, now).await;
+            let ResultEvent::Update { candidate, tracker } = &scan else {
+                unreachable!()
+            };
+            assert_eq!(candidate.is_some(), !managed);
+            if managed {
+                assert_eq!(tracker.fingerprints_read(), 1, "re-read a GitHub build");
+                c.result(scan, now);
+            } else {
+                staged = Some(scan);
+            }
+        }
     })
     .await
     .unwrap();
@@ -452,7 +570,7 @@ async fn a_retry_finding_a_deferred_relink_preserves_the_regular_verification() 
             c.result(rx.recv().await.unwrap(), start + 1210);
             assert_eq!(c.eligibility(start + 1210), (enabled, enabled));
             assert_eq!(c.roots[&key].registration.plugin_root, moved);
-            assert!(!c.roots[&key].eligible_for_update());
+            assert!(!c.roots[&key].eligible_for_update(&c.deferred_updates));
             poll_roots(&mut c, 1300, &tx);
             assert_eq!(c.counters.discovery_attempts, 1, "enabled={enabled}");
             if !enabled {
@@ -463,7 +581,7 @@ async fn a_retry_finding_a_deferred_relink_preserves_the_regular_verification() 
             assert_eq!(c.counters.discovery_attempts, 2);
             reply(receive(&listener, "plugin.list").await, response(true)).await;
             c.result(rx.recv().await.unwrap(), start + 5110);
-            assert!(c.roots[&key].eligible_for_update());
+            assert!(c.roots[&key].eligible_for_update(&c.deferred_updates));
         })
         .await
         .unwrap();

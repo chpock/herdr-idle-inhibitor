@@ -137,6 +137,133 @@ async fn pending_switch_is_superseded_by_a_successful_image_change() {
     pending_switch(InterveningUpdate::Replace).await;
 }
 
+#[tokio::test]
+async fn delayed_discovery_of_a_moved_checkout_cannot_undo_a_successful_switch() {
+    use std::io::Write;
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let mut peer = f.extra_registration("moved", f._dir.path().join("original"));
+    let previous = peer.plugin_root.clone();
+    let checkout = f._dir.path().join("published");
+    let source = cache::installed(&checkout);
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::copy(&f.old.path, &source).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&source)
+        .unwrap()
+        .write_all(b"peer")
+        .unwrap();
+    let digest = cache::fingerprint(&source).unwrap();
+    let registry = PathBuf::from(format!("{}.plugins", peer.env["HERDR_CONFIG_PATH"]));
+    let row = |path: &Path, enabled| serde_json::json!({"plugin_id":"herdr-idle-inhibitor", "enabled":enabled, "plugin_root":path,"source":{"resolved_commit":"moved"}});
+    let live = Arc::new(std::sync::Mutex::new(row(&previous, false)));
+    let reply = live.clone();
+    f.servers.push(spawn_peer(
+        &peer.endpoint,
+        move || reply.lock().unwrap().clone(),
+        Arc::default(),
+    ));
+    let accepted = ipc::query(
+        &f.paths.endpoint,
+        Operation::RegisterAndRefresh {
+            registration: peer.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(accepted.error.is_none());
+    f.observed(2).await;
+
+    // The installer sees the new directory before this server's next successful poll.
+    let mut publication = f.plan(5000);
+    publication.base = peer.clone();
+    publication.source_root = Some(checkout.clone());
+    publication.candidate = cache::stage(&source, &f.paths.state).unwrap();
+    publication.publication = Publication {
+        plugin_root: previous.clone(),
+        executable: cache::installed(&previous),
+        digest: digest.clone(),
+        expected_commit: Some("moved".into()),
+    };
+    private_json(
+        &registry,
+        &serde_json::json!({"result":{"plugins":[row(&checkout, false)]}}),
+    );
+    f.worker(&publication);
+    f.finished(true).await;
+    let before = f.observed(2).await.details.unwrap().runtime.unwrap();
+    assert_eq!(before.deferred_updates.get(&checkout), Some(&digest));
+    f.prepare(None).await;
+    f.publish("new-commit");
+    f.finished(true).await;
+    let switched = f.observed(2).await.details.unwrap().runtime.unwrap();
+    assert_eq!(switched.digest, f.candidate.digest);
+    assert!(switched.deferred_updates.is_empty());
+
+    // Enabling the moved installation is the first time the new monitor can
+    // learn its published path. It must not treat it as a fresh developer relink.
+    peer.plugin_root = checkout.clone();
+    let enabled = row(&checkout, true);
+    private_json(
+        &registry,
+        &serde_json::json!({"result":{"plugins":[enabled]}}),
+    );
+    *live.lock().unwrap() = enabled;
+    let endpoint = &f.paths.endpoint;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let info = ipc::query(endpoint, Operation::GetStatus { details: true })
+                .await
+                .unwrap()
+                .details
+                .unwrap()
+                .runtime
+                .unwrap();
+            if info.registrations.contains(&peer) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("moved checkout was not observed");
+    let marker = ipc::query(
+        endpoint,
+        Operation::DeferUpdate {
+            plugin_root: f.root.clone(),
+            digest: f.candidate.digest.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(marker.error.is_none());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            assert!(
+                !f.paths.state.join("updates").exists(),
+                "superseded publication started another worker"
+            );
+            let info = ipc::query(endpoint, Operation::GetStatus { details: true })
+                .await
+                .unwrap()
+                .details
+                .unwrap()
+                .runtime
+                .unwrap();
+            assert_eq!(info.digest, f.candidate.digest);
+            if info.deferred_updates.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("resident scan did not complete");
+    assert!(!f.paths.state.join("updates").exists());
+    f.verify_owner(2, false, &config).await;
+}
+
 fn deferred_peer(f: &mut Fixture) -> (Registration, Arc<AtomicUsize>, PathBuf, String) {
     use std::io::Write;
     let (a, calls) = f.independent();
@@ -324,22 +451,19 @@ async fn a_deferred_worker_waiting_for_the_gate_cannot_undo_a_newer_switch() {
     .await
     .unwrap();
     assert!(accepted.error.is_none());
-    let info = f.observed(2).await.details.unwrap().runtime.unwrap();
+    let before = f.observed(2).await;
+    let info = before.details.unwrap().runtime.unwrap();
     assert_eq!(
         info.deferred_updates.get(&a.plugin_root),
         Some(&image.digest)
     );
     let mut pending = f.plan(5000);
-    pending.prepare = false;
-    pending.handoff = Some(Handoff {
-        paths: info.paths,
-        session: info.session,
-        registrations: info.registrations,
-        legacy_endpoints: info.legacy_endpoints,
-        effective_pause: info.effective_pause,
-        source: Some(info.source),
-        rejected_updates: info.rejected_updates,
-        deferred_updates: info.deferred_updates,
+    pending.scan = Some(update::Scan {
+        instance_id: before.status["monitor"]["instance_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+        deferred: info.deferred_updates.get(&a.plugin_root).cloned(),
     });
     pending.base = a.clone();
     pending.publication = Publication {
@@ -360,9 +484,48 @@ async fn a_deferred_worker_waiting_for_the_gate_cannot_undo_a_newer_switch() {
 }
 
 #[tokio::test]
-async fn a_superseded_resident_ticket_cannot_reject_its_image_for_a_queue_error() {
+async fn an_ordinary_scan_cannot_replace_a_new_owner_after_waiting_for_installation() {
     let mut f = Fixture::new().await;
     let config = fs::read(&f.paths.config).unwrap();
+    let (a, _, source, _) = deferred_peer(&mut f);
+    let before = f.observed(1).await;
+    let info = before.details.unwrap().runtime.unwrap();
+    assert!(info.deferred_updates.is_empty());
+    let mut pending = f.plan(5000);
+    pending.scan = Some(update::Scan {
+        instance_id: before.status["monitor"]["instance_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+        deferred: None,
+    });
+    pending.candidate = cache::stage(&source, &f.paths.state).unwrap();
+    pending.publication = Publication {
+        executable: source,
+        digest: pending.candidate.digest.clone(),
+        plugin_root: a.plugin_root.clone(),
+        expected_commit: None,
+    };
+    pending.base = a.clone();
+    let response = ipc::query(
+        &f.paths.endpoint,
+        Operation::RegisterAndRefresh { registration: a },
+    )
+    .await
+    .unwrap();
+    assert!(response.error.is_none());
+    f.observed(2).await;
+    f.prepare(None).await;
+    let late = f.worker(&pending);
+    f.publish("new-commit");
+    assert!(f.wait_for_exit(1).await.success());
+    f.finished(true).await;
+    assert!(late.join("complete.json").exists());
+    let current = f.verify_owner(2, false, &config).await;
+    assert_eq!(current.source, cache::installed(&f.root));
+}
+
+async fn waiting_resident_update(f: &mut Fixture) -> (fs::File, PathBuf) {
     let (other, _) = f.independent();
     let accepted = ipc::query(
         &f.paths.endpoint,
@@ -382,7 +545,7 @@ async fn a_superseded_resident_ticket_cannot_reject_its_image_for_a_queue_error(
         .await
         .unwrap()
         .unwrap();
-    f.publish("ordinary");
+    f.replace_file();
     let updates = f.paths.state.join("updates");
     status(&mut f._dir, &f.paths.endpoint, |_| {
         fs::read_dir(&updates)
@@ -397,7 +560,196 @@ async fn a_superseded_resident_ticket_cannot_reject_its_image_for_a_queue_error(
         .path();
     let plan: Plan = serde_json::from_slice(&fs::read(job.join("plan.json")).unwrap()).unwrap();
     assert_eq!(plan.candidate.digest, f.candidate.digest);
-    assert!(!plan.prepare);
+    assert!(plan.scan.is_some());
+    (gate, job)
+}
+
+#[tokio::test]
+async fn a_late_registry_reply_cannot_reverse_a_move_seen_by_the_monitor() {
+    let mut f = Fixture::linked(true).await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let (gate, job) = waiting_resident_update(&mut f).await;
+    let before = f.observed(2).await;
+    let server = f.servers.remove(0);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    if Path::new(&f.registration.endpoint).exists() {
+        fs::remove_file(&f.registration.endpoint).unwrap();
+    }
+    // The server already reports a new directory. Both CLI reads still
+    // see the old, enabled row and the old path remains executable.
+    let moved = f._dir.path().join("moved");
+    let row = serde_json::json!({"plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":moved});
+    f.servers.push(spawn_peer(
+        &f.registration.endpoint,
+        move || row.clone(),
+        f.snapshots.clone(),
+    ));
+    wait_for_directory(&mut f, &moved).await;
+    gate.unlock().unwrap();
+    marker(&mut f._dir, &job.join("complete.json")).await;
+    let after = f.observed(2).await;
+    assert_eq!(
+        after.status["monitor"]["instance_id"],
+        before.status["monitor"]["instance_id"]
+    );
+    f.verify_owner(2, true, &config).await;
+}
+
+#[tokio::test]
+async fn a_queued_linked_scan_cannot_activate_a_github_installation() {
+    let mut f = Fixture::linked(true).await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let (gate, job) = waiting_resident_update(&mut f).await;
+    let initial = f.observed(2).await;
+    // The server hasn't learned of the new GitHub source yet, but the
+    // installer's registry now describes it at the very same path.
+    f.publish_registry("managed");
+    gate.unlock().unwrap();
+    marker(&mut f._dir, &job.join("complete.json")).await;
+    let after = f.observed(2).await;
+    assert_eq!(
+        after.status["monitor"]["instance_id"],
+        initial.status["monitor"]["instance_id"]
+    );
+    f.verify_owner(2, true, &config).await;
+}
+
+#[tokio::test]
+async fn a_retrying_linked_scan_cannot_starve_an_independent_publication() {
+    use std::io::Write;
+    let mut f = Fixture::linked(true).await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let (gate, job) = waiting_resident_update(&mut f).await;
+    let initial = f.observed(2).await;
+    let peer = initial
+        .details
+        .unwrap()
+        .runtime
+        .unwrap()
+        .registrations
+        .into_iter()
+        .find(|r| r.plugin_root != f.root)
+        .unwrap();
+    assert!(f.registration.root_key() < peer.root_key());
+    let registry = format!("{}.plugins", f.registration.env["HERDR_CONFIG_PATH"]);
+    private_json(
+        Path::new(&registry),
+        &serde_json::json!({"result":{"plugins":[]}}),
+    );
+    let source = cache::installed(&peer.plugin_root);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&source)
+        .unwrap()
+        .write_all(b"peer")
+        .unwrap();
+    f.candidate = cache::stage(&source, &f.paths.state).unwrap();
+    private_json(
+        Path::new(&format!("{}.plugins", peer.env["HERDR_CONFIG_PATH"])),
+        &serde_json::json!({"result":{"plugins":[{"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":peer.plugin_root,"source":{"kind":"github","resolved_commit":"verified"}}]}}),
+    );
+    let reply = ipc::query(
+        &f.paths.endpoint,
+        Operation::DeferUpdate {
+            plugin_root: peer.plugin_root,
+            digest: f.candidate.digest.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(reply.error.is_none());
+    gate.unlock().unwrap();
+    marker(&mut f._dir, &job.join("complete.json")).await;
+    status(&mut f._dir, &f.paths.endpoint, |s| {
+        s["monitor"]["instance_id"] != initial.status["monitor"]["instance_id"]
+    })
+    .await;
+    gate_released(&mut f._dir, &f.paths, Duration::from_secs(5)).await;
+    assert_eq!(f.verify_owner(2, false, &config).await.source, source);
+}
+
+#[tokio::test]
+async fn an_empty_registry_read_cannot_consume_a_linked_rebuild() {
+    let mut f = Fixture::linked(true).await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let (gate, _) = waiting_resident_update(&mut f).await;
+    let previous = f._dir.children_mut()[0].id();
+    let registry = format!("{}.plugins", f.registration.env["HERDR_CONFIG_PATH"]);
+    let reads = format!("{registry}.reads");
+    fs::write(&reads, b"").unwrap();
+    private_json(
+        Path::new(&registry),
+        &serde_json::json!({"result":{"plugins":[]}}),
+    );
+    gate.unlock().unwrap();
+    status(&mut f._dir, &f.paths.endpoint, |_| {
+        fs::metadata(&reads).unwrap().len() > 0
+    })
+    .await;
+    f.set_source(serde_json::Value::Null, true);
+    status(&mut f._dir, &f.paths.endpoint, |s| {
+        s["monitor"]["pid"] != previous
+    })
+    .await;
+    gate_released(&mut f._dir, &f.paths, Duration::from_secs(5)).await;
+    f.verify_owner(2, false, &config).await;
+}
+
+#[tokio::test]
+async fn an_incompatible_linked_image_is_rejected_but_registry_errors_are_not() {
+    let mut f = Fixture::linked(true).await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let bad = f._dir.path().join("unsupported");
+    fs::write(&bad, "#!/bin/sh\ncase \"$1\" in\n--version) echo 'herdr-idle-inhibitor 0.1.0';;\n_capabilities) echo '{\"update_protocol\":1}';;\n*) exit 77;;\nesac\n").unwrap();
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o700)).unwrap();
+    f.candidate = cache::stage(&bad, &f.paths.state).unwrap();
+    let (gate, _) = waiting_resident_update(&mut f).await;
+    let registry = format!("{}.plugins", f.registration.env["HERDR_CONFIG_PATH"]);
+    fs::write(&registry, "invalid").unwrap();
+    gate.unlock().unwrap();
+    let failure = status(&mut f._dir, &f.paths.endpoint, |s| {
+        s["diagnostics"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "update_failed")
+    })
+    .await;
+    assert!(
+        failure
+            .details
+            .unwrap()
+            .runtime
+            .unwrap()
+            .rejected_updates
+            .is_empty()
+    );
+    f.set_source(serde_json::Value::Null, true);
+    tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            let reply = ipc::query(&f.paths.endpoint, Operation::GetStatus { details: true })
+                .await
+                .unwrap();
+            if reply
+                .details
+                .unwrap()
+                .runtime
+                .unwrap()
+                .rejected_updates
+                .contains(&f.candidate.digest)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("incompatible bytes not rejected");
+    f.verify_owner(2, true, &config).await;
+}
+
+fn stale_hook(f: &mut Fixture) -> (PathBuf, Registration) {
     let (stale, _) = f.extra("obsolete");
     let pending = f.paths.runtime.join("pending");
     fs::create_dir(&pending).unwrap();
@@ -405,6 +757,130 @@ async fn a_superseded_resident_ticket_cannot_reject_its_image_for_a_queue_error(
     let record = pending.join(format!("{}.json", uuid::Uuid::new_v4()));
     private_json(&record, &stale);
     fs::remove_file(&stale.herdr_bin).unwrap();
+    (record, stale)
+}
+
+#[tokio::test]
+async fn a_displaced_resident_worker_cannot_reject_the_moved_image() {
+    displaced_scan(false).await;
+}
+
+#[tokio::test]
+async fn a_displaced_scan_cannot_reject_the_moved_image_for_a_queue_error() {
+    displaced_scan(true).await;
+}
+
+async fn displaced_scan(queue_error: bool) {
+    let mut f = Fixture::linked(true).await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let (gate, job) = waiting_resident_update(&mut f).await;
+    let stale = queue_error.then(|| stale_hook(&mut f));
+    let published = f._dir.path().join("published");
+    fs::rename(&f.root, &published).unwrap();
+    f.root = published.clone();
+    f.set_registry("moved", false);
+    let notice = ipc::query(
+        &f.paths.endpoint,
+        Operation::DeferUpdate {
+            plugin_root: published.clone(),
+            digest: f.candidate.digest.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(notice.error.is_none());
+    gate.unlock().unwrap();
+    status(&mut f._dir, &f.paths.endpoint, |s| {
+        job.join("complete.json").is_file()
+            || s["diagnostics"]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == "update_failed")
+    })
+    .await;
+    let info = f.observed(2).await.details.unwrap().runtime.unwrap();
+    assert_eq!(
+        info.deferred_updates.get(&published),
+        Some(&f.candidate.digest)
+    );
+    assert!(
+        !info.rejected_updates.contains(&f.candidate.digest),
+        "failure probing the old path rejected the verified new checkout"
+    );
+    if let Some((record, registration)) = stale {
+        assert!(
+            fs::read_to_string(job.join("error.json"))
+                .unwrap()
+                .contains("Herdr binary")
+        );
+        assert_eq!(
+            fs::read(&record).unwrap(),
+            serde_json::to_vec(&registration).unwrap()
+        );
+        // Isolate the subsequent real activation from this injected fault.
+        fs::remove_file(record).unwrap();
+    } else {
+        assert!(job.join("complete.json").is_file());
+    }
+    assert!(!job.join("ready.json").exists());
+    let server = f.servers.remove(0);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    if Path::new(&f.registration.endpoint).exists() {
+        fs::remove_file(&f.registration.endpoint).unwrap();
+    }
+    f.set_registry("moved", true);
+    let row = serde_json::json!({"plugin_id":"herdr-idle-inhibitor", "enabled":true,"plugin_root":published});
+    f.servers.push(spawn_peer(
+        &f.registration.endpoint,
+        move || row.clone(),
+        f.snapshots.clone(),
+    ));
+    // The monitor first has to learn the new directory on its ordinary
+    // Herdr poll. A later file scan must see an enable check for that path,
+    // not the old result. Observe both milestones independently.
+    wait_for_directory(&mut f, &published).await;
+    status(&mut f._dir, &f.paths.endpoint, |s| {
+        s["monitor"]["instance_id"] != notice.status["monitor"]["instance_id"]
+    })
+    .await;
+    gate_released(&mut f._dir, &f.paths, Duration::from_secs(5)).await;
+    let owner = f.verify_owner(2, false, &config).await;
+    assert_eq!(owner.source, cache::installed(&published));
+}
+
+async fn wait_for_directory(f: &mut Fixture, path: &Path) {
+    let mut moved = f.registration.clone();
+    moved.plugin_root = path.to_owned();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let reply = ipc::query(&f.paths.endpoint, Operation::GetStatus { details: true })
+                .await
+                .unwrap();
+            if reply
+                .details
+                .unwrap()
+                .runtime
+                .unwrap()
+                .registrations
+                .contains(&moved)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("new installation path was never observed");
+}
+
+#[tokio::test]
+async fn a_superseded_resident_ticket_cannot_reject_its_image_for_a_queue_error() {
+    let mut f = Fixture::linked(true).await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let (gate, job) = waiting_resident_update(&mut f).await;
+    let (record, stale) = stale_hook(&mut f);
     let superseded = f.candidate.digest.clone();
     f.candidate = f.old.clone();
     f.publish_with_state("disabled", false);
@@ -464,20 +940,17 @@ async fn a_new_disabled_publication_supersedes_an_ordinary_worker_waiting_for_th
     .await
     .unwrap();
     assert!(reply.error.is_none());
-    let info = f.observed(2).await.details.unwrap().runtime.unwrap();
+    let before = f.observed(2).await;
+    let info = before.details.unwrap().runtime.unwrap();
     assert!(info.deferred_updates.is_empty());
     let mut pending = f.plan(5000);
-    pending.prepare = false;
     pending.publication.expected_commit = None;
-    pending.handoff = Some(Handoff {
-        paths: info.paths,
-        session: info.session,
-        registrations: info.registrations,
-        legacy_endpoints: info.legacy_endpoints,
-        effective_pause: info.effective_pause,
-        source: Some(info.source),
-        rejected_updates: info.rejected_updates,
-        deferred_updates: info.deferred_updates,
+    pending.scan = Some(update::Scan {
+        instance_id: before.status["monitor"]["instance_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+        deferred: None,
     });
     // The ordinary scan selected X. An installer holds the gate and
     // publishes Y to the same directory before the X worker can proceed.
@@ -510,7 +983,7 @@ async fn a_new_disabled_publication_supersedes_an_ordinary_worker_waiting_for_th
 
 #[tokio::test]
 async fn a_resident_scan_that_loses_enable_before_the_final_check_can_try_again() {
-    let mut f = Fixture::launch(0, true, false).await;
+    let mut f = Fixture::linked(false).await;
     let config = fs::read(&f.paths.config).unwrap();
     let (other, calls) = f.independent();
     let reply = ipc::query(
@@ -525,7 +998,8 @@ async fn a_resident_scan_that_loses_enable_before_the_final_check_can_try_again(
     let before = f.observed(2).await;
     // The resident scan still has positive evidence. Only the real worker's
     // final registry check sees the concurrent disable. No second file write.
-    f.publish_with_state("new-commit", false);
+    f.replace_file();
+    f.set_source(serde_json::Value::Null, false);
     f.enabled.store(true, Ordering::SeqCst);
     let updates = f.paths.state.join("updates");
     status(&mut f._dir, &f.paths.endpoint, |_| {
@@ -541,7 +1015,11 @@ async fn a_resident_scan_that_loses_enable_before_the_final_check_can_try_again(
     let runtime = after.details.unwrap().runtime.unwrap();
     assert_eq!(runtime.digest, f.old.digest);
     assert!(!runtime.rejected_updates.contains(&f.candidate.digest));
-    f.set_registry("new-commit", true);
+    assert!(
+        runtime.deferred_updates.is_empty(),
+        "a local scan claimed to confirm an installation"
+    );
+    f.set_source(serde_json::Value::Null, true);
     status(&mut f._dir, &f.paths.endpoint, |v| {
         v["monitor"]["instance_id"] != before.status["monitor"]["instance_id"]
     })
@@ -1056,6 +1534,86 @@ async fn a_different_discovery_environment_cannot_launch_the_disabled_directory(
 }
 
 #[tokio::test]
+async fn restart_during_admission_retains_the_first_acknowledged_peer() {
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let root = f._dir.path().join("other-install");
+    let peers = ["left", "right"].map(|name| f.extra_registration(name, root.clone()));
+    let listeners = peers.each_ref().map(|r| peer::listen(&r.endpoint));
+    f.prepare(None).await;
+    for r in &peers {
+        assert!(update::queue_if_pending(&f.paths, r).await.unwrap());
+    }
+    f.publish_with_state("new-commit", false);
+    // The queue has no defined order. Hold whichever eligibility query
+    // comes second, after the original owner has accepted the first.
+    let counters = peers.each_ref().map(|_| Arc::new(AtomicUsize::new(0)));
+    let mut listeners = listeners.map(Some);
+    let mut first = None;
+    for _ in 0..2 {
+        let (i, mut client) = tokio::time::timeout(Duration::from_secs(5), async {
+            let accept = async |i: usize| match &listeners[i] {
+                Some(listener) => (i, listener.accept().await.unwrap()),
+                None => std::future::pending().await,
+            };
+            tokio::select! { a = accept(0) => a, b = accept(1) => b }
+        })
+        .await
+        .unwrap();
+        let request: serde_json::Value = peer::read(&mut client).await.unwrap();
+        assert_eq!(request["method"], "plugin.list");
+        drop(listeners[i].take());
+        let row = serde_json::json!({"plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":root});
+        let response =
+            serde_json::json!({"id":request["id"],"result":{"type":"plugin_list","plugins":[row]}});
+        f.servers.push(spawn_peer(
+            &peers[i].endpoint,
+            move || row.clone(),
+            counters[i].clone(),
+        ));
+        if let Some(registration) = first.replace(peers[i].clone()) {
+            let reply = ipc::query(
+                &f.paths.endpoint,
+                Operation::RegisterAndRefresh { registration },
+            )
+            .await
+            .unwrap();
+            assert!(reply.error.is_none() && !reply.registration_added);
+            f.stop_before_install().await;
+            for counter in &counters {
+                counter.store(0, Ordering::SeqCst);
+            }
+        }
+        client
+            .write_all(format!("{response}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    f.finished(true).await;
+    let reply = status(&mut f._dir, &f.paths.endpoint, |_| true).await;
+    let info = reply.details.unwrap().runtime.unwrap();
+    assert_eq!(
+        fs::read_dir(f.paths.runtime.join("pending"))
+            .unwrap()
+            .count(),
+        0
+    );
+    for registration in peers {
+        assert!(
+            info.registrations.contains(&registration),
+            "missing {}",
+            registration.endpoint
+        );
+    }
+    f.verify_owner(3, true, &config).await;
+    assert!(
+        counters
+            .iter()
+            .all(|calls| calls.load(Ordering::SeqCst) > 0)
+    );
+}
+
+#[tokio::test]
 async fn a_cached_owner_can_exit_during_the_queued_installation_check() {
     exit_during_admission(true, false).await;
 }
@@ -1072,7 +1630,15 @@ async fn restart_during_admission_keeps_the_resume_acknowledged_after_preparatio
 
 async fn exit_during_admission(enabled: bool, resume: bool) {
     // An unsupported test profile keeps Resume away from real desktop services.
-    let mut f = Fixture::on_desktop(0, true, !resume, false, "fixture-only".into()).await;
+    let mut f = Fixture::on_desktop(
+        0,
+        true,
+        !resume,
+        false,
+        "fixture-only".into(),
+        Some("old-commit"),
+    )
+    .await;
     let (mut queued, calls) = f.independent();
     // Discovery still returns the normal peer. Hold only the worker's
     // admission query so the old owner's exit is deterministic.

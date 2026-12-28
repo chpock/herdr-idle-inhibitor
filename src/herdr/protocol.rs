@@ -95,14 +95,26 @@ pub(super) fn parse_agents(bytes: &[u8], id: &str) -> Result<Vec<Agent>, Failure
     Ok(agents.into_iter().map(|Object(agent)| agent).collect())
 }
 
-// Publication verifies the source revision. A monitor checking whether the
-// plugin is enabled must not depend on the shape of that extra metadata.
+// Source is optional evidence for distinguishing an installation from a
+// local relink. Its shape must not prevent normal monitoring.
 #[derive(Deserialize)]
 pub(super) struct ListedPlugin {
     plugin_id: String,
     pub(super) enabled: bool,
     plugin_root: String,
+    #[serde(rename = "source", default, deserialize_with = "managed_source")]
+    pub(super) managed: bool,
 }
+
+fn managed_source<'de, D: Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    let source = Value::deserialize(input)?;
+    Ok(source.get("kind").and_then(Value::as_str) == Some("github")
+        || source
+            .get("resolved_commit")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Plugin {
     pub plugin_id: String,
@@ -111,15 +123,31 @@ pub struct Plugin {
     #[serde(default, deserialize_with = "plugin_source")]
     pub source: Option<PluginSource>,
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct PluginSource {
     pub resolved_commit: Option<String>,
+    pub installed_unix_ms: Option<u64>,
 }
 
 // A local installation can lack source metadata. A revision, when provided,
 // must come from a named field rather than an array position.
 fn plugin_source<'de, D: Deserializer<'de>>(input: D) -> Result<Option<PluginSource>, D::Error> {
-    Option::<Object<PluginSource>>::deserialize(input).map(|source| source.map(|Object(s)| s))
+    #[derive(Deserialize)]
+    struct Source {
+        kind: Option<String>,
+        #[serde(flatten)]
+        fields: PluginSource,
+    }
+    let Some(Object(source)) = Option::<Object<Source>>::deserialize(input)? else {
+        return Ok(None);
+    };
+    // Unlike monitoring, publication must never treat an incomplete GitHub
+    // record as evidence of a revisionless developer link.
+    let revision = source.fields.resolved_commit.as_deref();
+    if revision == Some("") || (source.kind.as_deref() == Some("github") && revision.is_none()) {
+        return Err(serde::de::Error::custom("missing published revision"));
+    }
+    Ok(Some(source.fields))
 }
 
 #[derive(Deserialize)]
@@ -161,7 +189,13 @@ async fn plugin_list(endpoint: &str) -> anyhow::Result<(String, Vec<u8>)> {
     request(endpoint, "plugin.list", json!({"plugin_id": PLUGIN_ID})).await
 }
 
-async fn installation_at(endpoint: &str) -> Result<Option<(PathBuf, bool)>, Failure> {
+pub(crate) struct Installation {
+    pub(crate) path: PathBuf,
+    pub(crate) enabled: bool,
+    pub(crate) managed: bool,
+}
+
+async fn installation_at(endpoint: &str) -> Result<Option<Installation>, Failure> {
     let (id, frame) = plugin_list(endpoint).await?;
     let plugins = parse_plugins(&frame, &id)?;
     let Some(plugin) = plugins.into_iter().find(|p| p.plugin_id == PLUGIN_ID) else {
@@ -171,12 +205,16 @@ async fn installation_at(endpoint: &str) -> Result<Option<(PathBuf, bool)>, Fail
     if !path.is_absolute() {
         return Err(Failure::Invalid);
     }
-    Ok(Some((path, plugin.enabled)))
+    Ok(Some(Installation {
+        path,
+        enabled: plugin.enabled,
+        managed: plugin.managed,
+    }))
 }
 
 /// The controller selects a bounded, ordered set of distinct peers. A valid
 /// empty list is authoritative; only failed or malformed replies allow fallback.
-pub(crate) async fn installation(peers: &[String]) -> Result<Option<(PathBuf, bool)>, Failure> {
+pub(crate) async fn installation(peers: &[String]) -> Result<Option<Installation>, Failure> {
     let mut failure = Failure::Unavailable;
     for endpoint in peers {
         match installation_at(endpoint).await {

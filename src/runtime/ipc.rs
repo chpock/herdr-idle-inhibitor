@@ -41,8 +41,40 @@ pub enum Operation {
         plugin_root: PathBuf,
         digest: String,
     },
+    /// Herdr has published the installed file. The installation may not
+    /// have registered any servers with this owner yet.
+    UpdatePublished {
+        instance_id: String,
+        plugin_root: PathBuf,
+        digest: String,
+        enabled: bool,
+    },
+    /// A resident scan can only confirm the original registration. A
+    /// completed read may also disprove its pending publication.
+    ScanChecked {
+        instance_id: String,
+        root_key: String,
+        plugin_root: PathBuf,
+        digest: String,
+        deferred: Option<String>,
+    },
+    /// Confirm an accepted publication after checking recovery. The only
+    /// transfer before publication is to vacate a mapped checkout.
+    TakeHandoff {
+        instance_id: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        publication_id: Option<String>,
+    },
     PrepareUpgrade,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateDecision {
+    Keep,
+    Defer,
+    Replace,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reply {
     pub protocol_version: u32,
@@ -50,6 +82,12 @@ pub struct Reply {
     pub status: serde_json::Value,
     pub error: Option<Issue>,
     pub details: Option<Details>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateDecision>,
+    /// During publication only a new connection can be missing from the
+    /// updater's earlier snapshot if this process exits on its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registration_added: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Details {

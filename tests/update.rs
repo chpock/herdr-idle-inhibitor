@@ -84,6 +84,7 @@ fn publication_requires_matching_files_and_committed_registry_not_just_a_new_pat
         enabled: true,
         source: Some(PluginSource {
             resolved_commit: Some("old-commit".into()),
+            installed_unix_ms: None,
         }),
     };
     assert!(!publication.ready(&plugin).unwrap());

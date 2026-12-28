@@ -225,12 +225,13 @@ async fn relink_before_the_first_binary_sample_is_not_an_unchanged_baseline() {
     let r = registration(dir.path(), "a.sock");
     let key = r.root_key();
     c.register(r, 0).unwrap();
-    c.roots.get_mut(&key).unwrap().enabled = Some(true);
     c.result(
-        ResultEvent::RootPath {
+        ResultEvent::Root {
             key,
             generation: 0,
-            path: root,
+            discovery: Ok(vec![]),
+            source_change: Some((root, false)),
+            eligibility: Ok(true),
         },
         1,
     );
@@ -589,6 +590,7 @@ async fn wake_with_unreachable_peer(prior_work: bool) {
             key: key.clone(),
             generation: 0,
             discovery: Ok(vec![]),
+            source_change: None,
             eligibility: Ok(true),
         },
         0,
@@ -643,6 +645,7 @@ async fn wake_with_unreachable_peer(prior_work: bool) {
             key: key.clone(),
             generation: 0,
             discovery: Ok(vec![]),
+            source_change: None,
             eligibility: Ok(true),
         },
         6,
@@ -657,6 +660,7 @@ async fn wake_with_unreachable_peer(prior_work: bool) {
             key,
             generation: root_epoch,
             discovery: Ok(vec![]),
+            source_change: None,
             eligibility: Ok(true),
         },
         7,
@@ -722,6 +726,7 @@ fn a_reconnected_sleep_snapshot_must_be_applied_after_an_execution_gap() {
             generation: c.roots[&key].generation,
             key,
             discovery: Ok(vec![]),
+            source_change: None,
             eligibility: Ok(true),
         },
         10002,
@@ -801,6 +806,7 @@ fn sleep_event_before_delayed_execution_gap_must_stay_withdrawn() {
                 key,
                 generation: root_generation,
                 discovery: Ok(vec![]),
+                source_change: None,
                 eligibility: Ok(true),
             },
             10004,
@@ -845,6 +851,7 @@ fn only_an_execution_gap_beyond_the_threshold_retires_history() {
             key: r.root_key(),
             generation: 0,
             discovery: Ok(vec![]),
+            source_change: None,
             eligibility: Ok(true),
         },
         0,
@@ -884,6 +891,7 @@ async fn registered_endpoints_survive_empty_discovery_and_handoff() {
             key: key.clone(),
             generation: 0,
             discovery: Ok(vec![]),
+            source_change: None,
             eligibility: Ok(true),
         },
         1,
@@ -963,6 +971,7 @@ async fn queued_pre_gap_results_are_invalidated_before_tick() {
             key: key.clone(),
             generation: 0,
             discovery: Ok(vec![]),
+            source_change: None,
             eligibility: Ok(true),
         },
         40000,

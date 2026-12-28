@@ -36,7 +36,21 @@ A source installation also prepares automatic startup when running Herdr session
 
 ## Automatic update
 
-Follow the [README update command](../README.md#update), without changing Pause or disabling the plugin. A closed Windows popup or briefly unavailable status during the process switch can be normal; reopen the popup after installation.
+For compatible builds, use the [README update command](../README.md#update) without changing Pause or disabling the plugin.
+A closed Windows popup or briefly unavailable status can be normal during the switch.
+
+For a GitHub installation, the running monitor waits for confirmation that Herdr registered the prepared build.
+If verification fails, retry the install command. Replacing the executable by hand does not switch the running monitor.
+
+**Earlier alpha builds:** This release uses version 2 of Idle Inhibitor's private update protocol.
+A running version 1 monitor cannot switch to it automatically, even if both builds say `0.1.0`.
+Installation can fail during preparation. After a linked rebuild, the new popup can report **Monitoring unavailable** while `status --json` still shows the old monitor working.
+
+For that one-time transition, choose a time when you can interrupt sleep prevention.
+Check that Pause is saved if you rely on it. An unsaved Pause does not survive a manual restart.
+[Disable the plugin](../README.md#disable-re-enable-or-remove) in each enabled Herdr configuration and wait for the shared monitor to stop.
+Update the installations while disabled, then re-enable only the ones that were enabled before.
+Monitoring starts on the next matching event or server startup. Use [Start](../README.md#optional-manual-start) to start immediately.
 
 For `update_failed` or an install preparation error:
 

@@ -227,6 +227,98 @@ fn pending_publication(root: &Path) -> (Publication, Stamp) {
 }
 
 #[test]
+fn moving_a_github_install_requires_the_prepared_checkout_revision_and_contents() {
+    let dir = crate::fixtures::tempdir();
+    let (mut pending, _) = pending_publication(dir.path());
+    let checkout = dir.path().join("new-checkout");
+    let executable = super::super::cache::installed(&checkout);
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::write(&executable, b"other build").unwrap();
+    let mut plugin = Plugin {
+        plugin_id: crate::herdr::discovery::PLUGIN_ID.into(),
+        plugin_root: checkout.to_string_lossy().into_owned(),
+        enabled: true,
+        source: Some(PluginSource {
+            resolved_commit: Some("new".into()),
+            installed_unix_ms: None,
+        }),
+    };
+    let built = fs::canonicalize(&checkout).unwrap();
+    let target =
+        |p: &Publication, row: &Plugin| p.registered_target(row, Some(&built), false, None);
+    assert!(
+        target(&pending, &plugin).is_none(),
+        "unknown build revision"
+    );
+    assert!(
+        pending
+            .registered_target(&plugin, Some(&built), true, None)
+            .is_none(),
+        "first GitHub installation with no known build revision"
+    );
+    pending.expected_commit = Some("old".into());
+    assert!(target(&pending, &plugin).is_none(), "wrong revision");
+    pending.expected_commit = Some("new".into());
+    let moved = target(&pending, &plugin).unwrap();
+    assert_eq!(moved.executable, executable);
+    assert!(!moved.ready(&plugin).unwrap());
+    fs::write(&executable, b"new image").unwrap();
+    assert!(moved.ready(&plugin).unwrap());
+
+    plugin.plugin_root = dir.path().join("unrelated").to_string_lossy().into_owned();
+    assert!(target(&pending, &plugin).is_none(), "unrelated checkout");
+    plugin.plugin_root = dir.path().to_string_lossy().into_owned();
+    assert_eq!(
+        target(&pending, &plugin).unwrap().executable,
+        pending.executable
+    );
+    // Do not reinterpret a missing GitHub revision as a developer link
+    // when replacing a previously registered GitHub installation.
+    let github = plugin.source.take();
+    plugin.plugin_root = checkout.to_string_lossy().into_owned();
+    assert!(
+        pending
+            .registered_target(&plugin, Some(&built), false, github.as_ref())
+            .is_none()
+    );
+    // An actual link to the build directory has no revision in either row.
+    assert_eq!(target(&pending, &plugin).unwrap().executable, executable);
+}
+
+#[test]
+fn reinstall_at_the_old_path_requires_two_distinct_known_stamps() {
+    let dir = crate::fixtures::tempdir();
+    let (mut pending, _) = pending_publication(dir.path());
+    pending.expected_commit = Some("same".into());
+    let source = |stamp| PluginSource {
+        resolved_commit: Some("same".into()),
+        installed_unix_ms: stamp,
+    };
+    for (old, current, published) in [
+        (None, None, false),
+        (Some(1), None, false),
+        (None, Some(2), false),
+        (Some(1), Some(1), false),
+        (Some(1), Some(2), true),
+        (Some(2), Some(1), true),
+    ] {
+        let row = Plugin {
+            plugin_id: crate::herdr::discovery::PLUGIN_ID.into(),
+            plugin_root: dir.path().to_string_lossy().into_owned(),
+            enabled: true,
+            source: Some(source(current)),
+        };
+        assert_eq!(
+            pending
+                .registered_target(&row, None, false, Some(&source(old)))
+                .is_some(),
+            published,
+            "{old:?} -> {current:?}"
+        );
+    }
+}
+
+#[test]
 fn publication_rechecks_a_mismatch_without_hashing_every_registry_poll() {
     let dir = crate::fixtures::tempdir();
     let (pending, stamp) = pending_publication(dir.path());

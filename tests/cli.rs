@@ -219,6 +219,65 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
             registrations[0].endpoint,
             directory.as_path().join("herdr.sock").to_str().unwrap()
         );
+        // During installation the checkout is reserved, but a live owner can
+        // still acknowledge a hook and include it in any later handover.
+        let paths = Paths::get().unwrap();
+        let publication = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(paths.runtime.join("update.lock"))
+            .unwrap();
+        publication.try_lock().unwrap();
+        let hook = |socket: &str| {
+            let result = command()
+                .arg("_ensure")
+                .env("HERDR_BIN_PATH", directory.join("fake-herdr"))
+                .env("HERDR_PLUGIN_ROOT", &directory)
+                .env("HERDR_SOCKET_PATH", directory.join(socket))
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        hook("herdr.sock");
+        let pending = paths.runtime.join("pending");
+        assert!(!pending.exists(), "already registered before publication");
+        hook("new.sock");
+        hook("new.sock");
+        let reply = ipc::query(&endpoint, Operation::GetStatus { details: true })
+            .await
+            .unwrap();
+        assert!(
+            reply
+                .details
+                .unwrap()
+                .runtime
+                .unwrap()
+                .registrations
+                .iter()
+                .any(|r| r.endpoint.ends_with("new.sock"))
+        );
+        // If the owner exits independently, the updater can only restart
+        // from its earlier snapshot. Protect the new address until replay.
+        let files = std::fs::read_dir(&pending)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(files[0].path()).unwrap()).unwrap();
+        assert_eq!(
+            record["endpoint"],
+            directory.join("new.sock").to_str().unwrap()
+        );
+        publication.unlock().unwrap();
+        herdr_idle_inhibitor::runtime::update::replay_pending(&paths)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 0);
     }
     diagnostics.record(
         "phase",
@@ -231,6 +290,46 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
     let after = command().args(["status", "--json"]).output().unwrap();
     diagnostics.record("after_shutdown", serde_json::json!({"exit":after.status.code(),"stdout":String::from_utf8_lossy(&after.stdout),"stderr":String::from_utf8_lossy(&after.stderr)}));
     assert_eq!(after.status.code(), Some(3));
+    #[cfg(unix)]
+    {
+        // The new process can bind its socket before it starts servicing
+        // requests. A hook that times out in this window still needs delivery.
+        let paths = Paths::get().unwrap();
+        let publication = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(paths.runtime.join("update.lock"))
+            .unwrap();
+        publication.try_lock().unwrap();
+        let _starting = herdr_idle_inhibitor::runtime::singleton::Owner::claim(paths.clone())
+            .unwrap()
+            .unwrap();
+        let late = directory.join("late.sock");
+        let hook = command()
+            .arg("_ensure")
+            .env("HERDR_BIN_PATH", directory.join("fake-herdr"))
+            .env("HERDR_PLUGIN_ROOT", &directory)
+            .env("HERDR_SOCKET_PATH", &late)
+            .output()
+            .unwrap();
+        assert!(!hook.status.success());
+        assert!(
+            String::from_utf8_lossy(&hook.stderr).contains("Update in progress"),
+            "{}",
+            String::from_utf8_lossy(&hook.stderr)
+        );
+        let pending = paths.runtime.join("pending");
+        let files = std::fs::read_dir(&pending)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let registration: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(files[0].path()).unwrap()).unwrap();
+        assert_eq!(registration["endpoint"], late.to_str().unwrap());
+        std::fs::remove_file(files[0].path()).unwrap();
+        std::fs::remove_dir(pending).unwrap();
+    }
 }
 
 #[cfg(windows)]

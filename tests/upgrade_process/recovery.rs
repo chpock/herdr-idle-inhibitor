@@ -34,6 +34,17 @@ impl Fixture {
         label: &str,
         root: PathBuf,
     ) -> (Registration, Arc<AtomicUsize>) {
+        let r = self.extra_registration(label, root);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":r.plugin_root});
+        self.servers.push(spawn_peer(
+            &r.endpoint,
+            move || plugin.clone(),
+            calls.clone(),
+        ));
+        (r, calls)
+    }
+    pub(super) fn extra_registration(&self, label: &str, root: PathBuf) -> Registration {
         let mut r = self.registration.clone();
         r.plugin_root = root;
         let dir = self._dir.path();
@@ -52,14 +63,7 @@ impl Fixture {
             "HERDR_CONFIG_PATH".into(),
             sessions.to_string_lossy().into_owned(),
         );
-        let calls = Arc::new(AtomicUsize::new(0));
-        let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":r.plugin_root});
-        self.servers.push(spawn_peer(
-            &r.endpoint,
-            move || plugin.clone(),
-            calls.clone(),
-        ));
-        (r, calls)
+        r
     }
 
     pub(super) async fn prepare(&mut self, failure: Option<&str>) -> PathBuf {
@@ -859,6 +863,115 @@ async fn first_launch_cli_loss(queued: bool) {
     owner_stopped(&mut f._dir, &f.paths.endpoint, Duration::from_secs(5)).await;
 }
 
+enum ExpiredRequest {
+    MissingCli,
+    InvalidSocket,
+    StoppedServer,
+    StoppedBeforeLiveHook,
+}
+
+#[tokio::test]
+async fn an_expired_temporary_request_cannot_block_first_install_discovery() {
+    stale_first_request(ExpiredRequest::MissingCli).await;
+}
+
+#[tokio::test]
+async fn an_unusable_temporary_socket_cannot_choose_the_first_queued_desktop() {
+    stale_first_request(ExpiredRequest::InvalidSocket).await;
+}
+
+#[tokio::test]
+async fn a_stopped_temporary_peer_cannot_choose_the_desktop_over_running_discovery() {
+    stale_first_request(ExpiredRequest::StoppedServer).await;
+}
+
+#[tokio::test]
+async fn a_matching_hook_does_not_hide_the_running_installers_desktop() {
+    stale_first_request(ExpiredRequest::StoppedBeforeLiveHook).await;
+}
+
+async fn stale_first_request(case: ExpiredRequest) {
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
+        .await
+        .unwrap();
+    assert!(f.monitor_exit().await.success());
+    let (mut stale, _) = f.extra("expired");
+    stale.bus = Some("different".into());
+    if matches!(case, ExpiredRequest::InvalidSocket) {
+        private_json(
+            Path::new(&f.registration.env["HERDR_CONFIG_PATH"]),
+            &serde_json::json!({"sessions":[]}),
+        );
+        // Absolute, but not a socket path the controller can normalize.
+        stale.endpoint = "/".into();
+    }
+    let job = f.prepare(None).await;
+    let receipt = ipc::query(
+        &f.paths.endpoint,
+        Operation::RegisterAndRefresh {
+            registration: stale.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(receipt, Err(e) if e.exit == 3));
+    assert!(update::queue_if_pending(&f.paths, &stale).await.unwrap());
+    match case {
+        ExpiredRequest::InvalidSocket => assert!(
+            update::queue_if_pending(&f.paths, &f.registration)
+                .await
+                .unwrap()
+        ),
+        ExpiredRequest::MissingCli => fs::remove_file(&stale.herdr_bin).unwrap(),
+        ExpiredRequest::StoppedServer | ExpiredRequest::StoppedBeforeLiveHook => {
+            let server = f.servers.pop().unwrap();
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            assert!(stale.herdr_bin.is_file());
+            private_json(
+                Path::new(&stale.env["HERDR_CONFIG_PATH"]),
+                &serde_json::json!({"sessions":[]}),
+            );
+            if matches!(case, ExpiredRequest::StoppedBeforeLiveHook) {
+                let hook = Operation::RegisterAndRefresh {
+                    registration: f.registration.clone(),
+                };
+                assert!(matches!(ipc::query(&f.paths.endpoint, hook).await, Err(e) if e.exit == 3));
+                assert!(
+                    update::queue_if_pending(&f.paths, &f.registration)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+    }
+    f.publish("new-commit");
+    let stopped = matches!(
+        case,
+        ExpiredRequest::StoppedServer | ExpiredRequest::StoppedBeforeLiveHook
+    );
+    f.finished(stopped).await;
+    assert_eq!(job.join("error.json").is_file(), !stopped);
+    assert_eq!(
+        fs::read_dir(f.paths.runtime.join("pending"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert!(
+        Owner::claim(f.paths.clone()).unwrap().is_none(),
+        "stale request prevented first startup"
+    );
+    assert_ne!(
+        f.observed(1).await.status["inhibition"]["last_error"]["code"],
+        "desktop_context_conflict"
+    );
+    let info = f.verify_owner(1, false, &config).await;
+    assert_eq!(info.session.bus, f.registration.bus);
+    assert_eq!(info.registrations, [f.registration.clone()]);
+}
+
 #[tokio::test]
 async fn first_install_reuses_live_acceptance_of_a_discovered_registration() {
     first_install_overlap(false).await;
@@ -956,9 +1069,20 @@ async fn replay_loses_owner(disconnect: bool) {
             let mut stream = listener.accept().await.unwrap();
             let req: ipc::Request = peer::read(&mut stream).await.unwrap();
             let info = reply.details.as_mut().unwrap().runtime.as_mut().unwrap();
+            reply.update = None;
             match req.operation {
                 Operation::GetStatus { details: true } => {
                     confirmed |= info.registrations.contains(&startup)
+                }
+                Operation::UpdatePublished {
+                    instance_id,
+                    digest,
+                    enabled: true,
+                    ..
+                } => {
+                    assert_eq!(instance_id, reply.status["monitor"]["instance_id"]);
+                    assert_eq!(digest, info.digest);
+                    reply.update = Some(ipc::UpdateDecision::Keep);
                 }
                 Operation::RegisterAndRefresh { registration } => {
                     if registration == change {
@@ -1415,7 +1539,9 @@ async fn disconnect_during_final_query(release: bool) {
         .unwrap()
         .unwrap();
     let req: ipc::Request = peer::read(&mut stream).await.unwrap();
-    assert!(matches!(req.operation, Operation::GetStatus { .. }));
+    assert!(
+        matches!(req.operation, Operation::UpdatePublished { digest, enabled: true, .. } if digest == f.old.digest)
+    );
     drop(listener);
     if release {
         // Closing this descriptor need not release the lock: a parallel
@@ -1635,9 +1761,16 @@ async fn reject_handoff(f: &mut Fixture, mut reply: ipc::Reply, oversized: bool)
         loop {
             let mut stream = listener.accept().await.unwrap();
             let req: ipc::Request = peer::read(&mut stream).await.unwrap();
-            if matches!(req.operation, Operation::PrepareUpgrade) {
+            if let Operation::TakeHandoff { publication_id, .. } = req.operation {
+                assert_eq!(publication_id.as_ref(), Some(&reply.request_id));
                 count.fetch_add(1, Ordering::SeqCst);
                 break;
+            }
+            if matches!(
+                req.operation,
+                Operation::UpdatePublished { enabled: true, .. }
+            ) {
+                reply.update = Some(ipc::UpdateDecision::Replace);
             }
             reply.request_id = req.request_id;
             let mut frame = serde_json::to_vec(&reply).unwrap();

@@ -5,6 +5,14 @@ fn main() {
         print!("{}",std::fs::read_to_string(path).unwrap());
     } else if args==["plugin","list","--plugin","herdr-idle-inhibitor","--json"] {
         let path=std::env::var("HERDR_CONFIG_PATH").unwrap()+".plugins";
-        print!("{}",std::fs::read_to_string(path).unwrap());
+        let reply = std::fs::read_to_string(&path).unwrap();
+        // A reinstall fixture waits until the worker actually read the old
+        // publication before replacing it. Ordinary fixtures have no counter.
+        let reads = format!("{path}.reads");
+        if std::path::Path::new(&reads).exists() {
+            use std::io::Write;
+            std::fs::OpenOptions::new().append(true).open(reads).unwrap().write_all(b"+").unwrap();
+        }
+        print!("{reply}");
     } else {std::process::exit(2);}
 }

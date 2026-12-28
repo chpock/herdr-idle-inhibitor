@@ -107,18 +107,35 @@ Use the [ordinary update command](../README.md#update), or [rebuild a linked che
 
 ### Installation and process switch
 
-Herdr builds a GitHub replacement in a separate directory before publishing it. The preparation command stages the executable and starts a background update worker. The command returns when the worker is ready so Herdr can publish the update. This does not mean the monitor has switched to the new code.
+Herdr builds a GitHub replacement in a separate directory before registering it.
+The preparation command caches the executable and starts a temporary update worker.
+The command returns when the worker is ready so Herdr can finish the installation.
+At that point, the running monitor has not yet switched to the new code.
 
-The worker has 30 seconds to verify that the installed executable and Herdr's registered directory and revision match the prepared update. If the registry matches but the contents differ, the worker checks the file again after one second, or sooner if the path or metadata changes or the wait is about to expire. A missing file or a temporary Windows file lock can delay the check but does not extend the deadline.
+The worker has 30 seconds to verify the installed executable against the prepared build and Herdr's registry.
+For a GitHub update, Herdr can replace files in the existing directory or register the new build directory itself.
+The worker checks the registered revision and executable contents before using that directory.
+If the Git revision and directory are unchanged, the previous files can already match before Herdr registers the reinstall.
+The worker then requires a different installation timestamp (`source.installed_unix_ms`) in Herdr's registry.
+It checks for a change in either direction, not which timestamp is later.
+If either timestamp is missing or both are equal, the worker keeps waiting for confirmation and reports failure at the same deadline.
+
+If the registry matches but the contents differ, the worker checks the file again after one second, or sooner if the path or metadata changes or the wait is about to expire.
+A missing file or a temporary Windows file lock can delay the check but does not extend the deadline.
+
+After verification, the worker reports the directory, executable checksum and enabled state to the running monitor.
+The monitor decides whether to switch. The worker starts a replacement only after the monitor agrees to hand over its state.
+For a GitHub installation, a changed file, directory or revision alone does not trigger a switch.
+If verification fails, [retry the installation](troubleshooting.md#automatic-update).
 
 If the plugin is disabled in the installation Herdr just updated, the files are installed successfully without switching the shared monitor to that version.
 Other enabled installations keep using the running monitor.
-If the installer had to stop it to replace files, the updater resumes the previous version for an enabled peer.
-If no monitor was running, only an independent enabled installation can start one, using its own executable.
+If no monitor was running, only another enabled installation can start one, using its own executable.
+If the installer had to stop the monitor to replace files, the updater tries to restart the previous version for an enabled installation.
 
-For a deferred update, the updater tells the running monitor which installation changed and sends the executable's checksum.
-The monitor remembers the update even if that installation has not yet registered a server.
-It checks the file against the checksum only after a new Herdr query confirms that the plugin is enabled in that installation.
+The monitor remembers a deferred update by directory and checksum, even if that installation has not yet registered a server.
+It checks the file only after a new Herdr query confirms that the plugin is enabled in that installation.
+If the file is temporarily unavailable, the monitor tries again. If it reads different contents, it discards that pending update.
 If the updater restarts the same executable or restores it after a failed switch, it preserves pending updates.
 A successful switch to different executable contents cancels earlier pending switches, not the server registrations.
 Enabling one of those installations later does not undo the switch.
@@ -127,16 +144,29 @@ If there is no running monitor, the next normal startup uses the installed files
 
 Long-lived monitors execute immutable, content-addressed copies under the application's [state directory](configuration.md#file-locations), rather than holding the installed executable or checkout working directory open. This lets Windows replace the installation. A popup still runs from the installation; update coordination can close it to release that file. In-place developer builds must close their Windows popup themselves.
 
-The resident monitor checks for updates without waiting for a new Herdr event. It reads the executable when its path or file metadata changes. A same-size rewrite can leave the timestamps unchanged, so the monitor also rereads the file on the first check at least a minute after the last full read. It compares contents, not package versions. Identical contents do not restart it. Separate unchanged installations do not make it oscillate between them.
+For enabled checkouts and bundles registered with `herdr plugin link`, the monitor checks for changes without waiting for a Herdr event.
+It reads the executable when its path or file metadata changes.
+A same-size rewrite can leave the timestamps unchanged, so the monitor also rereads the file on the first check at least a minute after the last full read.
+If another Herdr configuration identifies the same directory as a GitHub installation, the GitHub confirmation rule applies to that directory.
 
-During an update, repeated requests with identical connection and session details share one pending registration on disk.
-Different servers and configurations remain separate. The updater removes each registration only after a running monitor accepts it.
+The monitor compares contents, not package versions. Separate unchanged installations do not make it switch back and forth.
+Identical contents do not restart a monitor running from the cache.
+If a monitor is running directly from the installation, the updater moves it to the cache by restarting it even when the contents match.
+
+While Herdr installs the update, a monitor running from the cache continues to accept connections and refresh known servers.
+New connections also go into a pending file in case the monitor exits before handing them over.
+If the monitor cannot answer during the switch, a hook can leave its request on disk for the next monitor.
+Repeated requests with identical connection and session details share one pending file.
+Different servers and configurations remain separate. The updater removes each file only after a running monitor accepts the registration.
 
 Each attempt processes at most 1,024 published registration files, including damaged files.
 If there are more, the attempt reports an error and leaves unconfirmed registrations on disk.
 The next attempt starts a new scan. If the same 1,024 files keep failing, a new server can remain unmonitored until the backlog is cleared.
 
-During replacement, the old process releases its native resource before giving up shared-monitor ownership. The new process inherits registered/discovered sessions and effective Pause, including an unsaved live Pause, and loads settings from the same configuration file. It then obtains fresh observations rather than treating old work evidence as permission to acquire. Configuration files are not rewritten to transfer state; invalid startup settings still prevent acquisition.
+During replacement, the old process finishes its attempt to release the system sleep-prevention request before giving up shared-monitor ownership.
+The new process inherits the registered and discovered sessions and the current Pause setting, including an unsaved Pause.
+It loads the same configuration file and waits for fresh observations before requesting sleep prevention.
+The handover does not rewrite the configuration file. Invalid settings at startup still prevent a new request.
 
 On Linux, replacement and recovery preserve the previous monitor's desktop session, including an unset D-Bus session address.
 The update can switch processes before the first Herdr server registers.
@@ -151,8 +181,16 @@ This is not a zero-gap operation: this plugin's sleep request can briefly be abs
 
 ### Failure and compatibility
 
-If publication fails, an already cache-resident monitor can remain on its previous code. If a compatible replacement fails to start after handover, the previous cached executable is restored with the captured state. This is runtime recovery, not rollback of Herdr's installed files. Failed executable contents are not retried indefinitely; a changed artifact or explicit installation retry can try again.
+Automatic replacement requires compatible update protocols in the running monitor and the new executable.
+An incompatible build is rejected before the monitor stops.
+See [update troubleshooting](troubleshooting.md#automatic-update) for the one-time transition from an earlier alpha.
 
-Automatic replacement rejects a candidate lacking the compatible update protocol before retiring the current owner, rather than silently losing state.
+If publication fails, a monitor already running from the cache can stay on its previous code.
+If the replacement fails to start after handover, the updater tries to restart the previous cached executable with the captured state.
+It will not start a second monitor if it cannot confirm that the failed process stopped or that ownership is free.
+Recovery can fail, for example if the updater cannot write the saved state. Monitoring can then remain unavailable.
+
+Recovery does not roll back Herdr's installed files.
+Failed executable contents are not retried indefinitely; a changed artifact or explicit installation retry can try again.
 
 For an actual failure, use [update troubleshooting](troubleshooting.md#automatic-update), not manual PID killing or lock deletion. Native Windows/macOS update execution is subject to the [documented testing boundaries](compatibility.md#platforms).

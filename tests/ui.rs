@@ -72,6 +72,8 @@ fn reply(status: &Status, details: Option<Details>, error: Option<Issue>) -> Rep
         status: serde_json::to_value(status).unwrap(),
         details,
         error,
+        update: None,
+        registration_added: false,
     }
 }
 #[test]

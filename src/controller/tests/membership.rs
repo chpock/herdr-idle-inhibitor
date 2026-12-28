@@ -23,11 +23,12 @@ fn checked(key: &str, eligibility: Result<bool, protocol::Failure>) -> ResultEve
         key: key.into(),
         generation: 0,
         discovery: Ok(vec![]),
+        source_change: None,
         eligibility: eligibility.map_err(|e| (e, PeerCursor::default(), vec![])),
     }
 }
 
-async fn scan_update(c: &mut Controller, now: u64) -> ResultEvent {
+pub(super) async fn scan_update(c: &mut Controller, now: u64) -> ResultEvent {
     let (tx, mut rx) = mpsc::channel(4);
     c.update_due = now;
     c.check_update(now, &tx);
@@ -35,6 +36,38 @@ async fn scan_update(c: &mut Controller, now: u64) -> ResultEvent {
         .await
         .unwrap()
         .unwrap()
+}
+
+#[test]
+fn withdrawing_a_scan_after_approval_keeps_the_owner_alive() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let registration = registration(dir.path(), "peer.sock");
+    let key = registration.root_key();
+    c.register(registration, 0).unwrap();
+    c.result(checked(&key, Ok(true)), 1);
+    let instance_id = c.instance.clone();
+    let scan = || Operation::ScanChecked {
+        instance_id: instance_id.clone(),
+        root_key: key.clone(),
+        plugin_root: dir.path().into(),
+        digest: "a".repeat(64),
+        deferred: None,
+    };
+    let approved = apply(&mut c, 2, scan());
+    assert_eq!(approved.update, Some(UpdateDecision::Replace));
+    c.result(checked(&key, Ok(false)), 3);
+    let transfer = apply(
+        &mut c,
+        4,
+        Operation::TakeHandoff {
+            instance_id: instance_id.clone(),
+            publication_id: Some(approved.request_id),
+        },
+    );
+    assert!(transfer.error.is_some());
+    assert!(c.upgrade_write.is_none());
+    assert_eq!(apply(&mut c, 5, scan()).update, Some(UpdateDecision::Keep));
 }
 
 #[tokio::test]
@@ -66,6 +99,7 @@ async fn same_image_recovery_keeps_deferred_files_until_a_scan_reads_them() {
     let outstanding = Handoff::captured(c.runtime_info());
     c.result(missing, 5);
     let waiting = Handoff::captured(c.runtime_info());
+    assert_eq!(waiting.deferred_updates.get(dir.path()), Some(&digest));
     std::fs::write(&image, b"approved").unwrap();
     for state in [outstanding, waiting] {
         let mut resumed = Controller::new(state).unwrap();
@@ -292,15 +326,55 @@ async fn shared_relink(
         std::fs::write(&target, b"target").unwrap();
     }
     c.result(
-        ResultEvent::RootPath {
+        ResultEvent::Root {
             key: b.root_key(),
             generation: 0,
-            path: a.plugin_root.clone(),
+            discovery: Ok(vec![]),
+            source_change: Some((a.plugin_root.clone(), false)),
+            eligibility: Ok(true),
         },
-        4,
+        5,
     );
-    c.result(checked(&b.root_key(), Ok(true)), 5);
     (c, a, b)
+}
+
+#[tokio::test]
+async fn an_unconfirmed_relink_cannot_starve_a_new_build_at_the_shared_path() {
+    use crate::runtime::cache;
+    let dir = fixtures::tempdir();
+    let (mut c, a, b) = shared_relink(dir.path(), true).await;
+    let first = scan_update(&mut c, 6).await;
+    let ResultEvent::Update { tracker, candidate } = first else {
+        unreachable!()
+    };
+    assert_eq!(candidate.unwrap().registration.root_key(), b.root_key());
+    // B's worker could not confirm its relink. The relink is still pending
+    // when a developer rebuilds the checkout that A was already using.
+    c.source_tracker = Some(tracker);
+    c.update_after = b.root_key();
+    // Another directory has an outstanding rebuild between A and B in
+    // registry order. It must not let B skip A on every rotation.
+    let mut other = registration(dir.path(), "other.sock");
+    other.env.insert("HERDR_CONFIG_PATH".into(), "az".into());
+    other.plugin_root = dir.path().join("elsewhere");
+    assert!(a.root_key() < other.root_key() && other.root_key() < b.root_key());
+    let file = cache::installed(&other.plugin_root);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"other").unwrap();
+    let mut tracker = c.source_tracker.take().unwrap();
+    assert!(tracker.inspect_installed(&file).unwrap().is_none());
+    c.source_tracker = Some(tracker);
+    c.register(other.clone(), 8).unwrap();
+    c.result(checked(&other.root_key(), Ok(true)), 9);
+    std::fs::write(&file, b"another independent update").unwrap();
+    let target = cache::installed(&a.plugin_root);
+    std::fs::write(&target, b"new developer build").unwrap();
+    let ResultEvent::Update { candidate, .. } = scan_update(&mut c, 5006).await else {
+        unreachable!()
+    };
+    let candidate = candidate.expect("lost the independent edit");
+    assert_eq!(candidate.image.digest, cache::fingerprint(&target).unwrap());
+    assert_eq!(candidate.registration.root_key(), a.root_key());
 }
 
 #[tokio::test]
@@ -377,14 +451,15 @@ async fn returning_to_the_original_directory_cancels_the_staged_relink() {
         }
     ));
     c.result(
-        ResultEvent::RootPath {
+        ResultEvent::Root {
             key: b.root_key(),
             generation: 0,
-            path: b.plugin_root.clone(),
+            discovery: Ok(vec![]),
+            source_change: Some((b.plugin_root.clone(), false)),
+            eligibility: Ok(true),
         },
-        7,
+        8,
     );
-    c.result(checked(&b.root_key(), Ok(true)), 8);
     // A worker for the superseded path would wait for the wrong registry.
     c.executable = dir.path().join("missing-helper");
     c.result(staged, 9);
@@ -534,10 +609,12 @@ async fn relinked_peer(later: bool) {
         assert_eq!(c.source_tracker.as_ref().unwrap().fingerprints_read(), 1);
     }
     c.result(
-        ResultEvent::RootPath {
+        ResultEvent::Root {
             key: keys[1].clone(),
             generation: 0,
-            path: dir.path().into(),
+            discovery: Ok(vec![]),
+            source_change: Some((dir.path().into(), false)),
+            eligibility: Ok(true),
         },
         1,
     );
@@ -797,6 +874,7 @@ async fn only_the_last_independent_address_source_can_withdraw_a_server() {
             key: key.clone(),
             generation: 0,
             discovery: Ok(vec![discovered.clone()]),
+            source_change: None,
             eligibility: Ok(true),
         },
         1,
@@ -823,6 +901,7 @@ async fn only_the_last_independent_address_source_can_withdraw_a_server() {
                 key: key.clone(),
                 generation: 0,
                 discovery: Err(anyhow::anyhow!("failed enumeration")),
+                source_change: None,
                 eligibility: Ok(true),
             },
             3,
@@ -873,6 +952,7 @@ async fn first_discovery_can_prioritize_an_already_observed_address() {
             key: key.clone(),
             generation: 0,
             discovery: Ok(peers[1..].to_vec()),
+            source_change: None,
             eligibility: Ok(true),
         },
         0,
@@ -1049,6 +1129,7 @@ fn a_short_sleep_keeps_the_remaining_recheck_window_but_not_permission_to_inhibi
             key: key.clone(),
             generation: 2,
             discovery: Ok(vec![]),
+            source_change: None,
             eligibility: answer,
         };
         if first_failed {
@@ -1094,6 +1175,7 @@ fn a_short_sleep_keeps_the_remaining_recheck_window_but_not_permission_to_inhibi
                 key: key.clone(),
                 generation: 3,
                 discovery: Ok(vec![]),
+                source_change: None,
                 eligibility: Ok(false),
             },
             6400,
@@ -1336,6 +1418,7 @@ fn completion_then_expiry(extra_end: Option<u64>) {
         key: key.clone(),
         generation: 0,
         discovery: Ok(endpoints),
+        source_change: None,
         eligibility: Ok(true),
     };
     let snapshot = |endpoint: &str, result| ResultEvent::Snapshot {

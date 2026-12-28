@@ -116,6 +116,7 @@ fn prepare_eligible_work(c: &mut Controller, dir: &std::path::Path, now: u64) {
             key,
             generation: 0,
             discovery: Ok(vec![]),
+            source_change: None,
             eligibility: Ok(true),
         },
         now,
@@ -707,6 +708,7 @@ fn lose_eligibility_during_revalidation(
             key,
             generation: 0,
             discovery: Ok(vec![]),
+            source_change: None,
             eligibility: Err((
                 protocol::Failure::Unavailable,
                 PeerCursor::default(),

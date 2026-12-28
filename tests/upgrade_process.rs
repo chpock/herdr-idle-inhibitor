@@ -212,6 +212,19 @@ impl Fixture {
             saved_pause,
             other_source,
             std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            Some("old-commit"),
+        )
+        .await
+    }
+
+    async fn linked(saved_pause: bool) -> Self {
+        Self::on_desktop(
+            0,
+            true,
+            saved_pause,
+            false,
+            std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            None,
         )
         .await
     }
@@ -222,6 +235,7 @@ impl Fixture {
         saved_pause: bool,
         other_source: bool,
         desktop: String,
+        revision: Option<&str>,
     ) -> Self {
         let mut dir = Diagnostics::new(fixtures::tempdir(), None);
         let root = dir.path().join("installed");
@@ -297,7 +311,9 @@ impl Fixture {
                 .env
                 .insert("XDG_STATE_HOME".into(), "/state".repeat(512));
         }
-        let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":root,"source":{"kind":"github","resolved_commit":"old-commit"}});
+        let source = revision
+            .map(|revision| serde_json::json!({"kind":"github", "resolved_commit":revision}));
+        let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":root,"source":source});
         private_json(
             &PathBuf::from(format!("{}.plugins", sessions.display())),
             &serde_json::json!({"result":{"plugins":[plugin.clone()]}}),
@@ -396,11 +412,11 @@ impl Fixture {
                 expected_commit: Some("new-commit".into()),
             },
             base: self.registration.clone(),
-            handoff: None,
-            prepare: true,
+            scan: None,
             direct: false,
             discover_root: false,
             source_root: None,
+            previous_source: None,
             timeout_ms,
         }
     }
@@ -435,16 +451,25 @@ impl Fixture {
         self.publish_with_state(commit, true);
     }
     fn publish_with_state(&self, commit: &str, enabled: bool) {
+        self.replace_file();
+        self.set_registry(commit, enabled);
+    }
+    fn replace_file(&self) {
         let target = cache::installed(&self.root);
         let replacement = target.with_extension("new");
         std::fs::copy(&self.candidate.path, &replacement).unwrap();
         std::fs::rename(replacement, target).unwrap();
-        self.set_registry(commit, enabled);
     }
     fn publish_registry(&self, commit: &str) {
         self.set_registry(commit, true);
     }
     fn set_registry(&self, commit: &str, enabled: bool) {
+        self.set_source(
+            serde_json::json!({"kind":"github","resolved_commit":commit}),
+            enabled,
+        );
+    }
+    fn set_source(&self, source: serde_json::Value, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
         // A concurrent fake CLI must read one complete JSON response. Writing
         // in place makes the registry briefly empty between truncate and write.
@@ -455,7 +480,7 @@ impl Fixture {
         let next = tempfile::NamedTempFile::new_in(self._dir.path()).unwrap();
         private_json(
             next.path(),
-            &serde_json::json!({"result":{"plugins":[{"plugin_id":"herdr-idle-inhibitor","enabled":enabled,"plugin_root":self.root,"source":{"kind":"github","resolved_commit":commit}}]}}),
+            &serde_json::json!({"result":{"plugins":[{"plugin_id":"herdr-idle-inhibitor","enabled":enabled,"plugin_root":self.root,"source":source}]}}),
         );
         next.persist(registry).unwrap();
     }
@@ -482,12 +507,36 @@ async fn a_cli_reader_already_in_progress_keeps_a_complete_registry_snapshot() {
     assert_eq!(commit(&std::fs::read(path).unwrap()), "new-commit");
 }
 
+async fn approved_handoff(f: &mut Fixture) -> Operation {
+    let owner = f.observed(1).await.status["monitor"]["instance_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let approval = ipc::query(
+        &f.paths.endpoint,
+        Operation::UpdatePublished {
+            instance_id: owner.clone(),
+            plugin_root: f.root.clone(),
+            digest: f.candidate.digest.clone(),
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(approval.update, Some(ipc::UpdateDecision::Replace));
+    Operation::TakeHandoff {
+        instance_id: owner,
+        publication_id: Some(approval.request_id),
+    }
+}
+
 #[tokio::test]
 async fn prepare_upgrade_delivers_the_complete_handoff_before_process_exit() {
     // Exceed a typical Linux socket buffer but stay well within the 1 MiB
     // IPC limit so the writer must yield while the updater drains the socket.
     let mut fixture = Fixture::with_extra_endpoints(128).await;
-    let reply = ipc::query(&fixture.paths.endpoint, Operation::PrepareUpgrade)
+    let transfer = approved_handoff(&mut fixture).await;
+    let reply = ipc::query(&fixture.paths.endpoint, transfer)
         .await
         .expect("monitor exited without delivering its handoff");
     assert!(reply.error.is_none());
@@ -501,6 +550,7 @@ async fn prepare_upgrade_delivers_the_complete_handoff_before_process_exit() {
 #[tokio::test]
 async fn prepare_upgrade_reports_a_failed_write_when_the_client_cannot_receive() {
     let mut fixture = Fixture::new().await;
+    let transfer = approved_handoff(&mut fixture).await;
     // Close only the read side before sending the request. The monitor still
     // receives the whole request but cannot successfully write the reply.
     let socket = tokio::net::UnixStream::connect(&fixture.paths.endpoint)
@@ -513,7 +563,7 @@ async fn prepare_upgrade_reports_a_failed_write_when_the_client_cannot_receive()
     let request = ipc::Request {
         protocol_version: 1,
         request_id: "disconnected".into(),
-        operation: Operation::PrepareUpgrade,
+        operation: transfer,
     };
     let mut frame = serde_json::to_vec(&request).unwrap();
     frame.push(b'\n');
@@ -629,6 +679,228 @@ async fn failed_publication_keeps_the_old_cached_monitor_and_settings() {
 }
 
 #[tokio::test]
+async fn a_disable_during_capability_checks_keeps_the_running_owner() {
+    withdraw_during_probe(true).await;
+}
+
+#[tokio::test]
+async fn a_file_change_during_capability_checks_keeps_the_running_owner() {
+    withdraw_during_probe(false).await;
+}
+
+async fn withdraw_during_probe(disable: bool) {
+    use std::fs;
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let before = f.observed(1).await;
+    let instance = before.status["monitor"]["instance_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Publish a new row or file inside the second probe. An attempt to run
+    // this candidate would require rollback, which also changes instance ID.
+    let fixture = f._dir.path().join("probe");
+    fs::write(
+        &fixture,
+        r#"#!/bin/sh
+set -e
+case "$1" in
+    --version) echo 'herdr-idle-inhibitor 0.1.0';;
+    _capabilities)
+        IFS= read -r target < "$0.target"
+        mv "$0.next" "$target"
+        echo '{"update_protocol":2}';;
+    *) exit 77;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    f.candidate = cache::stage(&fixture, &f.paths.state).unwrap();
+    let source = cache::installed(&f.root);
+    let next = source.with_extension("next");
+    let target = if disable {
+        private_json(
+            &next,
+            &serde_json::json!({"result":{"plugins":[{
+                "plugin_id":"herdr-idle-inhibitor", "enabled":false, "plugin_root":f.root,
+                "source":{"kind":"github", "resolved_commit":"new-commit"}
+            }]}}),
+        );
+        PathBuf::from(format!(
+            "{}.plugins",
+            f.registration.env["HERDR_CONFIG_PATH"]
+        ))
+    } else {
+        fs::copy(&f.old.path, &next).unwrap();
+        source.clone()
+    };
+    fs::write(
+        source.with_extension("target"),
+        format!("{}\n", target.display()),
+    )
+    .unwrap();
+    let notice = ipc::query(
+        &f.paths.endpoint,
+        Operation::DeferUpdate {
+            plugin_root: f.root.clone(),
+            digest: f.candidate.digest.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(notice.error.is_none());
+    let mut plan = f.plan(5000);
+    plan.publication.expected_commit = None;
+    plan.scan = Some(herdr_idle_inhibitor::runtime::update::Scan {
+        instance_id: instance.clone(),
+        deferred: Some(f.candidate.digest.clone()),
+    });
+    f.publish("new-commit");
+    f.worker(&plan);
+    let exit = f.wait_for_exit(1).await;
+    assert!(!next.exists(), "capability probe did not run");
+    assert_eq!(
+        f.observed(1).await.status["monitor"]["instance_id"],
+        instance
+    );
+    assert!(exit.success());
+    let info = f.verify_owner(1, true, &config).await;
+    assert!(info.rejected_updates.is_empty());
+    if disable {
+        assert_eq!(
+            info.deferred_updates.get(&f.root),
+            Some(&f.candidate.digest)
+        );
+    } else {
+        assert!(
+            info.deferred_updates.is_empty(),
+            "a completed comparison found different bytes"
+        );
+    }
+}
+
+enum Unconfirmed {
+    NoInstaller,
+    WrongRevision,
+    SameStamp,
+    SharedDirectory,
+}
+
+#[tokio::test]
+async fn a_new_github_revision_and_file_alone_cannot_switch_the_monitor() {
+    unconfirmed_github(Unconfirmed::NoInstaller).await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_github_install_cannot_return_as_a_local_rebuild() {
+    unconfirmed_github(Unconfirmed::WrongRevision).await;
+}
+
+#[tokio::test]
+async fn a_same_stamp_reinstall_cannot_switch_on_the_next_file_check() {
+    unconfirmed_github(Unconfirmed::SameStamp).await;
+}
+
+#[tokio::test]
+async fn a_link_to_a_github_directory_cannot_activate_an_unconfirmed_reinstall() {
+    unconfirmed_github(Unconfirmed::SharedDirectory).await;
+}
+
+async fn unconfirmed_github(case: Unconfirmed) {
+    let mut f = Fixture::new().await;
+    let config = std::fs::read(&f.paths.config).unwrap();
+    let (peer, _) = f.independent();
+    let registered = ipc::query(
+        &f.paths.endpoint,
+        Operation::RegisterAndRefresh {
+            registration: peer.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(registered.error.is_none());
+    let servers = if matches!(case, Unconfirmed::SharedDirectory) {
+        // This second configuration really has a local link. Its registry
+        // cannot confirm that Herdr finished installing the shared file.
+        let (alias, _) = f.extra("alias");
+        private_json(
+            Path::new(&format!("{}.plugins", alias.env["HERDR_CONFIG_PATH"])),
+            &serde_json::json!({"result":{"plugins":[{
+                "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":f.root
+            }]}}),
+        );
+        let reply = ipc::query(
+            &f.paths.endpoint,
+            Operation::RegisterAndRefresh {
+                registration: alias,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(reply.error.is_none());
+        3
+    } else {
+        2
+    };
+    f.observed(servers).await;
+    status(&mut f._dir, &f.paths.endpoint, |v| {
+        v["observation"]["complete"] == true
+    })
+    .await;
+    if matches!(case, Unconfirmed::NoInstaller) {
+        f.publish("new-commit");
+    } else {
+        let mut plan = f.plan(1000);
+        if matches!(case, Unconfirmed::SameStamp | Unconfirmed::SharedDirectory) {
+            plan.publication.expected_commit = Some("old-commit".into());
+            plan.previous_source = Some(herdr_idle_inhibitor::herdr::protocol::PluginSource {
+                resolved_commit: Some("old-commit".into()),
+                installed_unix_ms: Some(1000),
+            });
+        }
+        let job = f.worker(&plan);
+        marker(&mut f._dir, &job.join("ready.json")).await;
+        f.replace_file();
+        f.set_source(serde_json::json!({"kind":"github", "resolved_commit":"old-commit", "installed_unix_ms":1000}), true);
+        f.finished(false).await;
+    }
+    // An unrelated, already running image witnesses completion of a scan
+    // without causing a switch. The incomplete install must not get a worker.
+    let request = Operation::DeferUpdate {
+        plugin_root: peer.plugin_root,
+        digest: f.old.digest.clone(),
+    };
+    assert!(
+        ipc::query(&f.paths.endpoint, request)
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            assert!(
+                !f.paths.state.join("updates").exists(),
+                "unconfirmed file selected as a local rebuild"
+            );
+            let reply = ipc::query(&f.paths.endpoint, Operation::GetStatus { details: true })
+                .await
+                .unwrap();
+            let info = reply.details.unwrap().runtime.unwrap();
+            assert_eq!(info.digest, f.old.digest);
+            if info.deferred_updates.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("scan never completed");
+    f.verify_owner(servers, true, &config).await;
+}
+
+#[tokio::test]
 async fn identical_artifact_does_not_restart_the_cached_owner() {
     let mut fixture = Fixture::new().await;
     let before = status(&mut fixture._dir, &fixture.paths.endpoint, |_| true).await;
@@ -698,6 +970,167 @@ async fn activation_during_publication_is_replayed_before_the_gate_opens() {
     ipc::query(&fixture.paths.endpoint, Operation::PrepareUpgrade)
         .await
         .unwrap();
+}
+
+// The shared owner serves A. Herdr has already installed B once, but now
+// publishes B's GitHub build in a new checkout rather than replacing files
+// at the previously registered path. B has not sent a hook to this owner.
+async fn publish_checkout(enabled: bool) {
+    let mut f = Fixture::new().await;
+    let config = std::fs::read(&f.paths.config).unwrap();
+    let before = f.observed(1).await;
+    let checkout = f._dir.path().join("new-checkout");
+    let (registration, calls) = f.extra_at("publisher", checkout.clone());
+    let mut plan = f.plan(5000);
+    plan.source_root = Some(checkout.clone());
+    plan.base = registration.clone();
+    plan.base.plugin_root = f._dir.path().join("previous-checkout");
+    plan.publication.plugin_root = plan.base.plugin_root.clone();
+    plan.publication.executable = cache::installed(&plan.base.plugin_root);
+    let installed = cache::installed(&checkout);
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::copy(&f.candidate.path, &installed).unwrap();
+    let registry = PathBuf::from(format!("{}.plugins", registration.env["HERDR_CONFIG_PATH"]));
+    private_json(
+        &registry,
+        &serde_json::json!({"result":{"plugins":[{
+            "plugin_id":"herdr-idle-inhibitor", "enabled":enabled, "plugin_root":checkout,
+            "source":{"kind":"github","resolved_commit":"new-commit"}
+        }]}}),
+    );
+    let directory = f.worker(&plan);
+    f.finished(true).await;
+    assert!(directory.join("complete.json").is_file());
+    let servers = if enabled { 2 } else { 1 };
+    let after = f.observed(servers).await;
+    assert_eq!(
+        after.status["monitor"]["instance_id"] != before.status["monitor"]["instance_id"],
+        enabled
+    );
+    let info = f.verify_owner(servers, !enabled, &config).await;
+    if enabled {
+        assert_eq!(info.source, installed);
+        assert!(info.registrations.contains(&registration));
+        assert!(calls.load(Ordering::SeqCst) > 0);
+    } else {
+        assert_eq!(
+            info.deferred_updates.get(&checkout),
+            Some(&f.candidate.digest)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn github_update_activates_the_newly_registered_build_checkout() {
+    publish_checkout(true).await;
+}
+
+#[tokio::test]
+async fn disabled_github_update_defers_the_newly_registered_build_checkout() {
+    publish_checkout(false).await;
+}
+
+// Identical bytes and revision can already be present before Herdr publishes
+// the new installation. The old record is disabled in both cases. At a fixed
+// destination only the replacement record authorizes immediate activation.
+async fn reinstall_same_commit(moved: bool) {
+    use std::fs;
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let previous = f._dir.path().join("previous-checkout");
+    let checkout = f._dir.path().join("prepared-checkout");
+    let destination = if moved { &checkout } else { &previous };
+    let (peer, calls) = f.extra_at("publisher", destination.clone());
+    for root in [&previous, &checkout] {
+        let path = cache::installed(root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(&f.candidate.path, path).unwrap();
+    }
+    let registry = format!("{}.plugins", peer.env["HERDR_CONFIG_PATH"]);
+    let reads = format!("{registry}.reads");
+    fs::write(&reads, b"").unwrap();
+    let publish = |root: &Path, enabled: bool, stamp: u64| {
+        let next = tempfile::NamedTempFile::new_in(root).unwrap();
+        private_json(
+            next.path(),
+            &serde_json::json!({"result":{"plugins":[{
+                "plugin_id":"herdr-idle-inhibitor", "enabled":enabled, "plugin_root":root,
+                "source":{"kind":"github", "resolved_commit":"same", "installed_unix_ms":stamp}
+            }]}}),
+        );
+        next.persist(&registry).unwrap();
+    };
+    publish(&previous, false, 1000);
+    herdr_idle_inhibitor::runtime::update::prepare_from(
+        f.paths.clone(),
+        cache::installed(&checkout),
+        peer,
+        checkout.clone(),
+        Some("same".into()),
+    )
+    .await
+    .unwrap();
+    // One registry read during preparation, then at least one worker poll.
+    status(&mut f._dir, &f.paths.endpoint, |_| {
+        fs::metadata(&reads).unwrap().len() >= 2
+    })
+    .await;
+    // The clock can move backwards. A new directory needs no clock change.
+    publish(destination, !moved, if moved { 1000 } else { 900 });
+    gate_released(&mut f._dir, &f.paths, Duration::from_secs(5)).await;
+    if moved {
+        let info = f.verify_owner(1, true, &config).await;
+        assert_eq!(
+            info.deferred_updates,
+            BTreeMap::from([(checkout, f.candidate.digest.clone())])
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    } else {
+        let after = status(&mut f._dir, &f.paths.endpoint, |_| true).await;
+        assert!(
+            after
+                .details
+                .unwrap()
+                .runtime
+                .unwrap()
+                .deferred_updates
+                .is_empty(),
+            "accepted the old disabled row"
+        );
+        let info = f.verify_owner(2, false, &config).await;
+        assert_eq!(info.source, cache::installed(&previous));
+        assert!(calls.load(Ordering::SeqCst) > 0);
+    }
+}
+
+#[tokio::test]
+async fn reinstalling_the_same_commit_and_bytes_waits_for_the_published_checkout() {
+    reinstall_same_commit(true).await;
+}
+
+#[tokio::test]
+async fn reinstalling_the_same_commit_in_place_requires_a_changed_install_stamp() {
+    reinstall_same_commit(false).await;
+}
+
+#[tokio::test]
+async fn a_missing_build_revision_cannot_confirm_the_old_github_checkout() {
+    let mut f = Fixture::new().await;
+    let config = std::fs::read(&f.paths.config).unwrap();
+    // A failed `git rev-parse` isn't evidence that this GitHub installation
+    // is a revisionless link. Do not start a worker that can accept the old row.
+    let result = herdr_idle_inhibitor::runtime::update::prepare_from(
+        f.paths.clone(),
+        f.old.path.clone(),
+        f.registration.clone(),
+        f._dir.path().to_owned(),
+        None,
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(!f.paths.state.join("updates").exists());
+    f.verify_owner(1, true, &config).await;
 }
 
 #[tokio::test]
@@ -841,10 +1274,10 @@ async fn failed_new_process_restores_the_previous_cached_artifact_and_pause() {
 
 #[tokio::test]
 async fn resident_monitor_detects_same_version_file_replacement_without_herdr_events() {
-    let mut fixture = Fixture::new().await;
+    let mut fixture = Fixture::linked(true).await;
     let before = status(&mut fixture._dir, &fixture.paths.endpoint, |_| true).await;
     let config = std::fs::read(&fixture.paths.config).unwrap();
-    fixture.publish("new-commit"); // No startup, event hook or prepare-worker call.
+    fixture.replace_file(); // No registry edit, startup, event hook or installer.
     let after = status(&mut fixture._dir, &fixture.paths.endpoint, |v| {
         v["monitor"]["instance_id"] != before.status["monitor"]["instance_id"]
             && v["observation"]["work"] == "working"
@@ -860,6 +1293,7 @@ async fn resident_monitor_detects_same_version_file_replacement_without_herdr_ev
     );
     assert_eq!(std::fs::read(&fixture.paths.config).unwrap(), config);
     assert_eq!(after.status["control"]["paused"], true);
+    gate_released(&mut fixture._dir, &fixture.paths, Duration::from_secs(5)).await;
     ipc::query(&fixture.paths.endpoint, Operation::PrepareUpgrade)
         .await
         .unwrap();
@@ -1280,3 +1714,182 @@ mod recovery;
 
 #[path = "upgrade_process/disabled.rs"]
 mod disabled;
+
+#[tokio::test]
+async fn publishing_an_enabled_build_cannot_order_the_live_owner_to_stop() {
+    check_publication_decision(false).await;
+}
+
+#[tokio::test]
+async fn the_current_monitor_can_keep_running_despite_different_verified_bytes() {
+    check_publication_decision(true).await;
+}
+
+async fn check_publication_decision(keep: bool) {
+    let mut f = Fixture::new().await;
+    let reply = f.observed(1).await;
+    ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
+        .await
+        .unwrap();
+    assert!(f.monitor_exit().await.success());
+    // A responsive owner can describe itself but decline to authorize any
+    // change. A plain status response must never count as a switch decision.
+    let owner = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(f.paths.runtime.join("owner.lock"))
+        .unwrap();
+    owner.try_lock().unwrap();
+    let listener = peer::listen(&f.paths.endpoint);
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let peer = tokio::spawn(async move {
+        loop {
+            let mut stream = listener.accept().await.unwrap();
+            let req: serde_json::Value = peer::read(&mut stream).await.unwrap();
+            let op = &req["operation"];
+            log.lock().unwrap().push(op.clone());
+            if op["type"] == "PrepareUpgrade" || op["type"] == "TakeHandoff" {
+                break;
+            }
+            let mut response = serde_json::to_value(&reply).unwrap();
+            response["request_id"] = req["request_id"].clone();
+            if keep && op["type"] == "UpdatePublished" {
+                response["update"] = serde_json::json!(ipc::UpdateDecision::Keep);
+            }
+            stream
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let job = f.prepare(None).await;
+    let (queued, _) = f.extra("queued");
+    if keep {
+        // Keeping an existing process needs no restartable fallback. Also
+        // make sure that its live reply, not the candidate, drains the queue.
+        std::fs::remove_file(&f.old.path).unwrap();
+        assert!(
+            herdr_idle_inhibitor::runtime::update::queue_if_pending(&f.paths, &queued)
+                .await
+                .unwrap()
+        );
+    }
+    f.publish("new-commit");
+    f.finished(keep).await;
+    peer.abort();
+    let requests = requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|op| op["type"] != "PrepareUpgrade" && op["type"] != "TakeHandoff"),
+        "{requests:?}"
+    );
+    let notice = requests
+        .iter()
+        .find(|op| op["type"] == "UpdatePublished")
+        .expect("missing publication notice");
+    assert_eq!(notice["enabled"], true);
+    assert_eq!(notice["plugin_root"], serde_json::json!(f.root));
+    assert_eq!(notice["digest"], f.candidate.digest);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|op| op["type"] == "UpdatePublished")
+            .count(),
+        1
+    );
+    assert_eq!(job.join("complete.json").exists(), keep);
+    if keep {
+        let registered: Vec<_> = requests
+            .iter()
+            .filter_map(|op| op.get("registration"))
+            .collect();
+        assert_eq!(registered, [&serde_json::json!(queued)]);
+        assert_eq!(
+            std::fs::read_dir(f.paths.runtime.join("pending"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+    assert!(!job.join("resume.json").exists());
+}
+
+#[tokio::test]
+async fn only_the_latest_resident_decision_can_transfer_the_final_monitor_state() {
+    let mut f = Fixture::new().await;
+    let initial = f.observed(1).await;
+    let instance = initial.status["monitor"]["instance_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let endpoint = f.paths.endpoint.clone();
+    let notice = |enabled| Operation::UpdatePublished {
+        instance_id: instance.clone(),
+        plugin_root: f.root.clone(),
+        digest: f.candidate.digest.clone(),
+        enabled,
+    };
+    let transfer = |id| Operation::TakeHandoff {
+        instance_id: instance.clone(),
+        publication_id: id,
+    };
+    let first = ipc::query(&endpoint, notice(true)).await.unwrap();
+    assert_eq!(first.update, Some(ipc::UpdateDecision::Replace));
+    // Neither the notice nor a stale or missing decision may stop a cached owner.
+    assert!(
+        ipc::query(&endpoint, transfer(None))
+            .await
+            .unwrap()
+            .error
+            .is_some()
+    );
+    let disabled = ipc::query(&endpoint, notice(false)).await.unwrap();
+    assert_eq!(disabled.update, Some(ipc::UpdateDecision::Defer));
+    assert!(
+        ipc::query(&endpoint, transfer(Some(first.request_id)))
+            .await
+            .unwrap()
+            .error
+            .is_some()
+    );
+    let accepted = ipc::query(&endpoint, notice(true)).await.unwrap();
+    assert_eq!(accepted.update, Some(ipc::UpdateDecision::Replace));
+    let foreign = Operation::TakeHandoff {
+        instance_id: "another".into(),
+        publication_id: Some(accepted.request_id.clone()),
+    };
+    assert!(
+        ipc::query(&endpoint, foreign)
+            .await
+            .unwrap()
+            .error
+            .is_some()
+    );
+    let (late, _) = f.extra("late");
+    let ack = ipc::query(
+        &endpoint,
+        Operation::RegisterAndRefresh {
+            registration: late.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ack.error.is_none());
+    assert_eq!(ack.status["monitor"]["instance_id"], instance);
+    let transferred = ipc::query(&endpoint, transfer(Some(accepted.request_id)))
+        .await
+        .unwrap();
+    assert!(transferred.error.is_none());
+    assert!(
+        transferred
+            .details
+            .unwrap()
+            .runtime
+            .unwrap()
+            .registrations
+            .contains(&late)
+    );
+    assert!(f.monitor_exit().await.success());
+}

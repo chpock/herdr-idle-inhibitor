@@ -9,7 +9,7 @@ use crate::{
         config::ConfigStore,
         ipc::{
             DesktopSession, Details, Incoming, Operation, Outgoing, ROOT_LIMIT, Reply, RuntimeInfo,
-            ServerRow, validate_publication,
+            ServerRow, UpdateDecision, validate_publication,
         },
         paths::Paths,
         singleton::Owner,
@@ -49,6 +49,7 @@ struct Root {
     last_enabled: Option<(u64, u64)>, // confirmation time and wake generation
     endpoints: BTreeSet<String>,
     registered: BTreeSet<String>,
+    managed: bool,
     relinked: bool,
     update_check: UpdateCheck,
     legacy: bool,
@@ -58,13 +59,29 @@ impl Root {
         self.registered.union(&self.endpoints)
     }
 
-    fn eligible_for_update(&self) -> bool {
-        self.enabled == Some(true) && self.update_check == UpdateCheck::Current
+    fn eligible_for_update(&self, deferred: &BTreeMap<std::path::PathBuf, String>) -> bool {
+        self.enabled == Some(true)
+            && self.update_check == UpdateCheck::Current
+            && (!self.managed || deferred.contains_key(&self.registration.plugin_root))
     }
 
-    fn record_path(&mut self, path: std::path::PathBuf, deferred: bool, recheck_at: u64) {
+    fn record_path(
+        &mut self,
+        path: std::path::PathBuf,
+        managed: bool,
+        deferred: bool,
+        recheck_at: u64,
+    ) {
+        // An installation can change type without changing directory. A
+        // GitHub checkout needs installer confirmation even at the old path.
+        self.managed = managed;
+        if managed {
+            self.relinked = false;
+        }
         if self.registration.plugin_root != path {
-            self.relinked = !deferred;
+            // Herdr may report a GitHub checkout long after another build
+            // superseded it. Only a local relink is itself an update request.
+            self.relinked = !managed && !deferred;
             if deferred {
                 self.update_check = UpdateCheck::Due;
                 self.due = recheck_at;
@@ -217,28 +234,31 @@ struct StagedUpdate {
     direct: bool,
 }
 
+struct Approval {
+    request_id: String,
+    scan: Option<(String, std::path::PathBuf)>,
+}
+
 enum ResultEvent {
     Root {
         key: String,
         generation: u64,
         discovery: anyhow::Result<Vec<String>>,
+        // The directory and the enabled flag come from one plugin.list row.
+        // A switch must never use the old flag for a newly reported path.
+        source_change: Option<(std::path::PathBuf, bool)>,
         eligibility: Result<bool, (protocol::Failure, PeerCursor, Vec<String>)>,
     },
     StartupRetry {
         key: String,
         generation: u64,
-        installation: Result<Option<(std::path::PathBuf, bool)>, protocol::Failure>,
+        installation: Result<Option<protocol::Installation>, protocol::Failure>,
     },
     Snapshot {
         endpoint: String,
         generation: u64,
         request: u64,
         result: Result<Vec<Agent>, protocol::Failure>,
-    },
-    RootPath {
-        key: String,
-        generation: u64,
-        path: std::path::PathBuf,
     },
     Update {
         tracker: SourceTracker,
@@ -416,14 +436,17 @@ pub struct Controller {
     snapshot_jobs: BTreeMap<(String, u64, u64), tokio::task::AbortHandle>,
     root_jobs: BTreeMap<(String, u64), tokio::task::AbortHandle>,
     version_jobs: tokio::task::JoinSet<(String, u64, Option<String>)>,
+    // The helper must refer to this instance's latest positive decision.
+    // A publication notice alone never stops the monitor.
+    approved_publication: Option<Approval>,
     upgrade_write: Option<tokio::sync::oneshot::Receiver<()>>,
     executable: std::path::PathBuf,
     executable_digest: String,
     source: std::path::PathBuf,
     source_tracker: Option<SourceTracker>,
     update_due: u64,
+    update_after: String,
     update_ticket: Option<crate::runtime::update::Ticket>,
-    update_source: Option<(std::path::PathBuf, String)>,
     deferred_updates: BTreeMap<std::path::PathBuf, String>,
     // Track the initiating registration for each forced check. A new
     // notification cancels the claim even if it names the same bytes again.
@@ -486,14 +509,15 @@ impl Controller {
             snapshot_jobs: BTreeMap::new(),
             root_jobs: BTreeMap::new(),
             version_jobs: tokio::task::JoinSet::new(),
+            approved_publication: None,
             upgrade_write: None,
             executable,
             executable_digest,
             source_tracker: Some(tracker),
             source,
             update_due: now,
+            update_after: String::new(),
             update_ticket: None,
-            update_source: None,
             deferred_updates: boot.deferred_updates,
             updates_in_scan: BTreeMap::new(),
             rejected_updates: boot.rejected_updates,
@@ -643,14 +667,14 @@ impl Controller {
             }),
         }
     }
-    fn register(&mut self, r: Registration, now: u64) -> anyhow::Result<()> {
+    fn register(&mut self, r: Registration, now: u64) -> anyhow::Result<bool> {
         r.validate()?;
         self.insert_registration(r, now)
     }
 
     // Live requests require a present CLI. A validated handoff can also
     // contain known sockets whose CLI disappeared after retirement.
-    fn insert_registration(&mut self, mut r: Registration, now: u64) -> anyhow::Result<()> {
+    fn insert_registration(&mut self, mut r: Registration, now: u64) -> anyhow::Result<bool> {
         r.endpoint = crate::herdr::discovery::normalize_endpoint(&r.endpoint)?;
         anyhow::ensure!(
             self.roots.len() < ROOT_LIMIT || self.roots.contains_key(&r.root_key()),
@@ -668,9 +692,10 @@ impl Controller {
             self.desktop = r.desktop.clone();
         }
         let key = r.root_key();
-        let r_key = key.clone();
         let endpoint = r.endpoint.clone();
-        if !self.roots.contains_key(&key) {
+        let added = if let Some(root) = self.roots.get_mut(&key) {
+            root.registered.insert(endpoint.clone())
+        } else {
             self.scope_established = false;
             self.roots.insert(
                 key,
@@ -689,15 +714,14 @@ impl Controller {
                     last_enabled: None,
                     endpoints: BTreeSet::new(),
                     registered: BTreeSet::from([endpoint.clone()]),
+                    managed: false,
                     relinked: false,
                     update_check: UpdateCheck::Current,
                     legacy: false,
                 },
             );
-        }
-        if let Some(root) = self.roots.get_mut(&r_key) {
-            root.registered.insert(endpoint.clone());
-        }
+            true
+        };
         self.servers
             .entry(endpoint.clone())
             .or_insert_with(|| Server::new(now, self.server_epoch));
@@ -711,12 +735,15 @@ impl Controller {
                 s.trigger = "hook";
             }
         }
-        Ok(())
+        Ok(added)
     }
     fn control(&mut self, incoming: Incoming, now: u64, native: &mpsc::Sender<NativeCommand>) {
         let mut details = false;
         let readonly = matches!(incoming.request.operation, Operation::GetStatus { .. });
-        let retiring = matches!(incoming.request.operation, Operation::PrepareUpgrade);
+        let mut update = None;
+        let mut scan = None;
+        let mut registration_added = false;
+        let mut retiring = false;
         if !readonly {
             self.observe_gap(now);
         }
@@ -726,7 +753,9 @@ impl Controller {
                 details = d;
                 Ok(())
             }
-            Operation::RegisterAndRefresh { registration } => self.register(registration, now),
+            Operation::RegisterAndRefresh { registration } => self
+                .register(registration, now)
+                .map(|added| registration_added = added),
             Operation::SetPaused { paused } => self.config.set_paused(paused),
             Operation::ApplySettings { patch } => self.config.apply_settings(patch),
             Operation::ReloadSettings => self.config.reload().map(|()| self.reconcile_servers(now)),
@@ -734,11 +763,61 @@ impl Controller {
                 plugin_root,
                 digest,
             } => self.defer_update(plugin_root, digest, now),
+            Operation::UpdatePublished {
+                instance_id,
+                plugin_root,
+                digest,
+                enabled,
+            } => self
+                .published(&instance_id, plugin_root, digest, enabled, now)
+                .map(|decision| update = Some(decision)),
+            Operation::ScanChecked {
+                instance_id,
+                root_key,
+                plugin_root,
+                digest,
+                deferred,
+            } => self
+                .checked_image(&instance_id, &root_key, &plugin_root, digest, deferred)
+                .map(|decision| {
+                    scan = Some((root_key, plugin_root));
+                    update = Some(decision);
+                }),
+            Operation::TakeHandoff {
+                instance_id,
+                publication_id,
+            } => {
+                let accepted = match publication_id {
+                    Some(id) => self.approved_publication.as_ref().is_some_and(|approval| {
+                        approval.request_id == id
+                            && approval
+                                .scan
+                                .as_ref()
+                                .is_none_or(|(key, path)| self.scan_eligible(key, path))
+                    }),
+                    None => !self.executable.starts_with(self.paths.state.join("bin")),
+                };
+                if instance_id != self.instance || !accepted {
+                    Err(anyhow::anyhow!("no matching handoff decision"))
+                } else {
+                    retiring = true;
+                    details = true;
+                    Ok(())
+                }
+            }
             Operation::PrepareUpgrade => {
+                retiring = true;
                 details = true;
                 Ok(())
             }
         };
+        if let Some(decision) = update {
+            self.approved_publication = (decision == UpdateDecision::Replace).then(|| Approval {
+                request_id: incoming.request.request_id.clone(),
+                scan,
+            });
+            details = true;
+        }
         if !readonly && !retiring {
             self.evaluate(now, native);
         }
@@ -769,6 +848,8 @@ impl Controller {
             status: serde_json::to_value(self.status(now)).unwrap(),
             error,
             details,
+            update,
+            registration_added,
         };
         if retiring {
             if crate::runtime::update::check_retirement(&reply).is_ok() {
@@ -789,6 +870,7 @@ impl Controller {
                 "Monitor state cannot be restored; update cancelled",
             ));
             reply.details = None;
+            reply.update = None;
         }
         let _ = incoming.reply.send(Outgoing {
             reply,
@@ -809,6 +891,73 @@ impl Controller {
         self.roots.get_mut(&key).unwrap().legacy = true;
         Ok(())
     }
+    // Multiple Herdr configurations can name the same installed file. A
+    // local link cannot authorize a GitHub checkout on another one's behalf.
+    fn can_scan(&self, r: &Root) -> bool {
+        r.eligible_for_update(&self.deferred_updates)
+            && (r.managed
+                || !self.roots.values().any(|other| {
+                    other.managed && other.registration.plugin_root == r.registration.plugin_root
+                }))
+    }
+
+    fn scan_eligible(&self, key: &str, root: &std::path::Path) -> bool {
+        self.roots
+            .get(key)
+            .is_some_and(|r| r.registration.plugin_root == root && self.can_scan(r))
+    }
+
+    fn checked_image(
+        &mut self,
+        instance: &str,
+        key: &str,
+        root: &std::path::Path,
+        digest: String,
+        deferred: Option<String>,
+    ) -> anyhow::Result<UpdateDecision> {
+        anyhow::ensure!(instance == self.instance, "scan for another monitor");
+        validate_publication(root, &digest)?;
+        if self.deferred_updates.get(root) != deferred.as_ref() {
+            return Ok(UpdateDecision::Keep);
+        }
+        if deferred.is_some_and(|expected| expected != digest) {
+            if let Some(tracker) = &mut self.source_tracker {
+                tracker.record_mismatch(root, digest);
+                self.deferred_updates.remove(root);
+            }
+            return Ok(UpdateDecision::Keep);
+        }
+        // The controller can learn about a withdrawal or relink while the
+        // helper waits for the gate or reads a stale CLI snapshot.
+        if !self.scan_eligible(key, root) || digest == self.executable_digest {
+            return Ok(UpdateDecision::Keep);
+        }
+        Ok(UpdateDecision::Replace)
+    }
+
+    // Installation and local file detection provide evidence, not a stop
+    // command. Only this instance can authorize transfer of its final state.
+    fn published(
+        &mut self,
+        instance: &str,
+        root: std::path::PathBuf,
+        digest: String,
+        enabled: bool,
+        now: u64,
+    ) -> anyhow::Result<UpdateDecision> {
+        anyhow::ensure!(instance == self.instance, "publication for another monitor");
+        validate_publication(&root, &digest)?;
+        if !enabled {
+            self.defer_update(root, digest, now)?;
+            return Ok(UpdateDecision::Defer);
+        }
+        if digest == self.executable_digest {
+            self.deferred_updates.remove(&root);
+            self.updates_in_scan.remove(&root);
+            return Ok(UpdateDecision::Keep);
+        }
+        Ok(UpdateDecision::Replace)
+    }
     fn defer_update(
         &mut self,
         plugin_root: std::path::PathBuf,
@@ -824,6 +973,7 @@ impl Controller {
                 || self.deferred_updates.contains_key(&plugin_root),
             "too many deferred installations"
         );
+        self.approved_publication = None;
         for r in self
             .roots
             .values_mut()
@@ -833,16 +983,6 @@ impl Controller {
             // The publication supersedes even an earlier, not-yet-scanned relink.
             r.relinked = false;
             r.due = now;
-        }
-        // A notice supersedes the running worker's decision for this
-        // directory, even if it published different bytes. A subsequent
-        // queue error is still reported, but does not reject the old image.
-        if self
-            .update_source
-            .as_ref()
-            .is_some_and(|(path, _)| *path == crate::runtime::cache::installed(&plugin_root))
-        {
-            self.update_source = None;
         }
         self.updates_in_scan.remove(&plugin_root);
         self.deferred_updates.insert(plugin_root, digest);
@@ -856,14 +996,13 @@ impl Controller {
                         "update_failed",
                         "Automatic monitor replacement failed; inspect application logs",
                     ));
-                    if let Some((_, digest)) = self.update_source.take() {
+                    if let Some(digest) = ticket.rejected_digest(status) {
                         self.rejected_updates.insert(digest.clone());
                         if let Some(tracker) = &mut self.source_tracker {
                             tracker.reject(digest);
                         }
                     }
                 }
-                self.update_source = None;
                 self.update_ticket = None;
             } else {
                 return;
@@ -878,47 +1017,67 @@ impl Controller {
         self.update_due = now + 5000;
         // Inspect each installed file once. If B has just relinked to the
         // file already used by A, B's registry must authorize that switch.
-        // Keep the existing scan order between unrelated installations.
-        let mut slots = BTreeMap::<_, Option<usize>>::new();
-        let mut selected: Vec<&Root> = Vec::new();
-        for r in self.roots.values() {
-            let source = crate::runtime::cache::installed(&r.registration.plugin_root);
-            let slot = slots.entry(source).or_insert(None);
-            if !r.eligible_for_update() {
-                continue;
-            }
-            match *slot {
-                None => {
-                    *slot = Some(selected.len());
-                    selected.push(r);
-                }
-                Some(i) if r.relinked && !selected[i].relinked => selected[i] = r,
-                Some(_) => (),
-            }
-        }
-        tracker.retain_sources(|path| slots.contains_key(path));
-        let mut roots = Vec::with_capacity(selected.len());
-        for r in selected {
+        // Only one worker can run at a time. Start after the last attempt
+        // so a temporarily unconfirmable edit cannot starve other updates.
+        use std::ops::Bound::{Excluded, Unbounded};
+        let after = &self.update_after;
+        let order = self
+            .roots
+            .range::<String, _>((Excluded(after), Unbounded))
+            .chain(self.roots.range::<String, _>(..=after));
+        let mut sources = BTreeSet::new();
+        let mut relinks = BTreeSet::new();
+        let mut roots = Vec::new();
+        for (key, r) in order {
             let root = &r.registration.plugin_root;
             let source = crate::runtime::cache::installed(root);
+            sources.insert(source.clone());
+            if !self.can_scan(r) {
+                continue;
+            }
             let expected = self.deferred_updates.get(root).cloned();
-            let forced = r.relinked || expected.is_some();
-            if forced {
+            if r.relinked {
+                relinks.insert(source.clone());
+            }
+            if r.relinked || expected.is_some() {
                 self.updates_in_scan
-                    .insert(root.clone(), r.registration.root_key());
+                    .entry(root.clone())
+                    .or_insert_with(|| key.clone());
                 tracker.retry(&source);
             }
-            roots.push((source, r.registration.clone(), r.legacy, expected, forced));
+            roots.push((
+                source,
+                r.registration.clone(),
+                r.legacy,
+                expected,
+                r.relinked,
+            ));
         }
+        tracker.retain_sources(|path| sources.contains(path));
+        let rotating = !after.is_empty();
         let state = self.paths.state.clone();
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {
             let mut candidate = None;
-            for (source, registration, direct, expected, forced) in roots {
-                let Ok(Some(sample)) = tracker.inspect_installed(&source) else {
+            let mut samples = BTreeMap::new();
+            for (source, registration, direct, expected, relinked) in roots {
+                let slot = samples
+                    .entry(source.clone())
+                    .or_insert_with(|| tracker.inspect_installed(&source).ok().flatten());
+                let Some(sample) = slot.take() else { continue };
+                // Keep the registration order even for a shared path. Only
+                // the initiator may switch to an unchanged relink. After a
+                // failed attempt any eligible peer can confirm a real edit.
+                let relink = relinks.contains(&source);
+                if relink && !relinked && (!rotating || !tracker.rebuilt(&sample)) {
+                    *slot = Some(sample);
+                    tracker.retry(&source);
                     continue;
-                };
-                if expected.is_some_and(|digest| digest != sample.image.digest) {
+                }
+                if expected
+                    .as_ref()
+                    .is_some_and(|digest| *digest != sample.image.digest)
+                {
                     // Remember the mismatch, so a peer cannot later select
                     // these same bytes as a new developer build.
                     tracker.record_installed(sample);
@@ -936,14 +1095,14 @@ impl Controller {
                     }));
                     break;
                 }
-                if forced {
+                if relink || expected.is_some() {
                     tracker.retry(&source);
                 }
             }
             let _ = tx.blocking_send(ResultEvent::Update { tracker, candidate });
         });
     }
-    fn launch_staged(&mut self, staged: StagedUpdate, tracker: &mut SourceTracker) {
+    fn launch_staged(&mut self, staged: StagedUpdate) {
         let StagedUpdate {
             image,
             sample,
@@ -954,12 +1113,13 @@ impl Controller {
         // Herdr can report a relink or withdrawal while we copy the file.
         // A worker for an obsolete registration could reject an image still
         // valid for another configuration.
-        let current = &self.roots[&key];
-        if !current.eligible_for_update()
-            || current.registration.plugin_root != registration.plugin_root
-        {
+        if !self.scan_eligible(&key, &registration.plugin_root) {
             return;
         }
+        let deferred = self
+            .deferred_updates
+            .get(&registration.plugin_root)
+            .cloned();
         let plan = crate::runtime::update::Plan {
             paths: self.paths.clone(),
             publication: crate::runtime::update::Publication {
@@ -970,20 +1130,23 @@ impl Controller {
             },
             candidate: image,
             base: registration,
-            handoff: Some(Handoff::captured(self.runtime_info())),
-            prepare: false,
+            scan: Some(crate::runtime::update::Scan {
+                instance_id: self.instance.clone(),
+                deferred,
+            }),
             direct,
             discover_root: false,
             source_root: None,
+            previous_source: None,
             timeout_ms: 30_000,
         };
         match crate::runtime::update::launch(&plan, &self.executable) {
             Ok(ticket) => {
-                // Keep the relink with its initiating registry until launch.
-                // A failed launch must not force an unrelated peer to retry.
-                self.roots.get_mut(&key).unwrap().relinked = false;
-                tracker.record_installed(sample);
-                self.update_source = Some((plan.publication.executable, plan.publication.digest));
+                // Staging does not confirm publication. Keep the previous
+                // baseline and any relink with its initiating registration:
+                // a missing registry row must not consume an edit. A verified
+                // switch starts a new tracker; a failed probe rejects its bytes.
+                self.update_after = key;
                 self.update_ticket = Some(ticket);
             }
             Err(_) => {
@@ -1163,6 +1326,7 @@ impl Controller {
             let mut retry = r.retry.clone();
             let job_key = (key.clone(), generation);
             let legacy = r.legacy;
+            let was_managed = r.managed;
             let job = tokio::spawn(async move {
                 let discovery = if legacy {
                     Ok(vec![registration.endpoint.clone()])
@@ -1178,27 +1342,28 @@ impl Controller {
                     &registration.endpoint,
                     &mut retry,
                 );
-                let eligibility = match protocol::installation(&peers).await {
-                    Ok(Some((path, enabled))) => {
-                        if path != registration.plugin_root {
-                            let _ = tx
-                                .send(ResultEvent::RootPath {
-                                    key: key.clone(),
-                                    generation,
-                                    path,
-                                })
-                                .await;
-                        }
-                        Ok(enabled)
+                let (source_change, eligibility) = match protocol::installation(&peers).await {
+                    Ok(Some(protocol::Installation {
+                        path,
+                        enabled,
+                        managed,
+                    })) => {
+                        let changed = path != registration.plugin_root || managed != was_managed;
+                        (changed.then_some((path, managed)), Ok(enabled))
                     }
-                    Ok(None) => Ok(false),
-                    Err(e) => Err((e, retry, peers)),
+                    // Removal also releases the checkout for a developer link.
+                    Ok(None) => (
+                        was_managed.then_some((registration.plugin_root, false)),
+                        Ok(false),
+                    ),
+                    Err(e) => (None, Err((e, retry, peers))),
                 };
                 let _ = tx
                     .send(ResultEvent::Root {
                         key,
                         generation,
                         discovery,
+                        source_change,
                         eligibility,
                     })
                     .await;
@@ -1316,6 +1481,7 @@ impl Controller {
                 key,
                 generation,
                 discovery,
+                source_change,
                 eligibility,
             } => {
                 self.root_jobs.remove(&(key.clone(), generation));
@@ -1353,6 +1519,10 @@ impl Controller {
                 r.eligibility_checked = Some(now);
                 match eligibility {
                     Ok(enabled) => {
+                        if let Some((path, managed)) = source_change {
+                            let deferred = self.deferred_updates.contains_key(&path);
+                            r.record_path(path, managed, deferred, now);
+                        }
                         // A socket can keep answering enabled while the CLI
                         // disagrees. Only an actual transition warrants an
                         // early scan; otherwise keep the five-second cadence.
@@ -1410,14 +1580,21 @@ impl Controller {
                 }
                 r.eligibility_checked = Some(now);
                 match installation {
-                    Ok(Some((path, enabled))) => {
+                    Ok(Some(protocol::Installation {
+                        path,
+                        enabled,
+                        managed,
+                    })) => {
                         let deferred = self.deferred_updates.contains_key(&path);
                         // A deferred publication still needs verification, but
                         // the retry itself must not trigger another discovery.
-                        r.record_path(path, deferred, r.due);
+                        r.record_path(path, managed, deferred, r.due);
                         r.record_enabled(enabled, now);
                     }
-                    Ok(None) => r.record_enabled(false, now),
+                    Ok(None) => {
+                        r.managed = false;
+                        r.record_enabled(false, now);
+                    }
                     Err(failure) => r.plugin_failure = Some(failure),
                 }
             }
@@ -1468,18 +1645,6 @@ impl Controller {
                     s.trigger = "poll";
                 }
             }
-            ResultEvent::RootPath {
-                key,
-                generation,
-                path,
-            } => {
-                if let Some(root) = self.roots.get_mut(&key)
-                    && root.generation == generation
-                {
-                    let deferred = self.deferred_updates.contains_key(&path);
-                    root.record_path(path, deferred, now);
-                }
-            }
             ResultEvent::Update {
                 mut tracker,
                 candidate,
@@ -1508,7 +1673,7 @@ impl Controller {
                     // even if the new notification names the same digest.
                     let root = &staged.registration.plugin_root;
                     if !self.deferred_updates.contains_key(root) || scanned.contains_key(root) {
-                        self.launch_staged(*staged, &mut tracker);
+                        self.launch_staged(*staged);
                     }
                 }
                 self.source_tracker = Some(tracker);
@@ -1907,16 +2072,7 @@ fn backoff(errors: u32) -> u64 {
 }
 
 fn initial_handoff(paths: Paths) -> Handoff {
-    Handoff {
-        paths,
-        session: DesktopSession::current(),
-        registrations: vec![],
-        legacy_endpoints: vec![],
-        effective_pause: None,
-        source: None,
-        rejected_updates: Default::default(),
-        deferred_updates: Default::default(),
-    }
+    Handoff::initial(paths, DesktopSession::current())
 }
 
 pub async fn serve(paths: Paths) -> anyhow::Result<()> {
