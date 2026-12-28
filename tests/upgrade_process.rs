@@ -109,6 +109,13 @@ fn private_json(path: &Path, value: &impl serde::Serialize) {
     std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
+
+// The fake CLI polls concurrently. Never expose a truncated registry row.
+fn publish_registry_json(path: &Path, value: &serde_json::Value) {
+    let next = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    private_json(next.path(), value);
+    next.persist(path).unwrap();
+}
 #[track_caller]
 fn status<'a>(
     diagnostics: &'a mut Diagnostics,
@@ -471,18 +478,14 @@ impl Fixture {
     }
     fn set_source(&self, source: serde_json::Value, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
-        // A concurrent fake CLI must read one complete JSON response. Writing
-        // in place makes the registry briefly empty between truncate and write.
         let registry = PathBuf::from(format!(
             "{}.plugins",
             self.registration.env["HERDR_CONFIG_PATH"]
         ));
-        let next = tempfile::NamedTempFile::new_in(self._dir.path()).unwrap();
-        private_json(
-            next.path(),
+        publish_registry_json(
+            &registry,
             &serde_json::json!({"result":{"plugins":[{"plugin_id":"herdr-idle-inhibitor","enabled":enabled,"plugin_root":self.root,"source":source}]}}),
         );
-        next.persist(registry).unwrap();
     }
 }
 
@@ -622,6 +625,21 @@ async fn cached_monitor_remains_live_until_both_files_and_registry_publish_then_
     ipc::query(&fixture.paths.endpoint, Operation::PrepareUpgrade)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn unpublished_bytes_are_not_rejected_by_a_restored_checkout_owner() {
+    let mut f = Fixture::launch(0, false, false).await;
+    let directory = f.worker(&f.plan(700));
+    marker(&mut f._dir, &directory.join("ready.json")).await;
+    assert!(f.monitor_exit().await.success());
+    // No registry change. The worker has released the installed executable
+    // for Herdr, but the new program has never been launched.
+    f.finished(false).await;
+    assert!(directory.join("error.json").is_file());
+    let info = f.observed(1).await.details.unwrap().runtime.unwrap();
+    assert_eq!(info.digest, f.old.digest);
+    assert!(!info.rejected_updates.contains(&f.candidate.digest));
 }
 
 #[tokio::test]
@@ -994,11 +1012,19 @@ async fn publish_checkout(enabled: bool) {
     private_json(
         &registry,
         &serde_json::json!({"result":{"plugins":[{
+            "plugin_id":"herdr-idle-inhibitor", "enabled":false,
+            "plugin_root":plan.base.plugin_root, "source":{"kind":"github","resolved_commit":"old"}
+        }]}}),
+    );
+    let directory = f.worker(&plan);
+    marker(&mut f._dir, &directory.join("ready.json")).await;
+    publish_registry_json(
+        &registry,
+        &serde_json::json!({"result":{"plugins":[{
             "plugin_id":"herdr-idle-inhibitor", "enabled":enabled, "plugin_root":checkout,
             "source":{"kind":"github","resolved_commit":"new-commit"}
         }]}}),
     );
-    let directory = f.worker(&plan);
     f.finished(true).await;
     assert!(directory.join("complete.json").is_file());
     let servers = if enabled { 2 } else { 1 };
@@ -1031,10 +1057,56 @@ async fn disabled_github_update_defers_the_newly_registered_build_checkout() {
     publish_checkout(false).await;
 }
 
+#[tokio::test]
+async fn a_disable_after_the_first_matching_registry_snapshot_defers_the_verified_image() {
+    let mut f = Fixture::new().await;
+    let before = f.observed(1).await;
+    f.prepare(None).await;
+    let registry = PathBuf::from(format!(
+        "{}.plugins",
+        f.registration.env["HERDR_CONFIG_PATH"]
+    ));
+    let mut disabled: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    let row = &mut disabled["result"]["plugins"][0];
+    row["source"]["resolved_commit"] = "new-commit".into();
+    row["enabled"] = false.into();
+    private_json(&registry.with_extension("plugins.next"), &disabled);
+    f.publish("new-commit");
+    f.enabled.store(false, Ordering::SeqCst);
+    f.finished(true).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&registry).unwrap()).unwrap(),
+        disabled
+    );
+    let after = f.observed(1).await;
+    assert_eq!(
+        after.status["monitor"]["instance_id"],
+        before.status["monitor"]["instance_id"]
+    );
+    let info = after.details.unwrap().runtime.unwrap();
+    assert_eq!(
+        info.deferred_updates.get(&f.root),
+        Some(&f.candidate.digest)
+    );
+}
+
 // Identical bytes and revision can already be present before Herdr publishes
-// the new installation. The old record is disabled in both cases. At a fixed
-// destination only the replacement record authorizes immediate activation.
-async fn reinstall_same_commit(moved: bool) {
+// a new installation. At a fixed destination only a replacement record
+// authorizes immediate activation, even if another worker just finished.
+enum Reinstall {
+    Moved,
+    InPlace,
+    WaitingInPlace,
+    WaitingAfterMove,
+}
+
+async fn reinstall_same_commit(case: Reinstall) {
+    let moved = matches!(case, Reinstall::Moved);
+    let overlapping = matches!(
+        case,
+        Reinstall::WaitingInPlace | Reinstall::WaitingAfterMove
+    );
     use std::fs;
     let mut f = Fixture::new().await;
     let config = fs::read(&f.paths.config).unwrap();
@@ -1051,33 +1123,57 @@ async fn reinstall_same_commit(moved: bool) {
     let reads = format!("{registry}.reads");
     fs::write(&reads, b"").unwrap();
     let publish = |root: &Path, enabled: bool, stamp: u64| {
-        let next = tempfile::NamedTempFile::new_in(root).unwrap();
-        private_json(
-            next.path(),
+        publish_registry_json(
+            Path::new(&registry),
             &serde_json::json!({"result":{"plugins":[{
                 "plugin_id":"herdr-idle-inhibitor", "enabled":enabled, "plugin_root":root,
                 "source":{"kind":"github", "resolved_commit":"same", "installed_unix_ms":stamp}
             }]}}),
         );
-        next.persist(&registry).unwrap();
     };
-    publish(&previous, false, 1000);
-    herdr_idle_inhibitor::runtime::update::prepare_from(
+    let initial = f._dir.path().join("intervening-checkout");
+    let changed_path = matches!(case, Reinstall::WaitingAfterMove);
+    if changed_path {
+        fs::create_dir(&initial).unwrap();
+    }
+    publish(if changed_path { &initial } else { &previous }, false, 1000);
+    let gate = overlapping.then(|| block_publication(&f.paths));
+    let prepare = herdr_idle_inhibitor::runtime::update::prepare_from(
         f.paths.clone(),
         cache::installed(&checkout),
         peer,
         checkout.clone(),
         Some("same".into()),
-    )
-    .await
-    .unwrap();
-    // One registry read during preparation, then at least one worker poll.
+    );
+    let intervening = async {
+        if let Some(gate) = gate {
+            // Another installer registers a different checkout while this
+            // worker waits. That directory and stamp now form the old row.
+            status(&mut f._dir, &f.paths.endpoint, |_| {
+                fs::read_dir(f.paths.state.join("updates")).is_ok_and(|mut dirs| {
+                    dirs.any(|d| d.unwrap().path().join("plan.json").is_file())
+                })
+            })
+            .await;
+            publish(&previous, false, 900);
+            drop(gate);
+        }
+    };
+    let (result, ()) = tokio::join!(prepare, intervening);
+    result.unwrap();
+    // One registry read establishes the baseline. Require a second poll of
+    // the unchanged row: the worker must not finish on the first poll.
     status(&mut f._dir, &f.paths.endpoint, |_| {
-        fs::metadata(&reads).unwrap().len() >= 2
+        fs::metadata(&reads).unwrap().len() >= 3
+            || !herdr_idle_inhibitor::runtime::update::pending(&f.paths).unwrap()
     })
     .await;
+    assert!(
+        herdr_idle_inhibitor::runtime::update::pending(&f.paths).unwrap(),
+        "accepted the previous installer's publication"
+    );
     // The clock can move backwards. A new directory needs no clock change.
-    publish(destination, !moved, if moved { 1000 } else { 900 });
+    publish(destination, !moved, if moved { 1000 } else { 800 });
     gate_released(&mut f._dir, &f.paths, Duration::from_secs(5)).await;
     if moved {
         let info = f.verify_owner(1, true, &config).await;
@@ -1106,12 +1202,22 @@ async fn reinstall_same_commit(moved: bool) {
 
 #[tokio::test]
 async fn reinstalling_the_same_commit_and_bytes_waits_for_the_published_checkout() {
-    reinstall_same_commit(true).await;
+    reinstall_same_commit(Reinstall::Moved).await;
 }
 
 #[tokio::test]
 async fn reinstalling_the_same_commit_in_place_requires_a_changed_install_stamp() {
-    reinstall_same_commit(false).await;
+    reinstall_same_commit(Reinstall::InPlace).await;
+}
+
+#[tokio::test]
+async fn a_waiting_reinstall_cannot_use_another_installers_publication() {
+    reinstall_same_commit(Reinstall::WaitingInPlace).await;
+}
+
+#[tokio::test]
+async fn a_waiting_reinstall_checks_the_checkout_registered_while_it_waited() {
+    reinstall_same_commit(Reinstall::WaitingAfterMove).await;
 }
 
 #[tokio::test]

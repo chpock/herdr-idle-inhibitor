@@ -672,6 +672,10 @@ impl Controller {
         self.insert_registration(r, now)
     }
 
+    fn conflicts_with(&self, r: &Registration) -> bool {
+        !self.roots.is_empty() && (self.desktop != r.desktop || self.bus != r.bus)
+    }
+
     // Live requests require a present CLI. A validated handoff can also
     // contain known sockets whose CLI disappeared after retirement.
     fn insert_registration(&mut self, mut r: Registration, now: u64) -> anyhow::Result<bool> {
@@ -680,7 +684,7 @@ impl Controller {
             self.roots.len() < ROOT_LIMIT || self.roots.contains_key(&r.root_key()),
             "too many roots"
         );
-        if !self.roots.is_empty() && (self.desktop != r.desktop || self.bus != r.bus) {
+        if self.conflicts_with(&r) {
             self.conflict = true;
             anyhow::bail!("conflicting desktop session context");
         }
@@ -753,7 +757,16 @@ impl Controller {
                 details = d;
                 Ok(())
             }
-            Operation::RegisterAndRefresh { registration } => self
+            // A live hook can win the first registration while the installer
+            // waits for the queue, or its ACK can be lost. Check and admit in
+            // one controller turn: stale discovery must not disable that owner.
+            Operation::ReplayRegistration { ref registration }
+                if self.conflicts_with(registration) =>
+            {
+                Err(anyhow::anyhow!("conflicting desktop session context"))
+            }
+            Operation::RegisterAndRefresh { registration }
+            | Operation::ReplayRegistration { registration } => self
                 .register(registration, now)
                 .map(|added| registration_added = added),
             Operation::SetPaused { paused } => self.config.set_paused(paused),
@@ -799,6 +812,23 @@ impl Controller {
                 };
                 if instance_id != self.instance || !accepted {
                     Err(anyhow::anyhow!("no matching handoff decision"))
+                } else {
+                    retiring = true;
+                    details = true;
+                    Ok(())
+                }
+            }
+            Operation::RetireIfEmpty {
+                instance_id,
+                unsaved_pause,
+            } => {
+                // A hook or a Pause change may have arrived since the worker
+                // saw the rejection. Never discard state it cannot restore.
+                if instance_id != self.instance
+                    || !self.roots.is_empty()
+                    || self.config.unsaved_pause() != unsaved_pause
+                {
+                    Err(anyhow::anyhow!("startup owner changed or already in use"))
                 } else {
                     retiring = true;
                     details = true;

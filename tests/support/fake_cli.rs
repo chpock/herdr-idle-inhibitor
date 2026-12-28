@@ -6,6 +6,12 @@ fn main() {
     } else if args==["plugin","list","--plugin","herdr-idle-inhibitor","--json"] {
         let path=std::env::var("HERDR_CONFIG_PATH").unwrap()+".plugins";
         let reply = std::fs::read_to_string(&path).unwrap();
+        // A registry change after Herdr took its snapshot but before the
+        // installer receives it must be visible to the next query.
+        let next = format!("{path}.next");
+        if std::path::Path::new(&next).exists() && reply.contains("new-commit") {
+            std::fs::rename(next, &path).unwrap();
+        }
         // A reinstall fixture waits until the worker actually read the old
         // publication before replacing it. Ordinary fixtures have no counter.
         let reads = format!("{path}.reads");

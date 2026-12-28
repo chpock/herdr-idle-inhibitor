@@ -188,9 +188,14 @@ async fn delayed_discovery_of_a_moved_checkout_cannot_undo_a_successful_switch()
     };
     private_json(
         &registry,
+        &serde_json::json!({"result":{"plugins":[row(&previous, false)]}}),
+    );
+    let directory = f.worker(&publication);
+    marker(&mut f._dir, &directory.join("ready.json")).await;
+    publish_registry_json(
+        &registry,
         &serde_json::json!({"result":{"plugins":[row(&checkout, false)]}}),
     );
-    f.worker(&publication);
     f.finished(true).await;
     let before = f.observed(2).await.details.unwrap().runtime.unwrap();
     assert_eq!(before.deferred_updates.get(&checkout), Some(&digest));
@@ -1141,15 +1146,44 @@ async fn disabled_first_install_never_starts_a_monitor() {
 
 #[tokio::test]
 async fn a_second_disabled_peer_does_not_require_restoring_a_retired_owner() {
-    disabled_configuration_with_stale_sibling(false).await;
+    disabled_configuration_with_stale_sibling(DisabledQueue::Empty).await;
 }
 
 #[tokio::test]
 async fn a_queued_sibling_cannot_override_the_configurations_disabled_reply() {
-    disabled_configuration_with_stale_sibling(true).await;
+    disabled_configuration_with_stale_sibling(DisabledQueue::Duplicates(1)).await;
 }
 
-async fn disabled_configuration_with_stale_sibling(queued: bool) {
+#[tokio::test]
+async fn repeated_sibling_hooks_cannot_outwait_a_confirmed_disable() {
+    disabled_configuration_with_stale_sibling(DisabledQueue::Duplicates(128)).await;
+}
+
+#[tokio::test]
+async fn unrelated_probes_cannot_override_a_disabled_peer_after_it_goes_offline() {
+    disabled_configuration_with_stale_sibling(DisabledQueue::LaterWave).await;
+}
+
+#[tokio::test]
+async fn an_earlier_wave_cannot_reuse_an_enabled_reply_after_a_fallback_disable() {
+    disabled_configuration_with_stale_sibling(DisabledQueue::EarlierWave).await;
+}
+
+#[tokio::test]
+async fn an_invalid_peer_cannot_reverse_its_configurations_later_disable() {
+    disabled_configuration_with_stale_sibling(DisabledQueue::Retry).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DisabledQueue {
+    Empty,
+    Duplicates(usize),
+    LaterWave,
+    EarlierWave,
+    Retry,
+}
+
+async fn disabled_configuration_with_stale_sibling(case: DisabledQueue) {
     let mut f = Fixture::launch(0, false, false).await;
     let mut other = f.registration.clone();
     other.plugin_root = f._dir.path().join("other-install");
@@ -1163,9 +1197,26 @@ async fn disabled_configuration_with_stale_sibling(queued: bool) {
     );
     other.endpoint = f._dir.path().join("z-disabled.sock").display().to_string();
     let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":false,"plugin_root":other.plugin_root});
+    let probes = Arc::new(AtomicUsize::new(0));
+    let count = probes.clone();
+    let stop_after = Arc::new(AtomicUsize::new(usize::MAX));
+    let limit = stop_after.clone();
+    let retry = Arc::new(AtomicUsize::new(usize::MAX));
+    let stale_after = retry.clone();
     f.servers.push(spawn_peer(
         &other.endpoint,
-        move || plugin.clone(),
+        move || {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            if n >= limit.load(Ordering::SeqCst) {
+                if n >= stale_after.load(Ordering::SeqCst) {
+                    let mut stale = plugin.clone();
+                    stale["enabled"] = true.into();
+                    return stale;
+                }
+                return serde_json::Value::Null;
+            }
+            plugin.clone()
+        },
         Arc::default(),
     ));
     // Both sockets serve the same configuration. A valid negative from
@@ -1173,12 +1224,25 @@ async fn disabled_configuration_with_stale_sibling(queued: bool) {
     let mut sibling = other.clone();
     sibling.endpoint = f._dir.path().join("stale.sock").display().to_string();
     let stale = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":other.plugin_root});
+    let sibling_calls = Arc::new(AtomicUsize::new(0));
+    let sibling_count = sibling_calls.clone();
+    let enabled_at = Arc::new(AtomicUsize::new(usize::MAX));
+    let positive = enabled_at.clone();
+    let disable_at = Arc::new(AtomicUsize::new(usize::MAX));
+    let negative = disable_at.clone();
     f.servers.push(spawn_peer(
         &sibling.endpoint,
-        move || stale.clone(),
+        move || {
+            let mut row = stale.clone();
+            let n = sibling_count.fetch_add(1, Ordering::SeqCst);
+            if n >= negative.load(Ordering::SeqCst) && n != positive.load(Ordering::SeqCst) {
+                row["enabled"] = false.into();
+            }
+            row
+        },
         Arc::default(),
     ));
-    for registration in [other, sibling.clone()] {
+    for registration in [other.clone(), sibling.clone()] {
         let reply = ipc::query(
             &f.paths.endpoint,
             Operation::RegisterAndRefresh { registration },
@@ -1190,25 +1254,82 @@ async fn disabled_configuration_with_stale_sibling(queued: bool) {
     f.observed(3).await;
     let directory = f.prepare(None).await;
     assert!(f.monitor_exit().await.success());
-    if queued {
-        assert!(update::queue_if_pending(&f.paths, &sibling).await.unwrap());
+    let before = probes.load(Ordering::SeqCst);
+    let pending = f.paths.runtime.join("pending");
+    let mut records = Vec::new();
+    let fallback = matches!(case, DisabledQueue::EarlierWave | DisabledQueue::Retry);
+    let mut held = None;
+    if fallback {
+        // Both restoration attempts must see disabled. Only the lookahead
+        // probe is stale; the subsequent ordered query sees the disable.
+        let first = sibling_calls.load(Ordering::SeqCst);
+        disable_at.store(first, Ordering::SeqCst);
+        if case == DisabledQueue::EarlierWave {
+            f.servers[1].abort();
+            let _ = (&mut f.servers[1]).await;
+            held = Some(peer::listen(&other.endpoint));
+            enabled_at.store(first + 2, Ordering::SeqCst);
+        } else {
+            stop_after.store(before, Ordering::SeqCst);
+            retry.store(before + 3, Ordering::SeqCst);
+        }
+    }
+    if case == DisabledQueue::LaterWave {
+        // Two restoration checks, then one admission reply. A later poll
+        // would fail while the stale sibling still advertises enabled.
+        stop_after.store(before + 3, Ordering::SeqCst);
+        // Put the preferred address inside the next independent probe wave.
+        records.push(sibling.clone());
+    }
+    if matches!(case, DisabledQueue::EarlierWave | DisabledQueue::LaterWave) {
+        // Fifteen unrelated sockets trigger lookahead across the pending peer.
+        for i in 0..15 {
+            let r = f.extra_registration(&format!("off-{i}"), f._dir.path().join("off"));
+            let off = serde_json::json!({
+                "plugin_id": "herdr-idle-inhibitor", "enabled": false, "plugin_root": r.plugin_root
+            });
+            f.servers
+                .push(spawn_peer(&r.endpoint, move || off.clone(), Arc::default()));
+            records.push(r);
+        }
+    }
+    match case {
+        DisabledQueue::LaterWave => records.extend([other, sibling]),
+        DisabledQueue::EarlierWave => records.extend([sibling.clone(), sibling]),
+        DisabledQueue::Retry => records.extend([other.clone(), other]),
+        DisabledQueue::Duplicates(n) => records.resize(n, sibling),
+        DisabledQueue::Empty => (),
+    }
+    if !records.is_empty() {
+        super::recovery::queue_in_replay_order(&pending, &records.iter().collect::<Vec<_>>());
     }
     f.finish_disabled(&directory).await;
     assert!(!directory.join("resume.json").exists());
     assert!(Owner::claim(f.paths.clone()).unwrap().is_some());
-    if queued {
-        assert_eq!(
-            fs::read_dir(f.paths.runtime.join("pending"))
-                .unwrap()
-                .count(),
-            1
-        );
+    drop(held);
+    if !records.is_empty() {
+        if !fallback {
+            // The two restoration checks are independent of admission. The
+            // entire queue should need only one additional negative reply.
+            assert_eq!(probes.load(Ordering::SeqCst) - before, 3);
+        }
+        assert_eq!(fs::read_dir(pending).unwrap().count(), records.len());
     }
 }
 
 #[tokio::test]
 async fn a_new_configuration_keeps_its_first_responder_across_temporary_and_disk_requests() {
+    first_responder_across_batches(false).await;
+}
+
+#[tokio::test]
+async fn disk_replay_can_observe_a_reenable_from_the_same_preferred_peer() {
+    first_responder_across_batches(true).await;
+}
+
+async fn first_responder_across_batches(reenable: bool) {
     let mut f = Fixture::launch(0, false, false).await;
+    let config = fs::read(&f.paths.config).unwrap();
     let (stale, _) = f.independent();
     let mut first = stale.clone();
     first.endpoint = f
@@ -1217,10 +1338,27 @@ async fn a_new_configuration_keeps_its_first_responder_across_temporary_and_disk
         .join("new-disabled.sock")
         .display()
         .to_string();
-    let disabled = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":false,"plugin_root":first.plugin_root});
+    // Discovery must see the same two live sockets whichever pending file
+    // is delivered first. The restored monitor also keeps the publisher.
+    private_json(
+        Path::new(&first.env["HERDR_CONFIG_PATH"]),
+        &serde_json::json!({"sessions":[
+            {"name":"first","running":true,"socket_path":first.endpoint},
+            {"name":"independent","running":true,"socket_path":stale.endpoint}
+        ]}),
+    );
+    let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":false,"plugin_root":first.plugin_root});
+    let probes = Arc::new(AtomicUsize::new(0));
+    let calls = probes.clone();
     f.servers.push(spawn_peer(
         &first.endpoint,
-        move || disabled.clone(),
+        move || {
+            let mut answer = plugin.clone();
+            if calls.fetch_add(1, Ordering::SeqCst) > 0 && reenable {
+                answer["enabled"] = true.into();
+            }
+            answer
+        },
         Arc::default(),
     ));
     let directory = f.prepare(None).await;
@@ -1237,6 +1375,18 @@ async fn a_new_configuration_keeps_its_first_responder_across_temporary_and_disk
     assert!(matches!(reply, Err(e) if e.exit == 3));
     assert!(update::queue_if_pending(&f.paths, &stale).await.unwrap());
     f.finish_disabled(&directory).await;
+    assert!(probes.load(Ordering::SeqCst) >= 2);
+    if reenable {
+        let owner = f.verify_owner(3, true, &config).await;
+        assert!(owner.registrations.contains(&first) && owner.registrations.contains(&stale));
+        assert_eq!(
+            fs::read_dir(f.paths.runtime.join("pending"))
+                .unwrap()
+                .count(),
+            0
+        );
+        return;
+    }
     assert!(!directory.join("resume.json").exists());
     assert!(Owner::claim(f.paths.clone()).unwrap().is_some());
     let pending: Vec<Registration> = fs::read_dir(f.paths.runtime.join("pending"))
@@ -1245,6 +1395,90 @@ async fn a_new_configuration_keeps_its_first_responder_across_temporary_and_disk
         .collect();
     assert_eq!(pending.len(), 2);
     assert!(pending.contains(&first) && pending.contains(&stale));
+}
+
+#[tokio::test]
+async fn disk_fallback_keeps_the_skipped_temporary_peer_before_a_stale_sibling() {
+    let mut f = Fixture::launch(0, false, false).await;
+    let (a, _) = f.independent();
+    let job = f.prepare(None).await;
+    assert!(f.monitor_exit().await.success());
+    f.servers[1].abort();
+    let _ = (&mut f.servers[1]).await;
+    let mut b = a.clone();
+    b.endpoint = f._dir.path().join("b.sock").display().to_string();
+    let mut c = a.clone();
+    c.endpoint = f._dir.path().join("c.sock").display().to_string();
+    // Prepublish all three so persisting the two temporary hooks cannot
+    // change directory order. Give the earlier disk sibling the stale reply.
+    for r in [&a, &b, &c] {
+        assert!(update::queue_if_pending(&f.paths, r).await.unwrap());
+    }
+    let pending = f.paths.runtime.join("pending");
+    let earlier = fs::read_dir(&pending)
+        .unwrap()
+        .map(|entry| {
+            serde_json::from_slice::<Registration>(&fs::read(entry.unwrap().path()).unwrap())
+                .unwrap()
+        })
+        .find(|r| r != &a)
+        .unwrap();
+    if earlier == b {
+        std::mem::swap(&mut b, &mut c);
+    }
+    let off = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":false,"plugin_root":a.plugin_root});
+    let mut stale = off.clone();
+    stale["enabled"] = true.into();
+    let preferred = off.clone();
+    let calls = AtomicUsize::new(0);
+    f.servers.push(spawn_peer(
+        &a.endpoint,
+        move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                preferred.clone()
+            } else {
+                serde_json::Value::Null
+            }
+        },
+        Arc::default(),
+    ));
+    let negatives = Arc::new(AtomicUsize::new(0));
+    let count = negatives.clone();
+    f.servers.push(spawn_peer(
+        &b.endpoint,
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            off.clone()
+        },
+        Arc::default(),
+    ));
+    let positives = Arc::new(AtomicUsize::new(0));
+    let count = positives.clone();
+    f.servers.push(spawn_peer(
+        &c.endpoint,
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            stale.clone()
+        },
+        Arc::default(),
+    ));
+    for registration in [a, b] {
+        let reply = ipc::query(
+            &f.paths.endpoint,
+            Operation::RegisterAndRefresh { registration },
+        )
+        .await;
+        assert!(matches!(reply, Err(e) if e.exit == 3));
+    }
+    f.finish_disabled(&job).await;
+    assert_eq!(
+        positives.load(Ordering::SeqCst),
+        0,
+        "stale peer bypassed the second hook"
+    );
+    assert_eq!(negatives.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read_dir(pending).unwrap().count(), 3);
+    assert!(Owner::claim(f.paths.clone()).unwrap().is_some());
 }
 
 #[tokio::test]
@@ -1457,6 +1691,298 @@ async fn an_independent_hook_received_during_publication_survives_queue_lock_fai
 }
 
 #[tokio::test]
+async fn disabled_replay_leaves_a_live_hook_time_to_join_after_duplicate_silent_peers() {
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    f.stop_before_install().await;
+    let (live, _) = f.independent();
+    let silent = f.extra_registration("never-replies", f._dir.path().join("silent"));
+    let listener = peer::listen(&silent.endpoint);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    f.servers.push(tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok(stream) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            held.push(stream);
+        }
+    }));
+    let directory = f.prepare(None).await;
+    let pending = f.paths.runtime.join("pending");
+    let mut records = vec![&silent; 64];
+    records.push(&live);
+    super::recovery::queue_in_replay_order(&pending, &records);
+    f.publish_with_state("new-commit", false);
+    f.finished(false).await;
+    assert!(directory.join("error.json").is_file());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read_dir(pending).unwrap().count(), 64);
+    assert_eq!(f.verify_owner(1, true, &config).await.registrations, [live]);
+}
+
+#[tokio::test]
+async fn disabled_replay_reaches_an_independent_server_after_distinct_silent_configurations() {
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    f.stop_before_install().await;
+    let (mut live, calls) = f.independent();
+    // A working configuration takes 40 ms to answer, not the ~31 ms
+    // left by dividing two seconds among 64 serial queries.
+    live.endpoint = f._dir.path().join("delayed.sock").display().to_string();
+    private_json(
+        Path::new(&live.env["HERDR_CONFIG_PATH"]),
+        &serde_json::json!({"sessions":[{"name":"live","running":true,"socket_path":live.endpoint}]}),
+    );
+    let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":live.plugin_root});
+    f.servers.push(spawn_peer(
+        &live.endpoint,
+        move || {
+            std::thread::sleep(Duration::from_millis(40));
+            plugin.clone()
+        },
+        calls,
+    ));
+    let mut listeners = Vec::new();
+    let mut records = Vec::new();
+    for i in 0..63 {
+        let idle = f.extra_registration(&format!("idle-{i}"), f._dir.path().join("silent"));
+        listeners.push(peer::listen(&idle.endpoint));
+        records.push(idle);
+    }
+    let job = f.prepare(None).await;
+    let pending = f.paths.runtime.join("pending");
+    let mut batch: Vec<_> = records.iter().collect();
+    batch.push(&live);
+    super::recovery::queue_in_replay_order(&pending, &batch);
+    f.publish_with_state("new-commit", false);
+    f.finished(false).await;
+    assert!(job.join("error.json").is_file());
+    assert_eq!(fs::read_dir(pending).unwrap().count(), records.len());
+    assert_eq!(f.verify_owner(1, true, &config).await.registrations, [live]);
+}
+
+#[tokio::test]
+async fn skipped_disabled_siblings_do_not_shorten_an_independent_fallback_check() {
+    independent_fallback_after_disabled_peers(0).await;
+}
+
+#[tokio::test]
+async fn timed_out_siblings_do_not_shorten_an_independent_fallback_check() {
+    independent_fallback_after_disabled_peers(8).await;
+}
+
+async fn independent_fallback_after_disabled_peers(silent: usize) {
+    let mut f = Fixture::launch(0, false, false).await;
+    let config = fs::read(&f.paths.config).unwrap();
+    let (off, _) = f.extra_at("off", f._dir.path().join("inactive"));
+    let (failed, _) = f.independent();
+    let disabled = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":false,"plugin_root":off.plugin_root});
+    let mut inherited = vec![off.clone(), failed.clone()];
+    for i in 1..silent {
+        let mut sibling = off.clone();
+        sibling.endpoint = f
+            ._dir
+            .path()
+            .join(format!("peer-{i}.sock"))
+            .display()
+            .to_string();
+        let row = disabled.clone();
+        f.servers.push(spawn_peer(
+            &sibling.endpoint,
+            move || row.clone(),
+            Arc::default(),
+        ));
+        inherited.push(sibling);
+    }
+    for registration in inherited.iter().cloned() {
+        let reply = ipc::query(
+            &f.paths.endpoint,
+            Operation::RegisterAndRefresh { registration },
+        )
+        .await
+        .unwrap();
+        assert!(reply.error.is_none());
+    }
+    f.observed(inherited.len() as u64 + 1).await;
+    let job = f.prepare(None).await;
+    assert!(f.monitor_exit().await.success());
+    for server in &mut f.servers[1..] {
+        server.abort();
+        let _ = server.await;
+    }
+    // In the timeout case the old monitor knew eight sockets. All are
+    // silent during handoff; a queued ninth socket gives the valid negative.
+    let mut skipped = Vec::new();
+    let mut listeners = Vec::new();
+    let mut negative = off.clone();
+    if silent > 0 {
+        negative.endpoint = f._dir.path().join("disabled.sock").display().to_string();
+        skipped.push(negative.clone());
+        for r in inherited.iter().filter(|r| r.root_key() == off.root_key()) {
+            listeners.push(peer::listen(&r.endpoint));
+            skipped.push(r.clone());
+        }
+    }
+    f.servers.push(spawn_peer(
+        &negative.endpoint,
+        move || disabled.clone(),
+        Arc::default(),
+    ));
+    f.servers.push(spawn_peer(
+        &failed.endpoint,
+        || serde_json::Value::Null,
+        Arc::default(),
+    ));
+    let mut live = failed.clone();
+    live.endpoint = f._dir.path().join("live.sock").display().to_string();
+    let enabled = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":live.plugin_root});
+    // Eight stale reservations alone reduce the remaining two seconds to
+    // at most 222 ms, even before sharing with the broken preferred peer.
+    let latency = Duration::from_millis(if silent == 0 { 40 } else { 260 });
+    f.servers.push(spawn_peer(
+        &live.endpoint,
+        move || {
+            std::thread::sleep(latency);
+            enabled.clone()
+        },
+        Arc::default(),
+    ));
+    // Exercise both unprobed siblings and previously timed-out sockets.
+    for i in 0..if silent == 0 { 64 } else { 0 } {
+        let mut sibling = off.clone();
+        sibling.endpoint = f
+            ._dir
+            .path()
+            .join(format!("off-{i}.sock"))
+            .display()
+            .to_string();
+        skipped.push(sibling);
+    }
+    let pending = f.paths.runtime.join("pending");
+    let mut batch: Vec<_> = skipped.iter().collect();
+    batch.push(&live);
+    let files = super::recovery::queue_in_replay_order(&pending, &batch);
+    f.finish_disabled(&job).await;
+    let (admitted, retained) = files.split_last().unwrap();
+    assert!(retained.iter().all(|file| file.exists()));
+    assert!(!admitted.exists());
+    if silent == 0 {
+        assert!(
+            f.verify_owner(4, true, &config)
+                .await
+                .registrations
+                .contains(&live)
+        );
+    } else {
+        let status = ipc::query(&f.paths.endpoint, Operation::GetStatus { details: true })
+            .await
+            .unwrap();
+        let restored = status.details.unwrap().runtime.unwrap();
+        assert_eq!(restored.digest, f.old.digest);
+        assert!(restored.registrations.contains(&live));
+        ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
+            .await
+            .unwrap();
+        owner_stopped(&mut f._dir, &f.paths.endpoint, Duration::from_secs(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn disabled_replay_reports_unanswered_sockets_even_after_a_valid_negative() {
+    let mut f = Fixture::new().await;
+    f.stop_before_install().await;
+    let off = f.extra_registration("off", f._dir.path().join("off"));
+    let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":false,"plugin_root":off.plugin_root});
+    f.servers.push(spawn_peer(
+        &off.endpoint,
+        move || plugin.clone(),
+        Arc::default(),
+    ));
+    let silent: Vec<_> = (0..15)
+        .map(|i| f.extra_registration(&format!("silent-{i}"), f._dir.path().join("idle")))
+        .collect();
+    let _listeners: Vec<_> = silent.iter().map(|r| peer::listen(&r.endpoint)).collect();
+    let job = f.prepare(None).await;
+    let pending = f.paths.runtime.join("pending");
+    let records: Vec<_> = std::iter::once(&off).chain(&silent).collect();
+    super::recovery::queue_in_replay_order(&pending, &records);
+    f.publish_with_state("new-commit", false);
+    f.finished(false).await;
+    let error = fs::read_to_string(job.join("error.json")).unwrap();
+    assert!(error.contains("installation check failed"), "{error}");
+    assert!(!job.join("complete.json").exists());
+    assert_eq!(fs::read_dir(pending).unwrap().count(), records.len());
+    assert!(Owner::claim(f.paths.clone()).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn disabled_replay_does_not_spend_the_batch_rechecking_identical_disabled_hooks() {
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    f.stop_before_install().await;
+    let (live, _) = f.independent();
+    let off = f.extra_registration("disabled", f._dir.path().join("off"));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let plugin = serde_json::json!({"plugin_id":"herdr-idle-inhibitor","enabled":false,"plugin_root":off.plugin_root});
+    f.servers.push(spawn_peer(
+        &off.endpoint,
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            plugin.clone()
+        },
+        Arc::default(),
+    ));
+    let job = f.prepare(None).await;
+    let pending = f.paths.runtime.join("pending");
+    let mut records = vec![&off; 128];
+    records.push(&live);
+    super::recovery::queue_in_replay_order(&pending, &records);
+    f.finish_disabled(&job).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read_dir(pending).unwrap().count(), 128);
+    assert_eq!(f.verify_owner(1, true, &config).await.registrations, [live]);
+}
+
+#[tokio::test]
+async fn an_enabled_sibling_cannot_choose_the_first_desktop_for_a_stopped_socket() {
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    f.stop_before_install().await;
+    let (live, _) = f.independent();
+    let mut moved = live.clone();
+    moved.plugin_root = f._dir.path().join("before-relink");
+    let mut stopped = live.clone();
+    stopped.endpoint = f._dir.path().join("closed.sock").display().to_string();
+    stopped.bus = Some("old-bus".into());
+    let directory = f.prepare(None).await;
+    let reply = ipc::query(
+        &f.paths.endpoint,
+        Operation::RegisterAndRefresh {
+            registration: moved.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(reply, Err(e) if e.exit == 3));
+    let pending = f.paths.runtime.join("pending");
+    super::recovery::queue_in_replay_order(&pending, &[&stopped, &live]);
+    f.publish_with_state("new-commit", false);
+    f.finished(false).await;
+    assert!(directory.join("error.json").exists());
+    let info = f.verify_owner(1, true, &config).await;
+    assert_eq!(info.session.bus, live.bus);
+    assert_eq!(info.registrations, [live]);
+    let retained: Vec<Registration> = fs::read_dir(pending)
+        .unwrap()
+        .map(|entry| serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
+        .collect();
+    assert_eq!(retained.len(), 2, "{retained:?}");
+    assert!(retained.contains(&stopped));
+    assert!(retained.contains(&moved));
+}
+
+#[tokio::test]
 async fn disabled_first_install_uses_the_queued_enabled_installations_own_code() {
     let mut f = Fixture::new().await;
     let config = fs::read(&f.paths.config).unwrap();
@@ -1611,6 +2137,118 @@ async fn restart_during_admission_retains_the_first_acknowledged_peer() {
             .iter()
             .all(|calls| calls.load(Ordering::SeqCst) > 0)
     );
+}
+
+#[tokio::test]
+async fn a_late_restart_keeps_the_unsaved_pause_reported_by_an_inherited_session() {
+    restart_with_live_pause(false).await;
+}
+
+#[tokio::test]
+async fn a_late_restart_keeps_unsaved_pause_after_a_lost_registration_reply() {
+    restart_with_live_pause(true).await;
+}
+
+async fn restart_with_live_pause(lose_reply: bool) {
+    let mut f = Fixture::on_desktop(
+        0,
+        true,
+        false,
+        false,
+        "fixture-only".into(),
+        Some("old-commit"),
+    )
+    .await;
+    let resume = ipc::query(&f.paths.endpoint, Operation::SetPaused { paused: false })
+        .await
+        .unwrap();
+    assert!(resume.error.is_none());
+    let config = fs::read(&f.paths.config).unwrap();
+    let (mut first, _) = f.independent();
+    let (mut second, _) = f.extra_at("next", first.plugin_root.clone());
+    let mut listeners = Vec::new();
+    for (index, request) in [&mut first, &mut second].into_iter().enumerate() {
+        // Only the installer sees these endpoints. Keep normal discovery live.
+        request.endpoint = f
+            ._dir
+            .path()
+            .join(format!("admit-{index}.sock"))
+            .display()
+            .to_string();
+        listeners.push(peer::listen(&request.endpoint));
+    }
+    let job = f.prepare(None).await;
+    let pending = f.paths.runtime.join("pending");
+    let files = super::recovery::queue_in_replay_order(&pending, &[&first, &second]);
+    f.publish_with_state("new-commit", false);
+    for (index, listener) in listeners.into_iter().enumerate() {
+        let mut client = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut intercept = None;
+        let request: serde_json::Value = peer::read(&mut client).await.unwrap();
+        assert_eq!(request["method"], "plugin.list");
+        if index == 0 {
+            // This change is later than the handoff refresh. Only the live
+            // registration response or a status follow-up can report it.
+            fs::write(&f.paths.config, b"invalid = [").unwrap();
+            let reply = ipc::query(&f.paths.endpoint, Operation::SetPaused { paused: true })
+                .await
+                .unwrap();
+            assert!(reply.error.is_some());
+            assert_eq!(reply.status["control"]["paused"], true);
+            assert_eq!(reply.status["control"]["pause_persisted"], false);
+            fs::write(&f.paths.config, &config).unwrap();
+            if lose_reply {
+                let backend = f._dir.path().join("accepted.sock");
+                fs::rename(&f.paths.endpoint, &backend).unwrap();
+                intercept = Some((peer::listen(&f.paths.endpoint), backend));
+            }
+        } else {
+            let reply = f.observed(2).await;
+            assert_eq!(
+                reply.details.unwrap().runtime.unwrap().effective_pause,
+                Some(true)
+            );
+            f.stop_before_install().await;
+        }
+        let response = serde_json::json!({"id":request["id"],"result":{"type":"plugin_list","plugins":[{
+            "plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":first.plugin_root
+        }]}});
+        client
+            .write_all(format!("{response}\n").as_bytes())
+            .await
+            .unwrap();
+        if let Some((relay, backend)) = intercept {
+            let mut stream = tokio::time::timeout(Duration::from_secs(5), relay.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let req: ipc::Request = peer::read(&mut stream).await.unwrap();
+            assert!(
+                matches!(&req.operation, Operation::ReplayRegistration { registration } if registration == &first)
+            );
+            let reply = ipc::query(backend.to_str().unwrap(), req.operation)
+                .await
+                .unwrap();
+            assert!(reply.error.is_none());
+            assert_eq!(reply.status["control"]["paused"], true);
+            // Restore normal routing before the worker detects the lost ACK.
+            drop(relay);
+            fs::rename(backend, &f.paths.endpoint).unwrap();
+            drop(stream);
+        }
+    }
+    f.finished(!lose_reply).await;
+    assert_eq!(job.join("complete.json").is_file(), !lose_reply);
+    assert_eq!(files[0].exists(), lose_reply);
+    assert!(!files[1].exists());
+    // Status is evidence of Pause, not a registration acknowledgement.
+    let info = f
+        .verify_owner(if lose_reply { 2 } else { 3 }, true, &config)
+        .await;
+    assert_eq!(info.effective_pause, Some(true));
 }
 
 #[tokio::test]

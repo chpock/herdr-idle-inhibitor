@@ -123,7 +123,8 @@ If either timestamp is missing or both are equal, the worker keeps waiting for c
 If the registry matches but the contents differ, the worker checks the file again after one second, or sooner if the path or metadata changes or the wait is about to expire.
 A missing file or a temporary Windows file lock can delay the check but does not extend the deadline.
 
-After verification, the worker reports the directory, executable checksum and enabled state to the running monitor.
+After verifying the executable, the worker checks Herdr's registry again for the same directory and revision.
+It reports the directory, executable checksum and enabled state from that last check to the running monitor.
 The monitor decides whether to switch. The worker starts a replacement only after the monitor agrees to hand over its state.
 For a GitHub installation, a changed file, directory or revision alone does not trigger a switch.
 If verification fails, [retry the installation](troubleshooting.md#automatic-update).

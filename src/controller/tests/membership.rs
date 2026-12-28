@@ -18,6 +18,40 @@ fn apply(c: &mut Controller, now: u64, operation: Operation) -> Reply {
     rx.try_recv().unwrap().reply
 }
 
+#[test]
+fn retiring_a_rejected_startup_checks_the_instance_and_live_membership_together() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let instance_id = c.instance.clone();
+    let retire = |instance_id| Operation::RetireIfEmpty {
+        instance_id,
+        unsaved_pause: None,
+    };
+    assert!(apply(&mut c, 1, retire("another".into())).error.is_some());
+    assert!(c.upgrade_write.is_none());
+
+    // A Pause not known to the worker must survive even a lost exit reply.
+    c.config.inherit_pause(true);
+    assert!(
+        apply(&mut c, 1, retire(instance_id.clone()))
+            .error
+            .is_some()
+    );
+    assert!(c.upgrade_write.is_none());
+    c.config.inherit_pause(false);
+
+    // Another server won admission between the rejection and cleanup.
+    let live = registration(dir.path(), "live.sock");
+    c.register(live.clone(), 2).unwrap();
+    let stop = Operation::RetireIfEmpty {
+        instance_id,
+        unsaved_pause: c.config.unsaved_pause(),
+    };
+    assert!(apply(&mut c, 3, stop).error.is_some());
+    assert!(c.upgrade_write.is_none());
+    assert_eq!(c.runtime_info().registrations, [live]);
+}
+
 fn checked(key: &str, eligibility: Result<bool, protocol::Failure>) -> ResultEvent {
     ResultEvent::Root {
         key: key.into(),

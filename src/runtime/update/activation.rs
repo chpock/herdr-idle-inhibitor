@@ -154,6 +154,9 @@ pub(super) async fn run(
 ) -> anyhow::Result<Option<Selection>> {
     if plan.scan.is_none() {
         check_candidate(&plan.candidate, &plan.candidate.path).await?;
+        if plan.source_root.is_some() {
+            publication::capture_destination(plan).await?;
+        }
     }
     let mut live = Live::get(&plan.paths).await?;
     let mut requests = Vec::new();
@@ -298,31 +301,37 @@ async fn selected(
     } else {
         plan.base.running_registrations().await?
     };
-    // On a first install a hook may already have outlived its server. Prefer
-    // the current session list, even if a hook also names that same server.
+    // Only discovery can supply the initial desktop here. A hook can outlive
+    // its server; verify it at delivery, just like a request from disk.
     // Never replace a previous owner's desktop with the installer's.
     let mut required = existing_session;
     if !existing_session
-        && let Some(first) = discovered
-            .iter()
-            .chain(&requests)
-            .find(|r| checked_endpoint(r).is_ok())
+        && let Some(first) = discovered.iter().find(|r| checked_endpoint(r).is_ok())
     {
         boot.session = DesktopSession::from(first);
         required = true;
     }
     discovered.retain(|r| !boot.registrations.contains(r));
-    let image = if let Some(running) = keep {
-        running
+    let (image, initial) = if let Some(running) = keep {
+        (running, Activation::Running)
     } else {
         boot.source = Some(plan.publication.executable.clone());
-        if required {
-            spawn_monitor(&plan.candidate, &boot, directory).await?;
-        }
-        plan.candidate.clone()
+        let state = if required {
+            let id = spawn_monitor(&plan.candidate, &boot, directory)
+                .await
+                .context(RejectedImage)?;
+            if existing_session {
+                Activation::Running
+            } else {
+                Activation::FirstSession(id)
+            }
+        } else {
+            Activation::AwaitingFirstSession
+        };
+        (plan.candidate.clone(), state)
     };
     Ok(Selection {
-        launch: Launch::Selected { image, required },
+        launch: Launch::Selected { image, initial },
         boot,
         requests,
         discovered,

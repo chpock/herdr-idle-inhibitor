@@ -12,7 +12,7 @@ use crate::herdr::{
 use anyhow::Context;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     path::{Path, PathBuf},
     time::Duration,
@@ -651,13 +651,19 @@ fn checked_endpoint(request: &Registration) -> anyhow::Result<String> {
     normalize_endpoint(&request.endpoint)
 }
 
-async fn register(paths: &Paths, registration: Registration) -> anyhow::Result<String> {
-    let reply = ipc::query(
+async fn registration_reply(
+    paths: &Paths,
+    registration: Registration,
+) -> anyhow::Result<ipc::Reply> {
+    ipc::query(
         &paths.endpoint,
-        Operation::RegisterAndRefresh { registration },
+        Operation::ReplayRegistration { registration },
     )
     .await
-    .map_err(|e| anyhow::anyhow!("queued activation failed: {}", e.code))?;
+    .map_err(|e| anyhow::anyhow!("queued activation failed: {}", e.code))
+}
+
+fn accepted_registration(reply: ipc::Reply) -> anyhow::Result<String> {
     anyhow::ensure!(
         reply.error.is_none() && reply.status["available"] == true,
         "queued activation was rejected"
@@ -668,11 +674,105 @@ async fn register(paths: &Paths, registration: Registration) -> anyhow::Result<S
         .to_owned())
 }
 
+// Probe independent first-session sockets in bounded waves. Consume replies
+// in queue order so a fast peer cannot choose a later desktop. A positive
+// reply belongs to a single check, never to a duplicate or another pass.
+#[derive(Default)]
+struct AdmissionChecks {
+    left: Duration,
+    pending: VecDeque<String>,
+    silent: BTreeSet<String>,
+    disabled: BTreeSet<String>,
+    // A definitive reply in configuration order closes its group for this
+    // batch, not for the subsequent disk scan. Speculative probes alone
+    // cannot decide which peer speaks for its configuration.
+    disabled_roots: BTreeSet<String>,
+    replies: BTreeMap<String, anyhow::Result<Option<PathBuf>>>,
+}
+
+impl AdmissionChecks {
+    fn new(left: Duration, endpoints: impl Iterator<Item = String>) -> Self {
+        let mut seen = BTreeSet::new();
+        let pending = endpoints.filter(|e| seen.insert(e.clone())).collect();
+        Self {
+            left,
+            pending,
+            ..Self::default()
+        }
+    }
+
+    async fn direct(&mut self, endpoint: &String) -> anyhow::Result<Option<PathBuf>> {
+        use futures_util::{StreamExt, stream};
+        if self.disabled.contains(endpoint) {
+            return Ok(None);
+        }
+        if let Some(reply) = self.replies.remove(endpoint) {
+            return reply;
+        }
+        if self.silent.contains(endpoint) {
+            return Ok(None);
+        }
+        // Small batches need no lookahead. For a full disk queue, 64 slots
+        // give each of 16 waves 125 ms rather than 2 ms per serial request.
+        const SLOTS: usize = 64;
+        let Some(offset) = self.pending.iter().position(|peer| peer == endpoint) else {
+            // Another registration at a previously enabled address needs
+            // fresh evidence. Never reuse the earlier positive verdict.
+            return Ok(self
+                .check(vec![(true, endpoint)])
+                .await?
+                .map(|(path, _)| path));
+        };
+        // Preceding entries were already acknowledged or ineligible.
+        self.pending.drain(..offset);
+        let count = self.pending.len();
+        let width = if count < 16 { 1 } else { SLOTS };
+        let budget = self.left / count.div_ceil(width) as u32;
+        let start = tokio::time::Instant::now();
+        let batch = self.pending.drain(..count.min(width));
+        let mut probes = stream::iter(batch)
+            .map(|peer| async move {
+                let answer = enabled_installation(vec![((), &peer)], budget, None).await;
+                (peer, answer.map(|reply| reply.map(|(path, _)| path)))
+            })
+            .buffer_unordered(width);
+        while let Some((peer, answer)) = probes.next().await {
+            if answer.is_err() {
+                self.silent.insert(peer.clone());
+            } else if matches!(answer, Ok(None)) {
+                self.disabled.insert(peer.clone());
+            }
+            self.replies.insert(peer, answer);
+        }
+        self.left = self.left.saturating_sub(start.elapsed().min(budget));
+        self.replies
+            .remove(endpoint)
+            .context("missing admission check")?
+    }
+
+    async fn check(
+        &mut self,
+        peers: Vec<(bool, &String)>,
+    ) -> anyhow::Result<Option<(PathBuf, bool)>> {
+        let budget = self.left / (self.pending.len() + 1) as u32;
+        let start = tokio::time::Instant::now();
+        let response = enabled_installation(peers, budget, Some(self)).await;
+        self.left = self.left.saturating_sub(start.elapsed().min(budget));
+        response
+    }
+}
+
 struct ActivationDrain<'a> {
-    launch: &'a Launch,
+    launch: &'a mut Launch,
+    rollback: Option<(Binary, Handoff)>,
+    restart_error: Option<anyhow::Error>,
     boot: &'a mut Handoff,
     directory: &'a Path,
-    running: bool,
+    state: Activation,
+    // An inherited empty monitor has a fixed bus but no registered desktop.
+    // Process readiness alone is not evidence of a live first registration.
+    established: bool,
+    checks: AdmissionChecks,
     // Temporary and disk arrivals share a probe order for this drain only.
     // A socket here is not a registration accepted by the retiring owner.
     admission_peers: BTreeMap<String, Vec<String>>,
@@ -696,57 +796,193 @@ impl ActivationDrain<'_> {
     // Apply the same admission rule to temporary IPC and disk records, even
     // after an earlier hook started the monitor. An inactive foreign desktop
     // must not leave the new owner's session in conflict.
+    fn needs_probe(&self) -> bool {
+        !self.state.running() || !self.established || matches!(self.launch, Launch::Disabled { .. })
+    }
+
     async fn deliver(&mut self, registration: Registration) -> anyhow::Result<Option<String>> {
-        if let Launch::Disabled { publisher, .. } = self.launch {
+        if !self.needs_probe() {
+            return self.admit(registration).await.map(Some);
+        }
+        if self.launch.excludes(&registration) {
+            return Ok(None);
+        }
+        let response = if matches!(self.launch, Launch::Disabled { .. }) {
             let key = registration.root_key();
-            if key == publisher.key || registration.plugin_root == publisher.directory {
-                return Ok(None);
-            }
-            let peers = self.admission_peers.entry(key).or_insert_with_key(|key| {
+            // Preserve arrival order even when an earlier sibling closed
+            // this batch. Disk replay can need that sibling's fallback if
+            // the first peer disappears and files arrive in another order.
+            let peers = self.admission_peers.entry(key.clone()).or_insert_with(|| {
                 self.boot
                     .registrations
                     .iter()
-                    .filter(|r| r.root_key() == *key)
+                    .filter(|r| r.root_key() == key)
                     .map(|r| r.endpoint.clone())
                     .collect()
             });
-            // Even a disabled reply establishes which peer answered for a
-            // new configuration. Recheck it rather than caching its verdict
-            // or letting another hook bypass it by using a different socket.
             if !peers.contains(&registration.endpoint) {
                 peers.push(registration.endpoint.clone());
             }
-            let ordered = peers.iter().map(|endpoint| (None, endpoint)).collect();
-            let Some((root, _)) = enabled_installation(ordered, Duration::from_secs(1)).await?
-            else {
+            // Check independent addresses in waves, but apply the first valid
+            // answer in configuration order, never in completion order. A
+            // duplicate negative cannot consume the next configuration's slot.
+            if self.checks.silent.contains(&registration.endpoint) {
+                // A wave may have finished this probe before its record was
+                // visited. Surface that failure once; skip only later repeats.
+                if let Some(Err(error)) = self.checks.replies.remove(&registration.endpoint) {
+                    return Err(error);
+                }
+                return Ok(None);
+            }
+            if self.checks.disabled_roots.contains(&key) {
+                // No probe is due for this record. Don't reserve its time
+                // when sharing the remaining budget with independent roots.
+                self.checks.pending.retain(|p| p != &registration.endpoint);
+                return Ok(None);
+            }
+            let mut eligible = peers.iter().filter(|p| !self.checks.silent.contains(*p));
+            let first = eligible.next().context("missing admission peer")?;
+            let decision = if *first == registration.endpoint && eligible.next().is_none() {
+                self.checks
+                    .direct(&registration.endpoint)
+                    .await?
+                    .map(|path| (path, true))
+            } else {
+                self.checks.pending.retain(|p| p != &registration.endpoint);
+                let peers = peers
+                    .iter()
+                    .filter(|endpoint| !self.checks.silent.contains(*endpoint))
+                    .map(|endpoint| (endpoint == &registration.endpoint, endpoint))
+                    .collect();
+                self.checks.check(peers).await?
+            };
+            if decision.is_none() {
+                self.checks.disabled_roots.insert(key);
+            }
+            decision
+        } else {
+            self.checks
+                .direct(&registration.endpoint)
+                .await?
+                .map(|path| (path, true))
+        };
+        let Some((root, responder)) = response else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            root == registration.plugin_root,
+            "queued installation changed"
+        );
+        // A sibling's verdict governs the configuration, but only the
+        // requesting server can supply evidence for the first desktop.
+        if !self.established && !responder {
+            let Some(path) = self.checks.direct(&registration.endpoint).await? else {
                 return Ok(None);
             };
-            anyhow::ensure!(
-                root == registration.plugin_root,
-                "queued installation changed"
-            );
-            // The last enabled installation can disappear during the Herdr
-            // round trip. Only a free singleton, never a failed socket call,
-            // authorizes a restart for this independently verified hook.
-            if self.running {
-                match self.admit(registration.clone()).await {
-                    Ok(instance) => return Ok(Some(instance)),
-                    Err(error) if Owner::claim(self.boot.paths.clone())?.is_none() => {
+            anyhow::ensure!(path == root, "queued installation changed");
+        }
+        // The last enabled installation can disappear during the Herdr
+        // round trip. Only a free singleton, never a failed socket call,
+        // authorizes a restart for this independently verified hook.
+        if self.state.running() {
+            match self.admit(registration.clone()).await {
+                Ok(instance) => return Ok(Some(instance)),
+                // Discovery can preselect a bus without admitting a server.
+                // If this verified request exposed the mismatch and the empty
+                // child retired, use this request's bus for its one launch.
+                Err(error) if !self.state.running() => {
+                    if self.boot.session.bus == registration.bus {
                         return Err(error);
                     }
-                    Err(_) => self.running = false,
                 }
+                Err(error) if Owner::claim(self.boot.paths.clone())?.is_none() => {
+                    return Err(error);
+                }
+                Err(_) => self.state = Activation::AwaitingFirstSession,
             }
         }
-        if !self.running {
-            self.start(&registration).await?;
-            self.running = true;
-        }
+        self.start(&registration).await?;
         self.admit(registration).await.map(Some)
     }
 
+    // A registration, a conditional exit refusal or the follow-up after a
+    // lost reply can each report a newer Pause before the owner disappears.
+    fn remember_pause(&mut self, reply: &ipc::Reply) -> anyhow::Result<()> {
+        let control = &reply.status["control"];
+        self.boot.effective_pause = if control["pause_persisted"]
+            .as_bool()
+            .context("missing Pause persistence")?
+        {
+            None
+        } else {
+            Some(control["paused"].as_bool().context("missing live Pause")?)
+        };
+        Ok(())
+    }
+
+    // A status response can refresh the handoff, but cannot acknowledge a
+    // registration or authorize shutdown. Only the owner lock proves exit.
+    async fn monitor_responding(&mut self) -> anyhow::Result<bool> {
+        let Ok(reply) = ipc::query(
+            &self.boot.paths.endpoint,
+            Operation::GetStatus { details: false },
+        )
+        .await
+        else {
+            return Ok(false);
+        };
+        self.remember_pause(&reply)?;
+        Ok(true)
+    }
+
     async fn admit(&mut self, registration: Registration) -> anyhow::Result<String> {
-        let instance = register(&self.boot.paths, registration.clone()).await?;
+        // An IPC timeout may hide an acceptance. Only an explicit rejection
+        // from our own first-session child permits conditional retirement.
+        let reply = match registration_reply(&self.boot.paths, registration.clone()).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                // Capture a live override while another hook can still need
+                // a restart. Keep this unacknowledged record on disk.
+                if self.needs_probe() {
+                    self.monitor_responding().await?;
+                }
+                return Err(error);
+            }
+        };
+        self.remember_pause(&reply)?;
+        if let Activation::FirstSession(instance_id) = &self.state
+            && reply.error.is_some()
+            && reply.status["monitor"]["instance_id"] == *instance_id
+        {
+            // Retirement also checks that this override has not changed.
+            let stop = Operation::RetireIfEmpty {
+                instance_id: instance_id.clone(),
+                unsaved_pause: self.boot.effective_pause,
+            };
+            // The child closes admission before writing the exit reply, but
+            // still owns the singleton during native cleanup. A lost reply
+            // must not strand the next hook. Don't wait on a serving owner
+            // or infer exit from a broken connection: require the lock below.
+            let retiring = match ipc::query(&self.boot.paths.endpoint, stop).await {
+                Ok(stopped) => {
+                    self.remember_pause(&stopped)?;
+                    stopped.error.is_none()
+                }
+                Err(_) => !self.monitor_responding().await?,
+            };
+            if retiring {
+                drop(claim_after_stop(&self.boot.paths).await?);
+                self.state = Activation::AwaitingFirstSession;
+            }
+        }
+        let instance = accepted_registration(reply)?;
+        self.state = Activation::Running;
+        if !self.established {
+            // An empty owner inherits the bus, but the first accepted
+            // registration selects the desktop for all later discoveries.
+            self.boot.session.desktop.clone_from(&registration.desktop);
+        }
+        self.established = true;
         // Only disabled publication can restart its recipient while checking
         // a later request. Carry forward what that recipient actually accepted,
         // not the rest of the queue or the original rollback snapshot.
@@ -761,8 +997,40 @@ impl ActivationDrain<'_> {
 
     async fn start(&mut self, registration: &Registration) -> anyhow::Result<()> {
         let staged;
-        let image = match self.launch {
-            Launch::Selected { image, .. } => image,
+        let image = match &mut *self.launch {
+            // A live owner may exit during the admission probe. Even with
+            // no registrations, its bus belongs to the handoff, not the hook.
+            Launch::Selected {
+                image,
+                initial: Activation::Running,
+            } => {
+                if let Err(error) = spawn_monitor(image, self.boot, self.directory).await {
+                    // The replacement exited after readiness but before its
+                    // first admission. Restore before retrying this very hook:
+                    // a second scan could miss it or exceed the replay limit.
+                    if error.is::<UnresolvedChild>() {
+                        return Err(error);
+                    }
+                    let error = error.context(RejectedImage);
+                    let Some((previous, mut saved)) = self.rollback.take() else {
+                        return Err(error);
+                    };
+                    saved.effective_pause = self.boot.effective_pause;
+                    // Propagate a failed restoration too: an unresolved child
+                    // must stop the drain before another hook can try to spawn.
+                    let (restored, boot) =
+                        restore(previous, saved, Some(&image.digest), self.directory)
+                            .await
+                            .with_context(|| format!("{error:#}; recovery incomplete"))?;
+                    report(format_args!("previous monitor restored"));
+                    *image = restored;
+                    *self.boot = boot;
+                    self.restart_error = Some(error);
+                }
+                self.state = Activation::Running;
+                return Ok(());
+            }
+            Launch::Selected { image, .. } => &*image,
             Launch::Disabled { previous, .. } => {
                 if let Some(previous) = previous {
                     // A new hook can justify restoring the previous session, but
@@ -774,7 +1042,9 @@ impl ActivationDrain<'_> {
                                 || registration.desktop == self.boot.session.desktop),
                         "queued desktop differs from the previous monitor"
                     );
-                    return spawn_monitor(previous, self.boot, self.directory).await;
+                    spawn_monitor(previous, self.boot, self.directory).await?;
+                    self.state = Activation::Running;
+                    return Ok(());
                 } else {
                     // No former owner: the enabled installation supplies its own
                     // executable. current_exe() belongs to the disabled publisher.
@@ -790,7 +1060,9 @@ impl ActivationDrain<'_> {
             }
         };
         self.boot.session = DesktopSession::from(registration);
-        spawn_monitor(image, self.boot, self.directory).await
+        self.state =
+            Activation::FirstSession(spawn_monitor(image, self.boot, self.directory).await?);
+        Ok(())
     }
 }
 
@@ -809,6 +1081,26 @@ fn confirmed_startup(
         }
     }
     Ok(accepted)
+}
+
+// Size probe slices only for records eligible for delivery. Read each again
+// at admission rather than keeping up to 1,024 full environments in memory.
+fn queued_registration(path: &Path, keyed: bool) -> anyhow::Result<(String, Registration)> {
+    anyhow::ensure!(
+        std::fs::symlink_metadata(path)?.is_file(),
+        "unsafe queued activation"
+    );
+    let bytes = read_private(path)?;
+    let key = format!("{:x}", Sha256::digest(&bytes));
+    if keyed {
+        anyhow::ensure!(
+            path.file_stem() == Some(key.as_ref()),
+            "queued activation does not match its key"
+        );
+    }
+    let mut registration: Registration = serde_json::from_slice(&bytes)?;
+    registration.endpoint = checked_endpoint(&registration)?;
+    Ok((key, registration))
 }
 
 // Called under queue.lock. A crash can leave NamedTempFile entries behind;
@@ -852,52 +1144,89 @@ async fn replay_queued(
     let mut acknowledged = BTreeSet::new();
     let mut startup = BTreeSet::new();
     let mut replay_owner = None;
+    let mut inherited_session = None;
     // A stale disk request is not proof of another active desktop. Use
     // the established owner's session for the whole batch. An empty owner
     // still decides its first registration (including the bus check) live.
-    let mut replay_session = if records.is_empty() || drain.as_ref().is_some_and(|d| !d.running) {
-        None
-    } else if let Some(d) = &drain
-        && (!d.boot.registrations.is_empty() || !d.boot.legacy_endpoints.is_empty())
-    {
-        Some(d.boot.session.clone())
-    } else {
-        let reply = ipc::query(&paths.endpoint, Operation::GetStatus { details: true })
-            .await
-            .map_err(|e| anyhow::anyhow!("cannot verify replay owner: {}", e.code))?;
-        replay_owner = reply.status["monitor"]["instance_id"]
-            .as_str()
-            .map(str::to_owned);
-        let info = runtime_info(reply, paths)?;
-        if let (Some(d), Some(instance)) = (&drain, &replay_owner) {
-            startup = confirmed_startup(&d.startup_acks, instance, &info.registrations)?;
+    let mut replay_session =
+        if records.is_empty() || drain.as_ref().is_some_and(|d| !d.state.running()) {
+            None
+        } else if let Some(d) = &drain
+            && (!d.boot.registrations.is_empty() || !d.boot.legacy_endpoints.is_empty())
+        {
+            Some(d.boot.session.clone())
+        } else {
+            let reply = ipc::query(&paths.endpoint, Operation::GetStatus { details: true })
+                .await
+                .map_err(|e| anyhow::anyhow!("cannot verify replay owner: {}", e.code))?;
+            replay_owner = reply.status["monitor"]["instance_id"]
+                .as_str()
+                .map(str::to_owned);
+            let info = runtime_info(reply, paths)?;
+            let established = !info.registrations.is_empty() || !info.legacy_endpoints.is_empty();
+            if let Some(d) = &mut drain {
+                d.established = established;
+                // An empty replacement can accept a live Pause while the
+                // updater waits for the queue. Carry the latest observed
+                // override into a restart or fallback during admission.
+                d.boot.effective_pause = info.effective_pause;
+            } else if !established {
+                // Activation may have failed to refresh an empty owner that
+                // still responds. Replay cannot start or retire it, but its
+                // first hook must still prove it belongs to a live server.
+                inherited_session = Some(info.session.clone());
+            }
+            if let (Some(d), Some(instance)) = (&drain, &replay_owner) {
+                startup = confirmed_startup(&d.startup_acks, instance, &info.registrations)?;
+            }
+            established.then_some(info.session)
+        };
+    let needs_probe =
+        inherited_session.is_some() || drain.as_ref().is_some_and(|d| d.needs_probe());
+    let launch = drain.as_ref().map(|d| &*d.launch);
+    let endpoints = records.iter().filter_map(|(path, keyed)| {
+        let (_, registration) = queued_registration(path, *keyed).ok()?;
+        if launch.is_some_and(|l| l.excludes(&registration))
+            || inherited_session
+                .as_ref()
+                .is_some_and(|s| s.bus != registration.bus)
+        {
+            return None;
         }
-        (!info.registrations.is_empty() || !info.legacy_endpoints.is_empty())
-            .then_some(info.session)
-    };
+        Some(registration.endpoint)
+    });
+    let mut checks = AdmissionChecks::default();
+    if needs_probe {
+        let budget = drain
+            .as_ref()
+            .map_or(PEER_BUDGET, |d| d.checks.left + PEER_BUDGET / 2);
+        checks = AdmissionChecks::new(budget, endpoints);
+        if let Some(d) = &mut drain {
+            d.checks = std::mem::take(&mut checks);
+        }
+    }
     for (path, keyed) in records {
         let result: anyhow::Result<()> = async {
-            anyhow::ensure!(
-                std::fs::symlink_metadata(&path)?.is_file(),
-                "unsafe queued activation"
-            );
-            let bytes = read_private(&path)?;
-            let key = format!("{:x}", Sha256::digest(&bytes));
-            if keyed {
-                anyhow::ensure!(
-                    path.file_stem() == Some(key.as_ref()),
-                    "queued activation does not match its key"
-                );
-            }
+            let (key, registration) = queued_registration(&path, keyed)?;
             if acknowledged.contains(&key) {
                 return Ok(std::fs::remove_file(path)?);
             }
-            let mut registration: Registration = serde_json::from_slice(&bytes)?;
-            registration.endpoint = checked_endpoint(&registration)?;
             if replay_session.as_ref().is_some_and(|session| {
                 session.bus != registration.bus || session.desktop != registration.desktop
             }) {
                 return Ok(()); // Leave the record for its own desktop.
+            }
+            if let Some(session) = &inherited_session {
+                if registration.bus != session.bus {
+                    return Ok(());
+                }
+                let Some(root) = checks.direct(&registration.endpoint).await? else {
+                    return Ok(());
+                };
+                anyhow::ensure!(
+                    root == registration.plugin_root,
+                    "queued installation changed"
+                );
             }
             let accepted_session = DesktopSession::from(&registration);
             // Match the entire normalized request, including its environment
@@ -905,7 +1234,10 @@ async fn replay_queued(
             if startup.is_empty() || !startup.contains(&serde_json::to_vec(&registration)?) {
                 let delivery = match &mut drain {
                     Some(drain) => drain.deliver(registration).await,
-                    None => register(paths, registration).await.map(Some),
+                    None => registration_reply(paths, registration)
+                        .await
+                        .and_then(accepted_registration)
+                        .map(Some),
                 };
                 match delivery {
                     Ok(None) => return Ok(()), // Not admitted. Keep the record.
@@ -920,6 +1252,7 @@ async fn replay_queued(
                     }
                 }
             }
+            inherited_session = None;
             replay_session = Some(accepted_session);
             acknowledged.insert(key);
             std::fs::remove_file(path)?;
@@ -1059,7 +1392,7 @@ async fn wait_ready(
     child: &mut std::process::Child,
     endpoint: &str,
     digest: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     loop {
         anyhow::ensure!(
             child.try_wait()?.is_none(),
@@ -1079,7 +1412,10 @@ async fn wait_ready(
                 child.try_wait()?.is_none(),
                 "replacement monitor exited during startup"
             );
-            return Ok(());
+            return reply.status["monitor"]["instance_id"]
+                .as_str()
+                .context("missing startup owner")
+                .map(str::to_owned);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1128,7 +1464,7 @@ fn verify_image(image: &Binary) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn spawn_monitor(image: &Binary, boot: &Handoff, directory: &Path) -> anyhow::Result<()> {
+async fn spawn_monitor(image: &Binary, boot: &Handoff, directory: &Path) -> anyhow::Result<String> {
     boot.validate_resume()?;
     // Both the prepared image and the fallback may have sat in the cache
     // throughout publication. Never execute a substitute under the old name.
@@ -1291,16 +1627,43 @@ fn check_recovery(
 async fn restore(
     image: Binary,
     mut boot: Handoff,
-    rejected: &str,
+    rejected: Option<&str>,
     directory: &Path,
 ) -> anyhow::Result<(Binary, Handoff)> {
-    boot.rejected_updates.insert(rejected.into());
+    // A checkout owner can retire before publication. Restoring it after
+    // a registry failure says nothing about the bytes of another install.
+    if let Some(digest) = rejected {
+        boot.rejected_updates.insert(digest.into());
+    }
     // The update gate excludes normal launches. A surviving or unrelated
     // singleton still precludes fallback even if its socket does not answer.
     let owner = Owner::claim(boot.paths.clone())?.context("monitor ownership still held")?;
     drop(owner);
     spawn_monitor(&image, &boot, directory).await?;
     Ok((image, boot))
+}
+
+async fn recover(
+    error: &anyhow::Error,
+    rollback: Option<(Binary, Handoff)>,
+    candidate: &str,
+    directory: &Path,
+) -> Option<(Binary, Handoff)> {
+    if error.is::<UnresolvedChild>() {
+        return None;
+    }
+    let (image, boot) = rollback?;
+    let rejected = error.is::<RejectedImage>().then_some(candidate);
+    match restore(image, boot, rejected, directory).await {
+        Ok(restored) => {
+            report(format_args!("previous monitor restored"));
+            Some(restored)
+        }
+        Err(e) => {
+            report(format_args!("recovery incomplete: {e:#}"));
+            None
+        }
+    }
 }
 
 async fn refresh_owner(image: &Binary, boot: &mut Handoff) -> anyhow::Result<()> {
@@ -1330,28 +1693,48 @@ async fn refresh_owner(image: &Binary, boot: &mut Handoff) -> anyhow::Result<()>
                 && r.bus == registration.bus
                 && r.desktop == registration.desktop
         }) {
-            register(&boot.paths, registration.clone()).await?;
+            accepted_registration(registration_reply(&boot.paths, registration.clone()).await?)?;
         }
     }
     Ok(())
 }
 
+#[derive(Clone)]
 enum Activation {
     Running,
+    // The only bus chosen without an inherited session. Bind cleanup to
+    // the child that actually answered the startup identity check.
+    FirstSession(String),
     AwaitingFirstSession,
 }
 
-// The optional index identifies an inherited registration. A queued or
-// legacy peer can also establish demand without being in that list.
-async fn enabled_installation(
-    peers: Vec<(Option<usize>, &String)>,
+impl Activation {
+    fn running(&self) -> bool {
+        !matches!(self, Self::AwaitingFirstSession)
+    }
+}
+
+// Return the responder's identity along with its path. Restoration needs
+// the inherited index, while first admission needs to know who replied.
+async fn enabled_installation<T>(
+    peers: Vec<(T, &String)>,
     budget: Duration,
-) -> anyhow::Result<Option<(PathBuf, Option<usize>)>> {
+    mut checks: Option<&mut AdmissionChecks>,
+) -> anyhow::Result<Option<(PathBuf, T)>> {
     use crate::herdr::protocol;
     let deadline = tokio::time::Instant::now() + budget;
     let count = peers.len();
     let mut failure = protocol::Failure::Unavailable;
     for (offset, (index, endpoint)) in peers.into_iter().enumerate() {
+        // A definitive negative also ends a fallback search. Rechecking it
+        // for each sibling could turn it into a timeout and let a later,
+        // stale positive override the configuration's decision.
+        if checks
+            .as_ref()
+            .is_some_and(|c| c.disabled.contains(endpoint))
+        {
+            return Ok(None);
+        }
         // A current agent.list snapshot does not imply plugin.list works.
         // Reserve time for fallback, sharing what the first peer leaves
         // among the remaining addresses rather than skipping the tail.
@@ -1366,13 +1749,34 @@ async fn enabled_installation(
             Ok(Ok(Some(installation))) if installation.enabled => {
                 return Ok(Some((installation.path, index)));
             }
-            Ok(Ok(_)) => return Ok(None),
-            Ok(Err(error)) => failure = error,
-            Err(_) => failure = protocol::Failure::Timeout,
+            Ok(Ok(_)) => {
+                if let Some(checks) = checks {
+                    // The preferred peer may itself have a later disk record.
+                    // Don't let an unrelated wave reprobe it and turn this
+                    // answer into a transport failure before that record.
+                    checks.pending.retain(|peer| peer != endpoint);
+                    checks.disabled.insert(endpoint.clone());
+                }
+                return Ok(None);
+            }
+            // The protocol's own deadline can fire before our outer slice.
+            Ok(Err(protocol::Failure::Timeout)) | Err(_) => failure = protocol::Failure::Timeout,
+            Ok(Err(error)) => {
+                failure = error;
+                continue;
+            }
+        }
+        if let Some(checks) = checks.as_deref_mut() {
+            // An ordered fallback can exhaust a peer before its own record
+            // is visited. A silent peer will not be queried again this pass.
+            checks.pending.retain(|peer| peer != endpoint);
+            checks.silent.insert(endpoint.clone());
         }
     }
     anyhow::bail!("installation check failed: {failure:?}")
 }
+
+const PEER_BUDGET: Duration = Duration::from_secs(2);
 
 // A recorded endpoint identifies a possible peer, not permission to restart.
 // Use fresh evidence only when the old owner is gone. Bound inactive sockets
@@ -1398,11 +1802,11 @@ async fn enabled_peer(boot: &mut Handoff, publisher: &DisabledSource) -> bool {
     groups.extend(boot.legacy_endpoints.iter().map(|e| vec![(None, e)]));
 
     const SLOTS: usize = 8;
-    let budget = Duration::from_secs(2);
+    let budget = PEER_BUDGET;
     let per_root = budget / groups.len().div_ceil(SLOTS).max(1) as u32;
     let checks = stream::iter(groups)
         .map(|peers| async move {
-            let (path, index) = enabled_installation(peers, per_root).await.ok()??;
+            let (path, index) = enabled_installation(peers, per_root, None).await.ok()??;
             (path != publisher.directory).then_some(index)
         })
         .buffer_unordered(SLOTS)
@@ -1434,7 +1838,7 @@ async fn notify_publication(plan: &Plan, session: ActivationDrain<'_>) -> anyhow
         // the queue. Only independent demand justifies restoring the owner.
         match activate(session.launch, session.boot, session.directory).await? {
             Activation::AwaitingFirstSession => return Ok(()),
-            Activation::Running => result = ipc::query(&plan.paths.endpoint, notice).await,
+            _ => result = ipc::query(&plan.paths.endpoint, notice).await,
         }
     }
     let reply = result.map_err(|e| anyhow::anyhow!("update notification failed: {}", e.code))?;
@@ -1462,7 +1866,12 @@ async fn activate(
     };
     if Owner::claim(boot.paths.clone())?.is_none() {
         match refresh_owner(image, boot).await {
-            Ok(()) => return Ok(Activation::Running),
+            Ok(()) => {
+                return Ok(match launch {
+                    Launch::Selected { initial, .. } => initial.clone(),
+                    Launch::Disabled { .. } => Activation::Running,
+                });
+            }
             // An IPC failure is not proof of exit. A second claim accounts
             // for an owner that exited during the query or a refresh.
             Err(error) if Owner::claim(boot.paths.clone())?.is_none() => return Err(error),
@@ -1470,13 +1879,21 @@ async fn activate(
         }
     }
     let needed = match launch {
-        Launch::Selected { required, .. } => *required,
+        Launch::Selected { initial, .. } => initial.running(),
         Launch::Disabled { publisher, .. } => enabled_peer(boot, publisher).await,
     };
     if !needed {
         return Ok(Activation::AwaitingFirstSession);
     }
-    spawn_monitor(image, boot, directory).await?;
+    let result = spawn_monitor(image, boot, directory).await;
+    if let Launch::Selected { initial, .. } = launch {
+        let id = result.context(RejectedImage)?;
+        if matches!(initial, Activation::FirstSession(_)) {
+            return Ok(Activation::FirstSession(id));
+        }
+    } else {
+        result?;
+    }
     Ok(Activation::Running)
 }
 
@@ -1519,35 +1936,23 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
     report(format_args!("preparation lock acquired"));
     let mut rollback = None;
     let switched = activation::run(&mut plan, directory, &mut rollback).await;
-    let mut recover = async |error: &anyhow::Error| {
-        if !error.is::<UnresolvedChild>()
-            && let Some((image, boot)) = rollback.take()
-        {
-            match restore(image, boot, &plan.candidate.digest, directory).await {
-                Ok(restored) => {
-                    report(format_args!("previous monitor restored"));
-                    return Some(restored);
-                }
-                Err(e) => report(format_args!("recovery incomplete: {e:#}")),
-            }
-        }
-        None
-    };
     // Restore before waiting for a writer or writing diagnostics. Keep the
     // original update error separate from the owner that should receive the
     // queue: a restored monitor can also exit while a writer holds the lock.
     let (result, mut target) = match switched {
         Ok(selected) => (Ok(()), selected),
         Err(error) => {
-            let restored = recover(&error).await.map(|(image, boot)| Selection {
-                launch: Launch::Selected {
-                    image,
-                    required: true,
-                },
-                boot,
-                requests: Vec::new(),
-                discovered: Vec::new(),
-            });
+            let restored = recover(&error, rollback.take(), &plan.candidate.digest, directory)
+                .await
+                .map(|(image, boot)| Selection {
+                    launch: Launch::Selected {
+                        image,
+                        initial: Activation::Running,
+                    },
+                    boot,
+                    requests: Vec::new(),
+                    discovered: Vec::new(),
+                });
             (Err(error), restored)
         }
     };
@@ -1568,36 +1973,54 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
         {
             match activate(launch, boot, directory).await {
                 Ok(state) => {
+                    let established =
+                        !boot.registrations.is_empty() || !boot.legacy_endpoints.is_empty();
+                    let checks = AdmissionChecks::new(
+                        PEER_BUDGET / 2,
+                        requests
+                            .iter()
+                            .filter(|r| !launch.excludes(r))
+                            .filter_map(|r| checked_endpoint(r).ok()),
+                    );
                     let mut session = ActivationDrain {
                         launch,
+                        rollback: rollback.take(),
+                        restart_error: None,
                         boot,
                         directory,
-                        running: matches!(state, Activation::Running),
+                        state,
+                        established,
+                        checks,
                         admission_peers: BTreeMap::new(),
                         startup_acks: Vec::new(),
                     };
-                    // An overlapping hook is still evidence of a running
-                    // installation. Remove duplicates only for delivery.
-                    let has_discovery = !discovered.is_empty();
+                    // Temporary hooks can outlive their servers, just like disk
+                    // records. An inherited session or installer discovery takes
+                    // precedence, even if a hook duplicates that discovery.
+                    let mut hook_session = (!discovered.is_empty() || session.established)
+                        .then(|| session.boot.session.clone());
                     discovered.retain(|r| !requests.contains(r));
                     // Keep temporary hooks distinct from installer discovery:
                     // only a hook is entitled to durable replay on failure.
-                    for request in requests.drain(..) {
+                    for mut request in requests.drain(..) {
                         let delivery = match checked_endpoint(&request) {
-                            // An unacknowledged hook from another desktop must
-                            // not displace the installer's running discovery.
-                            Ok(_)
-                                if has_discovery
-                                    && (request.bus != session.boot.session.bus
-                                        || request.desktop != session.boot.session.desktop) =>
-                            {
-                                Ok(None)
+                            Ok(endpoint) => {
+                                request.endpoint = endpoint;
+                                if hook_session.as_ref().is_some_and(|desktop| {
+                                    desktop.bus != request.bus || desktop.desktop != request.desktop
+                                }) {
+                                    Ok(None)
+                                } else {
+                                    session.deliver(request.clone()).await
+                                }
                             }
-                            Ok(_) => session.deliver(request.clone()).await,
                             Err(error) => Err(error),
                         };
                         match delivery {
                             Ok(Some(instance)) => {
+                                // Only a live acceptance establishes the first
+                                // desktop when we started without discovery.
+                                hook_session.get_or_insert_with(|| DesktopSession::from(&request));
                                 session.remember_startup(instance, request);
                                 continue;
                             }
@@ -1616,15 +2039,37 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
                     // Installer discovery only runs with a selected image and
                     // a verified owner. A rejection is not a pending hook.
                     for registration in discovered.drain(..) {
-                        match register(&plan.paths, registration.clone()).await {
-                            Ok(instance) => session.remember_startup(instance, registration),
+                        // Discovery reports the installer's desktop, not the
+                        // server's. Never send a known conflict to the owner:
+                        // a live conflicting registration withdraws protection.
+                        if registration.bus != session.boot.session.bus
+                            || session.established
+                                && registration.desktop != session.boot.session.desktop
+                        {
+                            activation = activation
+                                .and(Err(anyhow::anyhow!("queued activation was rejected")));
+                            continue;
+                        }
+                        let admission = if session.state.running() {
+                            session.admit(registration.clone()).await
+                        } else {
+                            match session.start(&registration).await {
+                                Ok(()) => session.admit(registration.clone()).await,
+                                Err(error) if error.is::<UnresolvedChild>() => return Err(error),
+                                Err(error) => Err(error),
+                            }
+                        };
+                        match admission {
+                            Ok(instance) => {
+                                session.remember_startup(instance, registration);
+                            }
                             Err(error) => activation = activation.and(Err(error)),
                         }
                     }
                     drain = Some(session);
                 }
                 Err(error) => {
-                    recover(&error).await;
+                    recover(&error, rollback.take(), &plan.candidate.digest, directory).await;
                     activation = Err(error);
                 }
             }
@@ -1634,12 +2079,19 @@ pub async fn worker(path: &Path) -> anyhow::Result<()> {
         } else {
             Ok(())
         };
+        if let Some(error) = drain
+            .as_mut()
+            .and_then(|session| session.restart_error.take())
+        {
+            // Successful delivery to the restored owner is not a successful upgrade.
+            activation = Err(error);
+        }
         // The recipient may be the original owner, its restored copy, or a
         // process first started by a late independent hook. Never start one
         // for this message or allow a queue error to suppress it. The update
         // gate keeps the resident scan out until the notification arrives.
         if let Some(session) = drain
-            && session.running
+            && session.state.running()
             && matches!(session.launch, Launch::Disabled { .. })
             && session
                 .boot
@@ -1729,12 +2181,21 @@ struct DisabledSource {
 enum Launch {
     Selected {
         image: Binary,
-        required: bool,
+        initial: Activation,
     },
     Disabled {
         previous: Option<Binary>,
         publisher: DisabledSource,
     },
+}
+
+impl Launch {
+    // An explicitly disabled publisher is not a candidate for a speculative
+    // query either. Its siblings cannot overturn the installation result.
+    fn excludes(&self, r: &Registration) -> bool {
+        matches!(self, Self::Disabled { publisher, .. } if
+            r.plugin_root == publisher.directory || r.root_key() == publisher.key)
+    }
 }
 
 struct Selection {
@@ -1756,31 +2217,20 @@ async fn check_candidate(image: &Binary, probe_path: &Path) -> anyhow::Result<()
 pub async fn prepare_from(
     paths: super::paths::Paths,
     source: PathBuf,
-    mut base: crate::herdr::discovery::Registration,
+    base: crate::herdr::discovery::Registration,
     source_root: PathBuf,
     expected_commit: Option<String>,
 ) -> anyhow::Result<()> {
     base.validate()?;
-    let installed = installed_plugin(&base).await?;
-    let discover_root = installed.is_none();
-    let previous_source = if let Some(plugin) = installed {
-        // Failure to read Git metadata must not turn a known GitHub reinstall
-        // into an unversioned link and let the worker accept the old row.
-        if plugin
-            .source
-            .as_ref()
-            .is_some_and(|s| s.resolved_commit.is_some())
-        {
-            anyhow::ensure!(
-                expected_commit.as_ref().is_some_and(|rev| !rev.is_empty()),
-                "cannot determine the Git revision of the prepared checkout"
-            );
-        }
-        base.plugin_root = plugin.plugin_root.into();
-        plugin.source
-    } else {
-        None
-    };
+    // Fail before launching a helper if Git metadata is already known to be
+    // missing for a managed checkout. Only the worker can sample the actual
+    // pre-publication row: another install can still own the update lock.
+    if expected_commit.as_ref().is_none_or(String::is_empty) {
+        publication::require_revision(
+            installed_plugin(&base).await?.as_ref(),
+            expected_commit.as_deref(),
+        )?;
+    }
     let state = paths.state.clone();
     let image = tokio::task::spawn_blocking(move || super::cache::stage(&source, &state)).await??;
     let plan = Plan {
@@ -1795,9 +2245,9 @@ pub async fn prepare_from(
         base,
         scan: None,
         direct: false,
-        discover_root,
+        discover_root: false,
         source_root: Some(std::fs::canonicalize(source_root)?),
-        previous_source,
+        previous_source: None,
         timeout_ms: PUBLICATION_TIMEOUT_MS,
     };
     let mut ticket = launch(&plan, &image.path)?;

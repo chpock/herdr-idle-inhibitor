@@ -10,20 +10,24 @@ impl Fixture {
             .write(true)
             .open(&path)
             .unwrap();
-        // A parallel fixture can fork while queue_if_pending holds the lock.
-        // Its child keeps the open file description until exec, even with CLOEXEC.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                match writer.try_lock() {
-                    Ok(()) => break,
-                    Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
-                    Err(fs::TryLockError::Error(error)) => panic!("queue writer: {error}"),
-                }
+        wait_for_writer(&writer).await;
+        writer
+    }
+
+    async fn wait_for_drain(&mut self) {
+        let path = self.paths.runtime.join("queue.lock");
+        let worker = self._dir.children_mut().last().unwrap().id();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !fs::read_dir(format!("/proc/{worker}/fd"))
+                .unwrap()
+                .flatten()
+                .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("fixture could not acquire the queue before publication");
-        writer
+        .unwrap();
     }
 
     pub(super) fn extra(&mut self, label: &str) -> (Registration, Arc<AtomicUsize>) {
@@ -141,6 +145,35 @@ impl Fixture {
     }
 }
 
+async fn wait_for_writer(writer: &fs::File) {
+    // A parallel fixture can fork while queue_if_pending holds the lock.
+    // Its child keeps the open file description until exec, even with CLOEXEC.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match writer.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
+                Err(fs::TryLockError::Error(error)) => panic!("queue writer: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("fixture could not acquire the queue before publication");
+}
+
+// A successful PrepareUpgrade reply precedes singleton cleanup. In a
+// replacement test the child we can wait on is the retired predecessor,
+// not the process spawned by the updater that now holds the lock.
+async fn wait_for_ownership(paths: &Paths) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Owner::claim(paths.clone()).unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("monitor did not release ownership");
+}
+
 #[tokio::test]
 async fn publication_ignores_unfinished_files_and_drains_the_committed_activation() {
     let mut f = Fixture::new().await;
@@ -225,7 +258,6 @@ async fn restart_after_queue_wait(case: Restart) {
     let directory = f.prepare(restored.then_some("exit")).await;
     assert!(update::queue_if_pending(&f.paths, &queued).await.unwrap());
     let writer = f.hold_queue().await;
-    let path = f.paths.runtime.join("queue.lock");
     if restored {
         // The restored owner starts successfully but cannot verify its
         // inherited registration. Its normal startup deadline still applies.
@@ -234,18 +266,7 @@ async fn restart_after_queue_wait(case: Restart) {
     f.publish("new-commit");
     // Wait for the worker's drain, not merely for a socket to appear. The
     // fixture owns the writer lock, so the worker cannot pass this point.
-    let worker = f._dir.children_mut().last().unwrap().id();
-    tokio::time::timeout(Duration::from_secs(8), async {
-        while !fs::read_dir(format!("/proc/{worker}/fd"))
-            .unwrap()
-            .flatten()
-            .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.wait_for_drain().await;
     if restored {
         let ready = status(&mut f._dir, &f.paths.endpoint, |_| true).await;
         let runtime = ready.details.unwrap().runtime.unwrap();
@@ -263,13 +284,7 @@ async fn restart_after_queue_wait(case: Restart) {
             .unwrap();
         owner_stopped(&mut f._dir, &f.paths.endpoint, Duration::from_secs(5)).await;
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while Owner::claim(f.paths.clone()).unwrap().is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_ownership(&f.paths).await;
     if matches!(case, Restart::CandidateFails) {
         fs::set_permissions(&f.candidate.path, fs::Permissions::from_mode(0o600)).unwrap();
     }
@@ -803,15 +818,65 @@ async fn a_missing_or_changed_recovery_image_must_not_retire_the_owner() {
 
 #[tokio::test]
 async fn first_install_rechecks_installer_cli_at_live_admission() {
-    first_launch_cli_loss(false).await;
+    first_launch_cli_loss(FirstRequest::Discovery, false).await;
 }
 
 #[tokio::test]
 async fn first_install_rechecks_queued_cli_at_live_admission() {
-    first_launch_cli_loss(true).await;
+    first_launch_cli_loss(FirstRequest::Queued, false).await;
 }
 
-async fn first_launch_cli_loss(queued: bool) {
+#[tokio::test]
+async fn a_failed_first_admission_does_not_strand_the_next_live_desktop() {
+    first_launch_cli_loss(FirstRequest::Queued, true).await;
+}
+
+#[tokio::test]
+async fn a_stale_hook_matching_discovery_cannot_strand_the_only_live_queued_desktop() {
+    first_launch_cli_loss(FirstRequest::DuplicateHook, true).await;
+}
+
+#[tokio::test]
+async fn a_lost_first_registration_reply_does_not_retire_an_admitted_monitor() {
+    first_launch_lost_reply(LostReply::Registration).await;
+}
+
+#[tokio::test]
+async fn a_lost_empty_exit_reply_does_not_strand_the_next_live_desktop() {
+    first_launch_lost_reply(LostReply::Exit).await;
+}
+
+#[tokio::test]
+async fn a_lost_exit_rejection_keeps_the_server_admitted_before_retirement() {
+    first_launch_lost_reply(LostReply::Busy).await;
+}
+
+#[tokio::test]
+async fn a_first_session_retry_preserves_unsaved_pause_even_without_an_exit_reply() {
+    first_launch_lost_reply(LostReply::PausedExit).await;
+}
+
+#[tokio::test]
+async fn a_retry_preserves_pause_changed_before_conditional_exit_was_rejected() {
+    first_launch_lost_reply(LostReply::LatePause).await;
+}
+
+#[tokio::test]
+async fn a_retry_preserves_pause_observed_only_in_the_exit_follow_up() {
+    first_launch_lost_reply(LostReply::PausedRefusal).await;
+}
+
+#[derive(PartialEq)]
+enum LostReply {
+    Registration,
+    Exit,
+    PausedExit,
+    LatePause,
+    PausedRefusal,
+    Busy,
+}
+
+async fn first_launch_lost_reply(case: LostReply) {
     use std::io::Write;
     let mut f = Fixture::new().await;
     let config = fs::read(&f.paths.config).unwrap();
@@ -819,14 +884,243 @@ async fn first_launch_cli_loss(queued: bool) {
         .await
         .unwrap();
     assert!(f.monitor_exit().await.success());
-    if queued {
+    private_json(
+        Path::new(&f.registration.env["HERDR_CONFIG_PATH"]),
+        &serde_json::json!({"sessions":[]}),
+    );
+    f.prepare(None).await;
+    let (mut next, _) = f.extra("later");
+    let unsaved = matches!(
+        case,
+        LostReply::PausedExit | LostReply::LatePause | LostReply::PausedRefusal
+    );
+    let retirement = unsaved || case == LostReply::Exit;
+    let concurrent = (case == LostReply::Busy).then(|| f.extra("concurrent").0);
+    if concurrent.is_none() {
+        next.bus = Some("new-session".into());
+    }
+    let pending = f.paths.runtime.join("pending");
+    let records = queue_in_replay_order(&pending, &[&f.registration, &next]);
+    let mut writer = gate_startup(&f).await;
+    if case != LostReply::Registration {
+        fs::remove_file(&f.registration.herdr_bin).unwrap();
+    }
+    // Relay the real child's responses up to the one we deliberately lose.
+    // The child has applied the operation before disconnection.
+    let socket = f.paths.endpoint.clone();
+    let backend = f._dir.path().join("child.sock");
+    fs::rename(&socket, &backend).unwrap();
+    let listener = peer::listen(&socket);
+    if unsaved {
+        // The first child cannot save Pause. Its successor reads the real
+        // unpaused file, so only a handoff can preserve the user's action.
+        fs::write(&f.paths.config, b"invalid = [").unwrap();
+        writer.write_all(b"invalid = [").unwrap();
+    } else {
+        writer.write_all(&config).unwrap();
+    }
+    drop(writer);
+    let paths = f.paths.clone();
+    let relay = async {
+        let mut serving = None;
+        loop {
+            let mut stream = listener.accept().await.unwrap();
+            let req: ipc::Request = peer::read(&mut stream).await.unwrap();
+            if serving.is_some() {
+                assert!(matches!(req.operation, Operation::GetStatus { .. }));
+            }
+            let replay = matches!(req.operation, Operation::ReplayRegistration { .. });
+            let stop = matches!(req.operation, Operation::RetireIfEmpty { .. });
+            if (replay && case == LostReply::PausedExit)
+                || (stop && matches!(case, LostReply::LatePause | LostReply::PausedRefusal))
+            {
+                let pause = ipc::query(
+                    backend.to_str().unwrap(),
+                    Operation::SetPaused { paused: true },
+                )
+                .await
+                .unwrap();
+                assert!(pause.error.is_some());
+                assert_eq!(pause.status["control"]["paused"], true);
+                assert_eq!(pause.status["control"]["pause_persisted"], false);
+                fs::write(&f.paths.config, b"paused = false\n").unwrap();
+            }
+            let lost = match req.operation {
+                Operation::GetStatus { .. } => false,
+                Operation::ReplayRegistration { .. } => case == LostReply::Registration,
+                Operation::RetireIfEmpty { .. } => {
+                    if let Some(registration) = concurrent.clone() {
+                        // Insert a real acceptance between the live rejection
+                        // and the controller's decision on conditional exit.
+                        let registered = ipc::query(
+                            backend.to_str().unwrap(),
+                            Operation::RegisterAndRefresh { registration },
+                        )
+                        .await
+                        .unwrap();
+                        assert!(registered.error.is_none());
+                    }
+                    case != LostReply::LatePause
+                }
+                op => panic!("unexpected operation: {op:?}"),
+            };
+            let last_pause = (case == LostReply::LatePause && stop)
+                || (case == LostReply::PausedRefusal && serving.is_some());
+            let mut reply = ipc::query(backend.to_str().unwrap(), req.operation)
+                .await
+                .unwrap();
+            if lost {
+                if concurrent.is_some() || case == LostReply::PausedRefusal {
+                    assert!(reply.error.is_some());
+                    serving = Some(
+                        reply.status["monitor"]["instance_id"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                    drop(stream);
+                    // Keep the relay until the serving owner has answered
+                    // the installer's follow-up, then restore normal routing.
+                    continue;
+                }
+                assert!(reply.error.is_none());
+                drop(listener);
+                if retirement {
+                    // Keep the singleton busy beyond EOF as during native
+                    // cleanup. Only release it after the worker sees the loss.
+                    let held = fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .open(paths.runtime.join("owner.lock"))
+                        .unwrap();
+                    while let Err(error) = held.try_lock() {
+                        assert!(matches!(error, fs::TryLockError::WouldBlock));
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    drop(stream);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    drop(held);
+                } else {
+                    // The accepted monitor keeps serving on the usual socket.
+                    fs::rename(backend, socket).unwrap();
+                }
+                return;
+            }
+            reply.request_id = req.request_id;
+            let mut frame = serde_json::to_vec(&reply).unwrap();
+            frame.push(b'\n');
+            if last_pause {
+                assert_eq!(reply.error.is_some(), stop);
+                assert_eq!(reply.status["control"]["paused"], true);
+                // An independent retirement after the conditional refusal
+                // leaves the worker only the last control state it observed.
+                let exit = ipc::query(backend.to_str().unwrap(), Operation::PrepareUpgrade)
+                    .await
+                    .unwrap();
+                assert!(exit.error.is_none());
+                while Owner::claim(paths.clone()).unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(listener);
+                stream.write_all(&frame).await.unwrap();
+                return;
+            }
+            if let Some(ref id) = serving {
+                assert_eq!(reply.status["monitor"]["instance_id"], *id);
+                // Dropping the relay unlinks its path, so do this before
+                // restoring the serving monitor's usual socket name.
+                drop(listener);
+                fs::rename(&backend, &socket).unwrap();
+                stream.write_all(&frame).await.unwrap();
+                return;
+            }
+            stream.write_all(&frame).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(6), relay)
+        .await
+        .unwrap();
+    f.finished(false).await;
+    assert!(records[0].is_file());
+    assert_eq!(records[1].exists(), case == LostReply::Registration);
+    if let Some(other) = concurrent {
+        let info = f.observed(2).await.details.unwrap().runtime.unwrap();
+        assert_eq!(info.registrations.len(), 2);
+        assert!(info.registrations.contains(&other));
+        assert!(info.registrations.contains(&next));
+        return;
+    }
+    assert_ne!(
+        f.observed(1).await.status["inhibition"]["last_error"]["code"],
+        "desktop_context_conflict",
+        "a later request must not disable the admitted desktop"
+    );
+    let owner = f.observed(1).await;
+    let info = owner.details.unwrap().runtime.unwrap();
+    let accepted = if retirement {
+        next
+    } else {
+        f.registration.clone()
+    };
+    assert_eq!(info.session.bus, accepted.bus);
+    assert_eq!(info.registrations, [accepted]);
+    if unsaved {
+        assert_eq!(owner.status["control"]["paused"], true);
+        assert_eq!(
+            owner.status["diagnostics"]["counters"]["native_acquires"],
+            0
+        );
+        assert_eq!(info.effective_pause, Some(true));
+        assert_eq!(fs::read(&f.paths.config).unwrap(), b"paused = false\n");
+    }
+}
+
+enum FirstRequest {
+    Discovery,
+    Queued,
+    DuplicateHook,
+}
+
+async fn first_launch_cli_loss(first: FirstRequest, fallback: bool) {
+    use std::io::Write;
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
+        .await
+        .unwrap();
+    assert!(f.monitor_exit().await.success());
+    if matches!(first, FirstRequest::Queued) {
         private_json(
             Path::new(&f.registration.env["HERDR_CONFIG_PATH"]),
             &serde_json::json!({"sessions":[]}),
         );
     }
     let directory = f.prepare(None).await;
-    if queued {
+    if matches!(first, FirstRequest::DuplicateHook) {
+        // The listener sees the same server as installer discovery. Its
+        // missing live ACK must not consume the next server's admission.
+        let reply = ipc::query(
+            &f.paths.endpoint,
+            Operation::RegisterAndRefresh {
+                registration: f.registration.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(reply, Err(e) if e.exit == 3));
+    }
+    let next = fallback.then(|| {
+        let (mut next, _) = f.extra("later");
+        next.bus = Some("new-session".into());
+        next
+    });
+    let pending = f.paths.runtime.join("pending");
+    if let Some(next) = &next {
+        if matches!(first, FirstRequest::DuplicateHook) {
+            assert!(update::queue_if_pending(&f.paths, next).await.unwrap());
+        } else {
+            queue_in_replay_order(&pending, &[&f.registration, next]);
+        }
+    } else if matches!(first, FirstRequest::Queued) {
         assert!(
             update::queue_if_pending(&f.paths, &f.registration)
                 .await
@@ -841,25 +1135,34 @@ async fn first_launch_cli_loss(queued: bool) {
     drop(writer);
     f.finished(false).await;
     assert!(directory.join("error.json").is_file());
-    let owner = status(&mut f._dir, &f.paths.endpoint, |_| true).await;
-    assert!(
-        owner
-            .details
-            .unwrap()
-            .runtime
-            .unwrap()
-            .registrations
-            .is_empty()
-    );
-    assert_eq!(
-        fs::read_dir(f.paths.runtime.join("pending"))
-            .map(|d| d.count())
-            .unwrap_or(0),
-        usize::from(queued)
-    );
-    ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
-        .await
-        .unwrap();
+    if let Some(next) = next {
+        let owner = f.observed(1).await;
+        let info = owner.details.unwrap().runtime.unwrap();
+        assert_eq!(info.session.bus, next.bus);
+        assert_eq!(info.registrations, [next]);
+    }
+    let remaining = match fs::read_dir(pending) {
+        Ok(entries) => entries
+            .map(|entry| {
+                serde_json::from_slice::<Registration>(&fs::read(entry.unwrap().path()).unwrap())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("cannot inspect queued registrations: {e}"),
+    };
+    if matches!(first, FirstRequest::Discovery) {
+        assert!(remaining.is_empty());
+    } else {
+        assert_eq!(remaining, std::slice::from_ref(&f.registration));
+    }
+    if fallback {
+        ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
+            .await
+            .unwrap();
+    }
+    // A rejected first request must not tie later hooks to its session,
+    // even if no sibling was already pending during this replay.
     owner_stopped(&mut f._dir, &f.paths.endpoint, Duration::from_secs(5)).await;
 }
 
@@ -970,6 +1273,311 @@ async fn stale_first_request(case: ExpiredRequest) {
     let info = f.verify_owner(1, false, &config).await;
     assert_eq!(info.session.bus, f.registration.bus);
     assert_eq!(info.registrations, [f.registration.clone()]);
+}
+
+#[tokio::test]
+async fn first_install_ignores_a_stopped_temporary_peer_before_a_live_queued_desktop() {
+    stopped_first_hook(FirstHook::Temporary).await;
+}
+
+#[tokio::test]
+async fn first_install_keeps_a_stopped_foreign_hook_pending_after_a_live_temporary_hook() {
+    stopped_first_hook(FirstHook::LiveFirst).await;
+}
+
+#[tokio::test]
+async fn first_install_does_not_start_for_a_stopped_disk_peer_alone() {
+    stopped_first_hook(FirstHook::Alone).await;
+}
+
+#[tokio::test]
+async fn first_install_skips_stopped_disk_peers_before_the_live_desktop() {
+    stopped_first_hook(FirstHook::Disk).await;
+}
+
+#[tokio::test]
+async fn first_install_silent_hooks_share_the_wait_before_the_last_live_peer_in_a_full_batch() {
+    stopped_first_hook(FirstHook::Full).await;
+}
+
+#[tokio::test]
+async fn first_install_slow_live_peer_before_duplicate_silent_hooks_gets_a_fair_wait() {
+    stopped_first_hook(FirstHook::SlowFirst).await;
+}
+
+#[tokio::test]
+async fn first_install_reaches_a_live_server_after_distinct_silent_endpoints() {
+    stopped_first_hook(FirstHook::SilentEndpoints).await;
+}
+
+#[tokio::test]
+async fn first_install_reaches_the_last_live_server_in_a_full_distinct_batch() {
+    stopped_first_hook(FirstHook::FullDistinct).await;
+}
+
+#[tokio::test]
+async fn first_install_reaches_a_live_server_after_repeated_disabled_replies() {
+    stopped_first_hook(FirstHook::RepeatedDisabled).await;
+}
+
+#[tokio::test]
+async fn a_missing_cli_cannot_reduce_the_live_first_servers_probe_time() {
+    stopped_first_hook(FirstHook::MissingCli).await;
+}
+
+#[tokio::test]
+async fn first_install_silent_temporary_hook_leaves_time_for_a_live_disk_peer() {
+    stopped_first_hook(FirstHook::SilentTemporary).await;
+}
+
+#[tokio::test]
+async fn first_install_skips_a_reused_socket_for_a_different_directory() {
+    stopped_first_hook(FirstHook::Moved).await;
+}
+
+#[tokio::test]
+async fn first_install_skips_a_disabled_server_before_the_live_desktop() {
+    stopped_first_hook(FirstHook::Disabled).await;
+}
+
+#[derive(Clone, Copy)]
+enum FirstHook {
+    Temporary,
+    LiveFirst,
+    Alone,
+    Disk,
+    SilentTemporary,
+    Full,
+    SlowFirst,
+    SilentEndpoints,
+    FullDistinct,
+    RepeatedDisabled,
+    MissingCli,
+    Moved,
+    Disabled,
+}
+
+async fn stopped_first_hook(case: FirstHook) {
+    let mut f = Fixture::new().await;
+    let config = fs::read(&f.paths.config).unwrap();
+    ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
+        .await
+        .unwrap();
+    assert!(f.monitor_exit().await.success());
+    private_json(
+        Path::new(&f.registration.env["HERDR_CONFIG_PATH"]),
+        &serde_json::json!({"sessions":[]}),
+    );
+    // The server stopped after its hook. A different session of the same
+    // Herdr configuration can still reply, but cannot vouch for this bus.
+    let mut stale = f.registration.clone();
+    stale.bus = Some("old-bus".into());
+    stale.endpoint = f._dir.path().join("expired.sock").display().to_string();
+    if matches!(
+        case,
+        FirstHook::Moved | FirstHook::Disabled | FirstHook::RepeatedDisabled
+    ) {
+        let enabled = matches!(case, FirstHook::Moved);
+        let directory = if enabled {
+            f._dir.path().join("moved")
+        } else {
+            f.root.clone()
+        };
+        let plugin = serde_json::json!({
+            "plugin_id": "herdr-idle-inhibitor", "enabled": enabled, "plugin_root": directory
+        });
+        f.servers.push(spawn_peer(
+            &stale.endpoint,
+            move || {
+                if matches!(case, FirstHook::RepeatedDisabled) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                plugin.clone()
+            },
+            Arc::new(AtomicUsize::new(0)),
+        ));
+    }
+    let job = f.prepare(None).await;
+    let mut unconfirmed = vec![stale.clone()];
+    let mut silent = Vec::new();
+    let idle_probes = Arc::new(AtomicUsize::new(0));
+    if matches!(
+        case,
+        FirstHook::SilentTemporary
+            | FirstHook::SlowFirst
+            | FirstHook::MissingCli
+            | FirstHook::SilentEndpoints
+            | FirstHook::FullDistinct
+            | FirstHook::RepeatedDisabled
+    ) {
+        f.registration.endpoint = f._dir.path().join("live.sock").display().to_string();
+        let root = f.root.clone();
+        f.servers.push(spawn_peer(
+            &f.registration.endpoint,
+            move || {
+                std::thread::sleep(Duration::from_millis(40));
+                serde_json::json!({
+                    "plugin_id": "herdr-idle-inhibitor", "enabled": true, "plugin_root": root
+                })
+            },
+            f.snapshots.clone(),
+        ));
+    }
+    match case {
+        FirstHook::LiveFirst => {
+            for r in [&f.registration, &stale] {
+                let hook = Operation::RegisterAndRefresh {
+                    registration: r.clone(),
+                };
+                assert!(matches!(ipc::query(&f.paths.endpoint, hook).await, Err(e) if e.exit == 3));
+                assert!(update::queue_if_pending(&f.paths, r).await.unwrap());
+            }
+        }
+        FirstHook::Temporary | FirstHook::SilentTemporary => {
+            if matches!(case, FirstHook::SilentTemporary) {
+                silent.push(peer::listen(&stale.endpoint));
+                let mut other = stale.clone();
+                other.endpoint = f._dir.path().join("temporary.sock").display().to_string();
+                silent.push(peer::listen(&other.endpoint));
+                let hook = Operation::RegisterAndRefresh {
+                    registration: other.clone(),
+                };
+                assert!(matches!(ipc::query(&f.paths.endpoint, hook).await, Err(e) if e.exit == 3));
+                unconfirmed.push(other);
+            }
+            let hook = Operation::RegisterAndRefresh {
+                registration: stale.clone(),
+            };
+            assert!(matches!(ipc::query(&f.paths.endpoint, hook).await, Err(e) if e.exit == 3));
+            assert!(
+                update::queue_if_pending(&f.paths, &f.registration)
+                    .await
+                    .unwrap()
+            );
+            assert!(update::queue_if_pending(&f.paths, &stale).await.unwrap());
+        }
+        FirstHook::Alone => assert!(update::queue_if_pending(&f.paths, &stale).await.unwrap()),
+        FirstHook::Disk
+        | FirstHook::Full
+        | FirstHook::SilentEndpoints
+        | FirstHook::FullDistinct
+        | FirstHook::RepeatedDisabled
+        | FirstHook::SlowFirst
+        | FirstHook::MissingCli
+        | FirstHook::Moved
+        | FirstHook::Disabled => {
+            if matches!(case, FirstHook::SilentEndpoints | FirstHook::FullDistinct) {
+                unconfirmed.clear();
+                let count = if matches!(case, FirstHook::FullDistinct) {
+                    1023
+                } else {
+                    63
+                };
+                for i in 0..count {
+                    let mut idle = stale.clone();
+                    idle.endpoint = f
+                        ._dir
+                        .path()
+                        .join(format!("idle-{i}.sock"))
+                        .display()
+                        .to_string();
+                    silent.push(peer::listen(&idle.endpoint));
+                    unconfirmed.push(idle);
+                }
+            }
+            if matches!(case, FirstHook::RepeatedDisabled) {
+                unconfirmed.resize(128, stale.clone());
+            }
+            if matches!(case, FirstHook::Full | FirstHook::SlowFirst) {
+                // Repeated legacy records for a socket that never answers
+                // plugin.list must not each consume a full RPC timeout.
+                let mut idle = stale.clone();
+                idle.endpoint = f._dir.path().join("idle.sock").display().to_string();
+                let listener = peer::listen(&idle.endpoint);
+                let probes = idle_probes.clone();
+                f.servers.push(tokio::spawn(async move {
+                    while let Ok(mut stream) = listener.accept().await {
+                        probes.fetch_add(1, Ordering::SeqCst);
+                        // Drain the backlog, but don't send a plugin.list reply.
+                        tokio::spawn(async move {
+                            let mut request = Vec::new();
+                            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut request)
+                                .await;
+                        });
+                    }
+                }));
+                unconfirmed.extend(std::iter::repeat_n(idle, 1022));
+            }
+            if matches!(case, FirstHook::MissingCli) {
+                unconfirmed.clear();
+                // These addresses are distinct, but none can reach a probe:
+                // their Herdr executable disappeared after enqueue.
+                for i in 0..63 {
+                    let mut removed = stale.clone();
+                    removed.endpoint = f
+                        ._dir
+                        .path()
+                        .join(format!("old-{i}.sock"))
+                        .display()
+                        .to_string();
+                    removed.herdr_bin = f._dir.path().join("uninstalled");
+                    unconfirmed.push(removed);
+                }
+            }
+            let mut batch = unconfirmed.iter().collect::<Vec<_>>();
+            if matches!(case, FirstHook::SlowFirst | FirstHook::MissingCli) {
+                batch.insert(0, &f.registration);
+            } else {
+                batch.push(&f.registration);
+            }
+            queue_in_replay_order(&f.paths.runtime.join("pending"), &batch);
+        }
+    }
+    f.publish("new-commit");
+    // A disabled reply is definitive; a missing reply or a moved
+    // installation leaves an explicit delivery error.
+    // With the working peer first, all stale requests belong to a different
+    // bus and stay pending without a probe or a delivery error.
+    let success = matches!(
+        case,
+        FirstHook::Disabled
+            | FirstHook::RepeatedDisabled
+            | FirstHook::LiveFirst
+            | FirstHook::SlowFirst
+    );
+    if matches!(case, FirstHook::LiveFirst) {
+        gate_released(&mut f._dir, &f.paths, Duration::from_secs(10)).await;
+        assert_ne!(
+            f.observed(1).await.status["inhibition"]["last_error"]["code"],
+            "desktop_context_conflict"
+        );
+    }
+    f.finished(success).await;
+    assert_eq!(job.join("error.json").is_file(), !success);
+    if matches!(case, FirstHook::Full) {
+        // The 1,022 records are still pending, but only one Herdr socket
+        // had to time out before we could select the working desktop.
+        assert_eq!(idle_probes.load(Ordering::SeqCst), 1);
+    } else if matches!(case, FirstHook::SlowFirst) {
+        assert_eq!(idle_probes.load(Ordering::SeqCst), 0);
+    }
+    drop(silent);
+    let pending = fs::read_dir(f.paths.runtime.join("pending"))
+        .unwrap()
+        .map(|entry| {
+            serde_json::from_slice::<Registration>(&fs::read(entry.unwrap().path()).unwrap())
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pending.len(), unconfirmed.len());
+    assert!(unconfirmed.iter().all(|r| pending.contains(r)));
+    if !matches!(case, FirstHook::Alone) {
+        let info = f.verify_owner(1, false, &config).await;
+        assert_eq!(info.session.bus, f.registration.bus);
+        assert_eq!(info.registrations, [f.registration.clone()]);
+    } else {
+        assert!(Owner::claim(f.paths.clone()).unwrap().is_some());
+    }
 }
 
 #[tokio::test]
@@ -1084,7 +1692,7 @@ async fn replay_loses_owner(disconnect: bool) {
                     assert_eq!(digest, info.digest);
                     reply.update = Some(ipc::UpdateDecision::Keep);
                 }
-                Operation::RegisterAndRefresh { registration } => {
+                Operation::ReplayRegistration { registration } => {
                     if registration == change {
                         assert!(confirmed && info.registrations.contains(&disk));
                         changed = true;
@@ -1200,8 +1808,18 @@ async fn first_install_with_only_a_queued_session_starts_and_acknowledges_it() {
 }
 
 #[tokio::test]
+async fn first_live_hook_during_publication_takes_precedence_over_installer_discovery() {
+    queued_session_for_empty_owner(EmptyUpdate::LiveHook).await;
+}
+
+#[tokio::test]
 async fn empty_cached_owner_receives_the_first_queued_registration_without_restart() {
     queued_session_for_empty_owner(EmptyUpdate::Reuse).await;
+}
+
+#[tokio::test]
+async fn empty_owner_accepts_both_installer_endpoints_on_the_first_admitted_desktop() {
+    queued_session_for_empty_owner(EmptyUpdate::TwoDiscoveries).await;
 }
 
 #[tokio::test]
@@ -1230,34 +1848,109 @@ async fn empty_cached_owner_exit_during_publication_does_not_create_a_new_sessio
 }
 
 #[tokio::test]
+async fn empty_owner_exit_during_admission_preserves_the_bus_and_the_foreign_request() {
+    queued_session_for_empty_owner(EmptyUpdate::ExitDuringProbe).await;
+}
+
+#[tokio::test]
+async fn failed_restart_during_admission_restores_the_retired_owner_and_delivers_the_hook() {
+    queued_session_for_empty_owner(EmptyUpdate::RestartFailure).await;
+}
+
+#[tokio::test]
+async fn rollback_with_no_bus_cannot_adopt_a_hook_with_an_explicit_bus() {
+    queued_session_for_empty_owner(EmptyUpdate::RestoreForeign).await;
+}
+
+#[tokio::test]
 async fn a_disabled_update_allows_the_first_desktop_on_the_original_bus() {
     queued_session_for_empty_owner(EmptyUpdate::Disabled).await;
+}
+
+#[tokio::test]
+async fn a_stopped_hook_cannot_set_the_desktop_of_an_empty_cached_monitor() {
+    queued_session_for_empty_owner(EmptyUpdate::StoppedFirst).await;
+}
+
+#[tokio::test]
+async fn replay_without_a_launch_plan_cannot_assign_an_empty_owner_to_a_stopped_hook() {
+    queued_session_for_empty_owner(EmptyUpdate::ReplayOnly).await;
+}
+
+#[tokio::test]
+async fn installer_discovery_cannot_disable_a_registered_desktop() {
+    for reuse in [true, false] {
+        let mut f = Fixture::new().await;
+        let config = fs::read(&f.paths.config).unwrap();
+        let original = f.registration.clone();
+        f.registration.bus = Some("unix:path=/another-installer-bus".into());
+        if reuse {
+            f.candidate = f.old.clone();
+        }
+        let directory = f.prepare(None).await;
+        if reuse {
+            f.publish_registry("new-commit");
+        } else {
+            f.publish("new-commit");
+        }
+        f.finished(false).await;
+        assert!(directory.join("error.json").is_file());
+        let reply = f.observed(1).await;
+        assert_ne!(
+            reply.status["inhibition"]["last_error"]["code"],
+            "desktop_context_conflict"
+        );
+        assert_eq!(
+            f.verify_owner(1, reuse, &config).await.registrations,
+            [original]
+        );
+    }
 }
 
 #[derive(PartialEq)]
 enum EmptyUpdate {
     Reuse,
+    LiveHook,
+    TwoDiscoveries,
+    StoppedFirst,
+    ReplayOnly,
     ReuseAfterExit,
+    ExitDuringProbe,
+    RestartFailure,
     Replace,
     Foreign,
     ForeignDiscovery,
     Restore,
+    RestoreForeign,
     Disabled,
 }
 
 async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
-    let fail = mode == EmptyUpdate::Restore;
+    let fail = matches!(mode, EmptyUpdate::Restore | EmptyUpdate::RestoreForeign);
     let disabled = mode == EmptyUpdate::Disabled;
-    let reuse = matches!(mode, EmptyUpdate::Reuse | EmptyUpdate::ReuseAfterExit);
-    let foreign = matches!(mode, EmptyUpdate::Foreign | EmptyUpdate::ReuseAfterExit);
+    let restart_failure = mode == EmptyUpdate::RestartFailure;
+    let exit_during_probe = mode == EmptyUpdate::ExitDuringProbe || restart_failure;
+    let live_hook = mode == EmptyUpdate::LiveHook;
+    let reuse = matches!(
+        mode,
+        EmptyUpdate::Reuse
+            | EmptyUpdate::ReuseAfterExit
+            | EmptyUpdate::StoppedFirst
+            | EmptyUpdate::ExitDuringProbe
+    );
+    let foreign = matches!(
+        mode,
+        EmptyUpdate::Foreign | EmptyUpdate::ReuseAfterExit | EmptyUpdate::RestoreForeign
+    ) || mode == EmptyUpdate::ExitDuringProbe;
     let foreign_discovery = mode == EmptyUpdate::ForeignDiscovery;
-    let mut f = Fixture::new().await;
+    let mut f = Fixture::launch(0, true, !restart_failure).await;
     let config = fs::read(&f.paths.config).unwrap();
     ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
         .await
         .unwrap();
     assert!(f.monitor_exit().await.success());
-    if !foreign_discovery {
+    let two = mode == EmptyUpdate::TwoDiscoveries;
+    if !foreign_discovery && !two && !live_hook {
         private_json(
             Path::new(&f.registration.env["HERDR_CONFIG_PATH"]),
             &serde_json::json!({"sessions":[]}),
@@ -1304,13 +1997,62 @@ async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
         before.details.unwrap().runtime.unwrap().session.bus,
         owner_bus
     );
+    if mode == EmptyUpdate::ReplayOnly {
+        // After a failed activation check the updater has no launch plan,
+        // but replay can reach the empty child again. Both hooks use its bus.
+        let (mut live, _) = f.extra("live");
+        live.bus = owner_bus;
+        let mut expired = live.clone();
+        expired.desktop = "obsolete-desktop".into();
+        expired.endpoint = f._dir.path().join("expired.sock").display().to_string();
+        let pending = f.paths.runtime.join("pending");
+        queue_in_replay_order(&pending, &[&expired, &live]);
+        let replay = update::replay_pending(&f.paths).await;
+        let info = f.verify_owner(1, true, &config).await;
+        assert_eq!(info.session.desktop, live.desktop);
+        assert_eq!(info.registrations, [live]);
+        assert!(replay.is_err());
+        let files = fs::read_dir(pending)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Registration>(&fs::read(files[0].path()).unwrap()).unwrap(),
+            expired
+        );
+        return;
+    }
     let (mut queued, calls) = if disabled {
         f.independent()
     } else {
         f.extra("first")
     };
+    if mode == EmptyUpdate::RestoreForeign {
+        queued.bus.clone_from(&f.registration.bus);
+        assert!(owner_bus.is_none() && queued.bus.is_some());
+    }
     if !foreign {
         queued.bus = owner_bus.clone();
+    }
+    // Delay the first plugin.list; after the reply the monitor uses the
+    // same endpoint for normal observation.
+    let listener = exit_during_probe.then(|| {
+        queued.endpoint = f._dir.path().join("admission.sock").display().to_string();
+        peer::listen(&queued.endpoint)
+    });
+    if live_hook {
+        f.registration.bus = owner_bus.clone();
+        queued.desktop = "live-desktop".into();
+    } else if two {
+        f.registration.bus = owner_bus.clone();
+        private_json(
+            Path::new(&f.registration.env["HERDR_CONFIG_PATH"]),
+            &serde_json::json!({"sessions":[
+                {"name":"default","running":true,"socket_path":f.registration.endpoint},
+                {"name":"first","running":true,"socket_path":queued.endpoint}
+            ]}),
+        );
     }
     if reuse {
         f.candidate = f.old.clone();
@@ -1322,7 +2064,82 @@ async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
             .unwrap();
         assert!(f.wait_for_exit(1).await.success());
     }
-    assert!(update::queue_if_pending(&f.paths, &queued).await.unwrap());
+    let stopped = mode == EmptyUpdate::StoppedFirst;
+    if stopped {
+        let mut expired = queued.clone();
+        expired.desktop = "obsolete-desktop".into();
+        expired.endpoint = f._dir.path().join("expired.sock").display().to_string();
+        queue_in_replay_order(&f.paths.runtime.join("pending"), &[&expired, &queued]);
+    } else if live_hook || restart_failure {
+        if restart_failure {
+            assert!(update::queue_if_pending(&f.paths, &queued).await.unwrap());
+        }
+        // Hold the updater behind the hook writer so the new owner can
+        // accept a change before the updater reads the disk queue.
+        let writer = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(f.paths.runtime.join("queue.lock"))
+            .unwrap();
+        wait_for_writer(&writer).await;
+        f.publish("new-commit");
+        f.wait_for_drain().await;
+        let replacement = status(&mut f._dir, &f.paths.endpoint, |_| true).await;
+        assert_ne!(
+            replacement.status["monitor"]["instance_id"],
+            before.status["monitor"]["instance_id"]
+        );
+        if restart_failure {
+            // Interpose on the refresh after queue.lock. Change Pause after
+            // the worker took its snapshot, before the detailed replay query.
+            let socket = &f.paths.endpoint;
+            let backend = f._dir.path().join("replacement.sock");
+            fs::rename(socket, &backend).unwrap();
+            let relay = peer::listen(socket);
+            drop(writer);
+            let mut client = tokio::time::timeout(Duration::from_secs(5), relay.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let request: ipc::Request = peer::read(&mut client).await.unwrap();
+            assert!(matches!(
+                request.operation,
+                Operation::GetStatus { details: true }
+            ));
+            drop(relay);
+            fs::rename(backend, socket).unwrap();
+            let mut observed = ipc::query(socket, request.operation).await.unwrap();
+            assert_eq!(observed.status["control"]["paused"], false);
+            fs::write(&f.paths.config, b"invalid = [").unwrap();
+            let pause = ipc::query(&f.paths.endpoint, Operation::SetPaused { paused: true })
+                .await
+                .unwrap();
+            assert!(pause.error.is_some());
+            assert_eq!(pause.status["control"]["paused"], true);
+            assert_eq!(pause.status["control"]["pause_persisted"], false);
+            fs::write(&f.paths.config, &config).unwrap();
+            observed.request_id = request.request_id;
+            let mut frame = serde_json::to_vec(&observed).unwrap();
+            frame.push(b'\n');
+            client.write_all(&frame).await.unwrap();
+        } else {
+            let reply = ipc::query(
+                &f.paths.endpoint,
+                Operation::RegisterAndRefresh {
+                    registration: queued.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(reply.error.is_none() && reply.registration_added);
+            drop(writer);
+        }
+    } else if !two {
+        assert!(update::queue_if_pending(&f.paths, &queued).await.unwrap());
+    }
     if foreign_discovery {
         // A rejected installer and an overflowing disk queue are independent
         // failures. The accepted session must still receive the bounded batch.
@@ -1334,12 +2151,86 @@ async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
             );
         }
     }
-    if !reuse {
-        f.publish_with_state("new-commit", !disabled);
-    } else {
-        f.publish_registry("new-commit");
+    if live_hook {
+        f.finished(false).await;
+        let reason = fs::read_to_string(directory.join("error.json")).unwrap();
+        assert!(reason.contains("activation was rejected"), "{reason}");
+        let after = f.observed(1).await;
+        let issue = &after.status["inhibition"]["last_error"];
+        assert!(issue.is_null() || issue["code"].is_string(), "{after:?}");
+        assert_ne!(issue["code"], "desktop_context_conflict", "{issue}");
+        // The same desktop mismatch from a current hook is still evidence of
+        // a live conflict. Only an installer's delayed admission is conditional.
+        let direct = ipc::query(
+            &f.paths.endpoint,
+            Operation::RegisterAndRefresh {
+                registration: f.registration.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(direct.error.is_some());
+        assert_eq!(
+            direct.status["inhibition"]["last_error"]["code"], "desktop_context_conflict",
+            "{direct:?}"
+        );
+        let info = f.verify_owner(1, false, &config).await;
+        assert_eq!(info.registrations, [queued]);
+        assert_eq!(info.session.desktop, "live-desktop");
+        return;
     }
-    let error = fail || foreign || foreign_discovery;
+    if !restart_failure {
+        if reuse {
+            f.publish_registry("new-commit");
+        } else {
+            f.publish_with_state("new-commit", !disabled);
+        }
+    }
+    if let Some(listener) = listener {
+        // Stop the inherited owner after the worker found it running but
+        // before the request can be delivered to that instance.
+        let mut client = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let request: serde_json::Value = peer::read(&mut client).await.unwrap();
+        assert_eq!(request["method"], "plugin.list");
+        ipc::query(&f.paths.endpoint, Operation::PrepareUpgrade)
+            .await
+            .unwrap();
+        if restart_failure {
+            // Child 1 was the retired owner. The upgrade worker spawned
+            // the replacement, so synchronize on its actual singleton.
+            wait_for_ownership(&f.paths).await;
+            fs::set_permissions(&f.candidate.path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::remove_file(&queued.endpoint).unwrap();
+        } else {
+            assert!(f.wait_for_exit(1).await.success());
+        }
+        let reply = serde_json::json!({"id":request["id"],"result":{"type":"plugin_list","plugins":[{
+            "plugin_id":"herdr-idle-inhibitor","enabled":true,"plugin_root":queued.plugin_root
+        }]}});
+        client
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        if restart_failure {
+            drop(listener);
+            let plugin = serde_json::json!({
+                "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":queued.plugin_root
+            });
+            f.servers.push(spawn_peer(
+                &queued.endpoint,
+                move || plugin.clone(),
+                calls.clone(),
+            ));
+            private_json(
+                Path::new(&queued.env["HERDR_CONFIG_PATH"]),
+                &serde_json::json!({"sessions":[{"name":"first","running":true,"socket_path":queued.endpoint}]}),
+            );
+        }
+    }
+    let error = fail || foreign || foreign_discovery || stopped || restart_failure;
     f.finished(!error).await;
     assert_eq!(directory.join("error.json").exists(), error);
     if foreign_discovery {
@@ -1358,7 +2249,7 @@ async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
         "lost empty owner"
     );
     if foreign {
-        let info = f.verify_owner(0, reuse, &config).await;
+        let info = f.verify_owner(0, reuse || fail, &config).await;
         assert_eq!(info.session.bus, owner_bus);
         assert_eq!(info.session.desktop, "owner-desktop");
         assert!(info.registrations.is_empty());
@@ -1371,21 +2262,41 @@ async fn queued_session_for_empty_owner(mode: EmptyUpdate) {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         return;
     }
+    let count = if two { 2 } else { 1 };
     assert_eq!(
         before.status["monitor"]["instance_id"]
-            == f.observed(1).await.status["monitor"]["instance_id"],
-        mode == EmptyUpdate::Reuse
+            == f.observed(count).await.status["monitor"]["instance_id"],
+        matches!(mode, EmptyUpdate::Reuse | EmptyUpdate::StoppedFirst)
     );
-    let info = f.verify_owner(1, reuse || fail || disabled, &config).await;
+    let info = f
+        .verify_owner(count, reuse || fail || disabled || restart_failure, &config)
+        .await;
     assert_eq!(info.session.bus, owner_bus);
-    assert_eq!(info.registrations, [queued]);
-    assert_eq!(info.rejected_updates.contains(&f.candidate.digest), fail);
-    assert_eq!(
-        fs::read_dir(f.paths.runtime.join("pending"))
-            .unwrap()
-            .count(),
-        0
-    );
+    if restart_failure {
+        assert!(info.rejected_updates.contains(&f.candidate.digest));
+        assert_eq!(info.effective_pause, Some(true));
+    }
+    if two {
+        assert_eq!(info.session.desktop, f.registration.desktop);
+        assert!(
+            info.registrations
+                .iter()
+                .any(|r| r.endpoint == f.registration.endpoint)
+        );
+        assert!(
+            info.registrations
+                .iter()
+                .any(|r| r.endpoint == queued.endpoint)
+        );
+    } else {
+        assert_eq!(info.registrations, [queued]);
+    }
+    let pending = f.paths.runtime.join("pending");
+    if two {
+        assert!(!pending.exists()); // Both requests came from discovery, not disk.
+    } else {
+        assert_eq!(fs::read_dir(pending).unwrap().count(), usize::from(stopped));
+    }
     if mode == EmptyUpdate::Reuse {
         assert!(!directory.join("resume.json").exists());
     }
@@ -1804,8 +2715,12 @@ async fn reject_handoff(f: &mut Fixture, mut reply: ipc::Reply, oversized: bool)
 
 // Assign contents in the fixture directory's iteration order. UUID names
 // don't encode the payload, unlike the current content-keyed records.
-fn queue_in_replay_order(pending: &Path, records: &[&Registration]) -> Vec<PathBuf> {
-    fs::create_dir(pending).unwrap();
+pub(super) fn queue_in_replay_order(pending: &Path, records: &[&Registration]) -> Vec<PathBuf> {
+    // A temporary IPC hook may publish an additional keyed record here.
+    // Use the same private directory permissions as the real queue writer.
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .create(pending)
+        .unwrap();
     for _ in records {
         private_json(
             &pending.join(format!("{}.json", uuid::Uuid::new_v4())),

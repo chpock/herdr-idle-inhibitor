@@ -29,6 +29,10 @@ pub enum Operation {
     RegisterAndRefresh {
         registration: Registration,
     },
+    /// Delayed installer delivery is not evidence of a second live session.
+    ReplayRegistration {
+        registration: Registration,
+    },
     SetPaused {
         paused: bool,
     },
@@ -64,6 +68,12 @@ pub enum Operation {
         instance_id: String,
         #[serde(deserialize_with = "Option::deserialize")]
         publication_id: Option<String>,
+    },
+    /// Release a newly launched desktop after its first live request failed.
+    RetireIfEmpty {
+        instance_id: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        unsaved_pause: Option<bool>,
     },
     PrepareUpgrade,
 }

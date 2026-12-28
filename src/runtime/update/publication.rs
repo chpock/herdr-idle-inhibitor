@@ -60,6 +60,44 @@ async fn registry(plan: &Plan) -> anyhow::Result<Option<Plugin>> {
     }
 }
 
+pub(super) fn require_revision(
+    plugin: Option<&Plugin>,
+    revision: Option<&str>,
+) -> anyhow::Result<()> {
+    // A failed git lookup is not evidence that a managed install is a link.
+    if plugin
+        .and_then(|p| p.source.as_ref())
+        .is_some_and(|s| s.resolved_commit.is_some())
+    {
+        anyhow::ensure!(
+            revision.is_some_and(|rev| !rev.is_empty()),
+            "cannot determine the Git revision of the prepared checkout"
+        );
+    }
+    Ok(())
+}
+
+/// Take the destination and stamp together, under update.lock and before
+/// ready.json lets Herdr publish. A preceding installer can change either
+/// while this one's executable is being staged or waiting for the lock.
+pub(super) async fn capture_destination(plan: &mut Plan) -> anyhow::Result<()> {
+    let installed = registry(plan).await?;
+    require_revision(
+        installed.as_ref(),
+        plan.publication.expected_commit.as_deref(),
+    )?;
+    plan.discover_root = installed.is_none();
+    if let Some(plugin) = installed {
+        plan.base.plugin_root = plugin.plugin_root.into();
+        plan.publication
+            .plugin_root
+            .clone_from(&plan.base.plugin_root);
+        plan.publication.executable = super::super::cache::installed(&plan.base.plugin_root);
+        plan.previous_source = plugin.source;
+    }
+    Ok(())
+}
+
 pub(super) async fn wait(
     plan: &mut Plan,
     owner: Option<&Owner>,
@@ -100,9 +138,21 @@ pub(super) async fn wait(
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if target.file_matches(&mut last_mismatch, stamp, crate::clock::now_ms(), remaining)? {
                         check_deadline()?;
+                        // Reading the installed image can outlive an enable
+                        // decision or a move. Bind the verdict to a fresh row
+                        // for the checkout whose bytes we just verified.
+                        let Some(current) = registry(plan).await? else { continue };
+                        check_deadline()?;
+                        if Path::new(&current.plugin_root) != target.plugin_root
+                            || plan.publication.registered_target(
+                                &current, plan.source_root.as_deref(), plan.discover_root,
+                                plan.previous_source.as_ref(),
+                            ).is_none() {
+                            continue;
+                        }
                         plan.base.plugin_root = target.plugin_root.clone();
                         plan.publication = target;
-                        return Ok(plugin.enabled);
+                        return Ok(current.enabled);
                     }
                 }
                 check_deadline()?;
