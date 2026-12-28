@@ -1808,6 +1808,9 @@ impl Controller {
         // must not outlive release and extend a different post-wake request.
         self.policy = Policy::default();
         self.revalidation_until = now + 5000;
+        // Fresh work may arrive before a failed release is retried. It
+        // needs a new request, not a health check on the pre-sleep one.
+        self.native_obsolete |= self.native.owned;
         self.change_native_intent(now);
         for job in std::mem::take(&mut self.snapshot_jobs).values() {
             job.abort();

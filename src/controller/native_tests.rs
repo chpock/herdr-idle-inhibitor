@@ -113,8 +113,8 @@ fn prepare_eligible_work(c: &mut Controller, dir: &std::path::Path, now: u64) {
     c.register(registration, now).unwrap();
     c.result(
         ResultEvent::Root {
+            generation: c.roots[&key].generation,
             key,
-            generation: 0,
             discovery: Ok(vec![]),
             source_change: None,
             eligibility: Ok(true),
@@ -675,6 +675,52 @@ async fn retained_after_failed_check_gets_a_new_retry_schedule_on_pause() {
     assert_eq!(c.counters.backend_losses, 0);
     assert_eq!(c.counters.native_failures, 2);
     backend.0.lock().unwrap().release_fails = false;
+    stop_worker(&commands).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn post_wake_work_cannot_reuse_a_request_whose_release_failed() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    prepare_eligible_work(&mut c, dir.path(), 0);
+    let backend = ScriptBackend::default();
+    backend
+        .0
+        .lock()
+        .unwrap()
+        .states
+        .extend([Some("accepted"); 4]);
+    let (tx, mut results) = mpsc::channel(4);
+    let commands = native_worker(tx, Box::new(backend.clone()));
+    c.evaluate(0, &commands);
+    c.result(next_result(&mut results).await, 0);
+    assert!(c.native.owned);
+
+    backend.0.lock().unwrap().release_fails = true;
+    let wake = CHECK_FRESH_MS + 1;
+    assert!(c.observe_gap(wake));
+    c.evaluate(wake, &commands);
+    c.result(next_result(&mut results).await, wake);
+    assert!(c.native.owned);
+    assert_eq!(backend.0.lock().unwrap().releases, 1);
+    assert_eq!(c.native_due, wake + 1000);
+
+    // Herdr replies during the retry delay. The same backend is wanted,
+    // but a successful state check would only confirm the pre-sleep request.
+    backend.0.lock().unwrap().release_fails = false;
+    let fresh = wake + 100;
+    prepare_eligible_work(&mut c, dir.path(), fresh);
+    c.evaluate(fresh, &commands);
+    assert!(c.decision.desired);
+    assert_eq!(c.native_due, fresh);
+    c.result(next_result(&mut results).await, fresh);
+    assert_eq!(backend.0.lock().unwrap().releases, 2);
+    assert!(!c.native.owned);
+    c.evaluate(c.native_due, &commands);
+    c.result(next_result(&mut results).await, c.native_due);
+    assert_eq!(c.counters.native_acquires, 2);
+    assert!(c.native.owned);
     stop_worker(&commands).await;
 }
 
