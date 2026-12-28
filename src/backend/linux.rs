@@ -1,4 +1,5 @@
 use super::{APP_ID, KdeRow, Kind, PowerEvent, REASON};
+use crate::diagnostics::Logger;
 use std::{os::fd::AsRawFd, time::Duration};
 use tokio::sync::mpsc::Sender;
 use zbus::zvariant::OwnedFd;
@@ -196,8 +197,8 @@ const LOGIN1_SERVICE: &str = "org.freedesktop.login1";
 const LOGIN1_PATH: &str = "/org/freedesktop/login1";
 const LOGIN1_MANAGER: &str = "org.freedesktop.login1.Manager";
 
-pub fn watch_power(tx: Sender<PowerEvent>) {
-    tokio::spawn(watch_power_on(tx, None));
+pub fn watch_power(tx: Sender<PowerEvent>, logger: Option<Logger>) {
+    tokio::spawn(watch_power_on(tx, None, logger));
 }
 
 struct PowerSubscription {
@@ -347,8 +348,19 @@ async fn send_power_event(
     tx.send(event).await.is_ok()
 }
 
-async fn watch_power_on(tx: Sender<PowerEvent>, address: Option<String>) {
-    use std::io::Write;
+async fn watch_power_on(
+    tx: Sender<PowerEvent>,
+    address: Option<String>,
+    mut logger: Option<Logger>,
+) {
+    let mut report = |message: &str| {
+        if let Some(log) = &mut logger {
+            log.transition(message);
+        } else {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{message}");
+        }
+    };
     const INITIAL: Duration = Duration::from_millis(100);
     let mut delay = INITIAL;
     let mut previous = None;
@@ -359,7 +371,7 @@ async fn watch_power_on(tx: Sender<PowerEvent>, address: Option<String>) {
         };
         if let Ok(Ok((mut subscription, initial))) = setup {
             if delay != INITIAL {
-                let _ = writeln!(std::io::stderr(), "Linux power-event subscription restored");
+                report("Linux power-event subscription restored");
             }
             delay = INITIAL;
             previous = None;
@@ -382,10 +394,7 @@ async fn watch_power_on(tx: Sender<PowerEvent>, address: Option<String>) {
             }
         }
         if delay == INITIAL {
-            let _ = writeln!(
-                std::io::stderr(),
-                "Linux power-event source unavailable; retrying"
-            );
+            report("Linux power-event source unavailable; retrying");
         }
         tokio::select! {
             _ = tx.closed() => return,
@@ -552,10 +561,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn power_watch_reports_loss_and_recovery_to_the_current_log_after_rotation() {
+        let dir = crate::fixtures::tempdir();
+        let state = dir.path().join("state");
+        let path = state.join("monitor.log");
+        let mut logger = Logger::new(&state).unwrap();
+        let bus = Bus::start();
+        let service = bus.connect().await;
+        install_logind(
+            &service,
+            PowerManager {
+                sleeping: Arc::new(AtomicBool::new(true)),
+                read_started: None,
+                allow_read: None,
+            },
+        )
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(watch_power_on(
+            tx,
+            Some(bus.address.clone()),
+            Some(logger.clone()),
+        ));
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            PowerEvent::Suspend
+        ));
+
+        // The first rotation leaves the original file reachable as .1.
+        // Only the second rotation removes its last directory entry.
+        for marker in ["request_withdrawn", "request_desired"] {
+            std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_len(1024 * 1024)
+                .unwrap();
+            logger.transition(marker);
+            assert!(std::fs::read_to_string(&path).unwrap().contains(marker));
+        }
+        service.release_name(LOGIN1_SERVICE).await.unwrap();
+        let lost = "Linux power-event source unavailable; retrying";
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !std::fs::read_to_string(&path).unwrap().contains(lost) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("outage missing from the active monitor log");
+        service.request_name(LOGIN1_SERVICE).await.unwrap();
+        assert!(matches!(
+            receive_power_event(&mut rx).await,
+            PowerEvent::Suspend
+        ));
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let log = std::fs::read_to_string(path).unwrap();
+        let restored = "Linux power-event subscription restored";
+        assert_eq!(log.matches(lost).count(), 1);
+        assert_eq!(log.matches(restored).count(), 1);
+        assert!(log.find(lost).unwrap() < log.find(restored).unwrap());
+    }
+
+    #[tokio::test]
     async fn power_watch_recovers_setup_and_reconciles_login1_owner_changes() {
         let bus = Bus::start();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone())));
+        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone()), None));
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         assert!(
             !task.is_finished(),
@@ -637,7 +712,7 @@ mod tests {
         )
         .await;
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let watcher = watch_power_on(tx, Some(bus.address.clone()));
+        let watcher = watch_power_on(tx, Some(bus.address.clone()), None);
         tokio::pin!(watcher);
         let next = async |watcher: &mut std::pin::Pin<&mut _>, rx: &mut _| {
             tokio::select! {
@@ -704,7 +779,7 @@ mod tests {
         .await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone())));
+        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone()), None));
         tokio::time::timeout(std::time::Duration::from_secs(2), read_started.notified())
             .await
             .expect("watcher should read the state after subscribing");
@@ -742,7 +817,7 @@ mod tests {
         .await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone())));
+        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone()), None));
         tokio::time::timeout(std::time::Duration::from_secs(2), read_started.notified())
             .await
             .expect("watcher should read the state after subscribing");
@@ -800,7 +875,7 @@ mod tests {
         .await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone())));
+        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone()), None));
         tokio::time::timeout(std::time::Duration::from_secs(2), read_started.notified())
             .await
             .expect("watcher should read the state after subscribing");

@@ -147,9 +147,15 @@ pub enum PowerEvent {
     Resume,
 }
 pub fn power_events() -> anyhow::Result<tokio::sync::mpsc::Receiver<PowerEvent>> {
+    power_events_with_log(None)
+}
+
+pub(crate) fn power_events_with_log(
+    _logger: Option<&crate::diagnostics::Logger>,
+) -> anyhow::Result<tokio::sync::mpsc::Receiver<PowerEvent>> {
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     #[cfg(target_os = "linux")]
-    linux::watch_power(tx);
+    linux::watch_power(tx, _logger.cloned());
     #[cfg(windows)]
     windows::watch_power(tx)?;
     #[cfg(target_os = "macos")]

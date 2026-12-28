@@ -1975,7 +1975,7 @@ impl Controller {
     async fn run(mut self, owner: &Owner, backend: Box<dyn PowerBackend>) -> anyhow::Result<()> {
         let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
         let (result_tx, mut results) = mpsc::channel(64);
-        let mut power = backend::power_events()?;
+        let mut power = backend::power_events_with_log(Some(&self.logger))?;
         let native = native_worker(result_tx.clone(), backend);
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -28,24 +28,30 @@ pub fn open_log(root: &Path) -> std::io::Result<File> {
     }
     o.open(path)
 }
+// The controller and Linux sleep watcher must follow the same file across
+// rotations. A duplicated descriptor would keep writing to the old inode.
+#[derive(Clone)]
 pub struct Logger {
     root: std::path::PathBuf,
-    file: File,
+    file: std::sync::Arc<std::sync::Mutex<File>>,
 }
 impl Logger {
     pub fn new(root: &Path) -> std::io::Result<Self> {
         Ok(Self {
             root: root.into(),
-            file: open_log(root)?,
+            file: std::sync::Arc::new(std::sync::Mutex::new(open_log(root)?)),
         })
     }
     pub fn transition(&mut self, code: &str) {
-        if self.file.metadata().is_ok_and(|m| m.len() >= 1024 * 1024)
+        let Ok(mut file) = self.file.lock() else {
+            return;
+        };
+        if file.metadata().is_ok_and(|m| m.len() >= 1024 * 1024)
             && let Ok(f) = open_log(&self.root)
         {
-            self.file = f;
+            *file = f;
         }
-        let _ = writeln!(self.file, "{} {}", crate::clock::unix_ms(), code);
+        let _ = writeln!(file, "{} {}", crate::clock::unix_ms(), code);
     }
 }
 pub fn sanitize(text: &str) -> String {
