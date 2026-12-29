@@ -103,6 +103,23 @@ Windows runs the installed `.exe` and uses a process handle to observe exit or f
 CI includes the suite in `cargo test --locked` on every native runner.
 Cross-target type checks do not run these processes. Neither the simulated replies nor the native power probes verify an update with Herdr installed or a physical sleep and wake cycle.
 
+### Compatibility with released Herdr
+
+The [Herdr compatibility workflow](../.github/workflows/herdr-compatibility.yml) runs daily at 03:17 UTC on Linux x86_64, even when neither project has changed.
+To check all four native targets, open **Actions → Herdr compatibility → Run workflow** and select the branch to test.
+The scheduled run uses the default branch. Neither trigger changes the ordinary push and pull request checks.
+
+Each run selects the latest stable `herdrdev/herdr` release once.
+On each machine, [the test](../scripts/check_herdr.py) verifies the download, then uses `herdr plugin install` to build and install the exact workflow commit in an isolated configuration.
+It starts a headless Herdr server without calling the plugin's Start action, then adds a named session.
+`herdr pane report-agent` supplies controlled states in real panes. No AI service or agent account is needed.
+
+For each report the test checks Herdr's command log for a new successful handler invocation in the correct session.
+It compares Herdr's agent list with the monitor's fresh observations and checks the decision to prevent idle sleep as the working count changes from zero to one, two, one and zero.
+It then disables the plugin and waits for the monitor to become unavailable.
+After re-enabling, the next agent event must reach a new monitor that sees both sessions, without a manual Start.
+This checks the Herdr integration, not automatic detection of a particular AI tool or whether a physical machine stays awake.
+
 ### Software SHA in process tests
 
 `Cargo.toml` optimizes **only `sha2` in the test profile** (`opt-level = 3`). This is intentional: update process tests execute Cargo's test-built application and hash real executables while detecting, verifying and starting a replacement. Removing debug symbols reduces file size but does not optimize SHA-256. Automatic detection can already consume part of the unchanged ten-second test deadline because its scan interval is five seconds; repeated unoptimized hashes add CPU work unrelated to the behavior under test.

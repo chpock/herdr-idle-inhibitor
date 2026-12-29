@@ -73,12 +73,12 @@ jobs:
           else
             cmd.exe /c ver > dist/os-sdk.txt
           fi
-      - name: Validate workflow
+      - name: Validate workflows
         if: runner.os == 'Linux'
         shell: bash
         run: |
           GOBIN="$RUNNER_TEMP/actionlint" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-          "$RUNNER_TEMP/actionlint/actionlint" .github/workflows/ci.yml
+          "$RUNNER_TEMP/actionlint/actionlint"
       - name: Formatting
         run: cargo fmt --check
       - name: Lints
