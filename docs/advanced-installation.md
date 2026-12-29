@@ -21,7 +21,9 @@ Bundles may be available in the artifacts of successful repository [Actions runs
 | macOS Intel | `x86_64-apple-darwin` | `.tar.gz` |
 | Windows x86_64 MSVC | `x86_64-pc-windows-msvc` | `.zip` |
 
-Linux CI binaries use **glibc 2.39**; older libc compatibility is not promised. The two macOS archives are separate native builds, not a universal binary. There are no Linux or Windows arm64 bundles.
+For the Linux bundle, use **glibc 2.39** or newer.
+The two macOS archives are separate native builds, not a universal binary.
+There are no Linux or Windows arm64 bundles.
 
 ### Verify, extract and link
 

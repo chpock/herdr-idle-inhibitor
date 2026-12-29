@@ -31,9 +31,16 @@ Run as the current user on the native host, with one active OS desktop session a
 Linux checks the selected desktop program's version and rejects unqualified profiles; manually selecting it does not bypass the guard. GNOME behavior is version-sensitive: the GNOME 51 suspend-only path uses weak logind forwarding and skips inhibitors for explicit sleep, unlike some older implementations. Distribution patches and settings still matter.
 
 Linux support starts at kernel **5.4**.
-Linux binaries are built on Ubuntu 24.04 with **glibc 2.39**; older libc compatibility is not promised. There are no Linux/Windows arm64 artifacts. Both macOS architectures are native binaries, not a universal archive.
+The Linux bundle targets **glibc 2.39** or newer.
+CI checks the symbol versions referenced by the executable, since the build machine uses a newer glibc.
+There are no Linux/Windows arm64 artifacts. Both macOS architectures are native binaries, not a universal archive.
 
-Local workstation checks were performed on Linux. [Hosted checks](https://github.com/chpock/herdr-idle-inhibitor/actions/runs/51979201828) passed on Ubuntu 24.04, macOS **15.8.3** for both architectures, and Windows Server 2022. macOS 13 and Windows 10 are runtime targets, not those hosted execution environments. **Physical idle-sleep, display/lock, lid and hardware resume behavior, installed-Herdr lifecycle and clean-machine security prompts have not been certified.** GNOME/KDE checks use isolated D-Bus interfaces rather than physical desktops. Please report platform failures as [issues](https://github.com/chpock/herdr-idle-inhibitor/issues).
+Local workstation checks were performed on Linux.
+[Hosted checks](https://github.com/chpock/herdr-idle-inhibitor/actions/workflows/ci.yml) use Ubuntu 26.04, Windows Server 2025, macOS 26 on Intel and macOS 27 on Apple Silicon.
+macOS 13 and Windows 10 are runtime targets, not those hosted execution environments.
+**Physical idle-sleep, display/lock, lid and hardware resume behavior, installed-Herdr lifecycle and clean-machine security prompts have not been certified.**
+GNOME/KDE checks use isolated D-Bus interfaces rather than physical desktops.
+Please report platform failures as [issues](https://github.com/chpock/herdr-idle-inhibitor/issues).
 
 Separate native probes exercise a power request and notification registration on Windows and a power assertion on macOS. They do not simulate sleep or verify delivery of wake events.
 

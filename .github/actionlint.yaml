@@ -1,0 +1,6 @@
+# actionlint 1.7.12 predates these GitHub-hosted images. Its extra label
+# list affects linting only; both jobs still run on GitHub's standard runners.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - xcode-27

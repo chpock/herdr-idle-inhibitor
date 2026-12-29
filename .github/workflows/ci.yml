@@ -15,16 +15,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
             binary: target/release/herdr-idle-inhibitor
-          - runner: macos-15
+          # GitHub offers macOS 27 only on Apple Silicon, under the Xcode label.
+          - runner: xcode-27
+            xcode: "27.2"
+            sdk: "27.2"
             target: aarch64-apple-darwin
             binary: target/release/herdr-idle-inhibitor
-          - runner: macos-15-intel
+          - runner: macos-26-intel
+            xcode: "26.6"
+            sdk: "26.5"
             target: x86_64-apple-darwin
             binary: target/release/herdr-idle-inhibitor
-          - runner: windows-2022
+          - runner: windows-2025
             target: x86_64-pc-windows-msvc
             binary: target/release/herdr-idle-inhibitor.exe
     runs-on: ${{ matrix.runner }}
@@ -34,18 +39,18 @@ jobs:
       RUST_BACKTRACE: "1"
       HERDR_TEST_ARTIFACTS: ${{ github.workspace }}/dist/test-failures
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.101.0"
           components: rustfmt, clippy
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - name: Fix macOS SDK selection
+      - name: Select Xcode for the native macOS image
         if: runner.os == 'macOS'
         run: |
-          echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
+          echo "DEVELOPER_DIR=/Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer" >> "$GITHUB_ENV"
       - name: Record native baseline and reject accidental cross execution
         shell: bash
         env:
@@ -59,8 +64,9 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             sw_vers > dist/os-sdk.txt
             xcodebuild -version >> dist/os-sdk.txt
-            xcrun --sdk macosx --show-sdk-version >> dist/os-sdk.txt
-            test "$(xcrun --sdk macosx --show-sdk-version)" = "15.5"
+            sdk=$(xcrun --sdk macosx --show-sdk-version)
+            echo "$sdk" >> dist/os-sdk.txt
+            test "$sdk" = "${{ matrix.sdk }}"
           elif [ "$RUNNER_OS" = "Linux" ]; then
             uname -a > dist/os-sdk.txt
             ldd --version >> dist/os-sdk.txt
@@ -92,11 +98,25 @@ jobs:
         run: python -m unittest discover -s scripts -p "test_*.py" -v
       - name: Release build
         run: cargo build --release --locked --target-dir target
+      - name: Check Linux bundle against the glibc 2.39 baseline
+        if: runner.os == 'Linux'
+        shell: python
+        run: |
+          import re
+          import subprocess
+
+          # The build host can have a newer glibc than the binary needs.
+          elf = subprocess.check_output(["readelf", "--version-info", "--wide", "${{ matrix.binary }}"], text=True)
+          versions = re.findall(r"\bGLIBC_(\d+(?:\.\d+)+)\b", elf)
+          newest = max(tuple(map(int, v.split("."))) for v in versions)
+          print("Highest glibc symbol version:", ".".join(map(str, newest)))
+          if newest > (2, 39):
+              raise SystemExit("Linux binary references glibc symbols newer than 2.39")
       - name: Build-free bundle with checksums and matching vendored source
         run: python scripts/package.py --target ${{ matrix.target }} --binary ${{ matrix.binary }} --output dist
       - name: Verify unpacked executable and vendored source offline
         run: python scripts/verify_bundle.py --target ${{ matrix.target }} --output dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: herdr-idle-inhibitor-${{ matrix.target }}
           path: dist/
@@ -104,7 +124,7 @@ jobs:
           retention-days: 14
       - name: Upload test failure diagnostics
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-failures-${{ matrix.target }}
           path: ${{ env.HERDR_TEST_ARTIFACTS }}
