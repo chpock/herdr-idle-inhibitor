@@ -44,15 +44,20 @@ mod tests {
             }
         }
     }
-    async fn ready(path: &Path) {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !path.exists() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "native fixture startup deadline expired"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
+    fn ready(mut stdout: std::process::ChildStdout) {
+        use std::io::Read;
+        // Bound the pipe read, not the time the executable holds its image.
+        // On failure the Children guard closes the pipe by reaping the child.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut signal = [0; 5];
+            let _ = tx.send(stdout.read_exact(&mut signal).map(|()| signal));
+        });
+        let signal = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("native fixture startup deadline expired")
+            .expect("fixture closed stdout before it was ready");
+        assert_eq!(&signal, b"ready");
     }
     #[tokio::test]
     async fn replacement_waits_for_cooperative_exit_without_closing_other_clients() {
@@ -78,18 +83,16 @@ mod tests {
             if index != 0 {
                 std::fs::copy(&image, &executable).unwrap();
             }
-            let marker = dir.path().join(format!("ready-{index}"));
             children.0.push(
                 Command::new(executable)
-                    .arg(&marker)
                     .current_dir(folder)
                     .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
                     .unwrap(),
             );
-            ready(&marker).await;
+            ready(children.0[index].stdout.take().unwrap());
         }
         let moved = dir.path().join("replacement");
         assert!(

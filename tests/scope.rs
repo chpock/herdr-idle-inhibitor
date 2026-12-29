@@ -11,8 +11,7 @@ use std::{
     fs,
     path::Path,
     process::{Child, Command, Output, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -149,17 +148,30 @@ impl Drop for Monitors {
     }
 }
 
-fn status(
+async fn status(
     binary: &str,
     home: &Path,
     config_home: &Path,
     state_home: &Path,
     plugin_config: Option<&Path>,
 ) -> (i32, Value) {
-    let output = command(binary, home, config_home, state_home, plugin_config)
-        .args(["status", "--json"])
-        .output()
-        .unwrap();
+    let mut command = tokio::process::Command::from(command(
+        binary,
+        home,
+        config_home,
+        state_home,
+        plugin_config,
+    ));
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        command
+            .args(["status", "--json"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("status command did not exit")
+    .unwrap();
     parse_status(output)
 }
 
@@ -175,7 +187,7 @@ fn parse_status(output: Output) -> (i32, Value) {
     (code, value)
 }
 
-fn wait_until_available(
+async fn wait_until_available(
     binary: &str,
     home: &Path,
     config_home: &Path,
@@ -183,22 +195,26 @@ fn wait_until_available(
     plugin_config: Option<&Path>,
     child: &mut Child,
 ) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let (code, value) = status(binary, home, config_home, state_home, plugin_config);
-        if code == 0 {
-            return value;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (code, value) = status(binary, home, config_home, state_home, plugin_config).await;
+            if code == 0 {
+                assert_eq!(value["monitor"]["pid"], child.id());
+                return value;
+            }
+            // Subscribe after the status process has exited. An early monitor
+            // exit wakes us, but readiness still requires a successful query.
+            let mut exits =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "monitor exited before its selected registry became available"
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(20), exits.recv()).await;
         }
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "monitor exited before its selected registry became available"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "monitor did not become available"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    })
+    .await
+    .expect("monitor did not become available")
 }
 
 fn write_config(directory: &Path, paused: bool) {
@@ -240,7 +256,8 @@ async fn explicit_plugin_config_controls_settings_and_status() {
         &state_home,
         Some(&registry),
         &mut monitors.0[owner],
-    );
+    )
+    .await;
 
     assert_eq!(
         value["control"]["paused"], true,
@@ -315,9 +332,10 @@ async fn status_selects_one_registry_and_shared_state_is_scoped_by_config_root()
         &state_home,
         Some(&custom_registry),
         &mut monitors.0[custom_owner],
-    );
+    )
+    .await;
 
-    let (default_exit, _) = status(binary, &home, &config_home, &state_home, None);
+    let (default_exit, _) = status(binary, &home, &config_home, &state_home, None).await;
     assert_eq!(
         default_exit, 3,
         "the default registry must not route to a monitor owned by a different explicit registry"
@@ -335,8 +353,10 @@ async fn status_selects_one_registry_and_shared_state_is_scoped_by_config_root()
         &state_home,
         None,
         &mut monitors.0[default_owner],
-    );
-    let (alias_exit, alias_status) = status(binary, &home, &config_home, &state_home, Some(&alias));
+    )
+    .await;
+    let (alias_exit, alias_status) =
+        status(binary, &home, &config_home, &state_home, Some(&alias)).await;
     assert_eq!(alias_exit, 0);
     assert_eq!(
         alias_status["monitor"]["pid"],

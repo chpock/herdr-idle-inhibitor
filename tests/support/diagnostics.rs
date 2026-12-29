@@ -1,4 +1,5 @@
 //! Test-only failure evidence. Healthy runs do no hashing/proc inspection or artifact copying.
+use herdr_idle_inhibitor::clock;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
@@ -7,7 +8,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Instant, SystemTime},
+    time::SystemTime,
 };
 
 struct Process {
@@ -16,7 +17,7 @@ struct Process {
     binary: PathBuf,
     child: Option<usize>,
     spawn_error: Option<String>,
-    started: Instant,
+    started_ms: u64,
 }
 #[derive(Default)]
 struct Context {
@@ -68,7 +69,8 @@ impl Diagnostics {
             binary,
             child: None,
             spawn_error: None,
-            started: Instant::now(),
+            // Use the monitor's uptime clock so the two ages can be compared.
+            started_ms: clock::now_ms(),
         };
         match command
             .stdin(Stdio::null())
@@ -134,9 +136,14 @@ impl Diagnostics {
         // Snapshot live owned children BEFORE any cleanup or potentially expensive digest.
         let mut processes = vec![];
         let mut binaries = BTreeSet::new();
+        let captured_ms = clock::now_ms();
         for process in &self.processes {
             binaries.insert(process.binary.clone());
-            let mut value = json!({"label":process.label, "command":process.command, "elapsed_ms":process.started.elapsed().as_millis(), "spawn_error":process.spawn_error});
+            let mut value = json!({
+                "label":process.label, "command":process.command,
+                "elapsed_ms":captured_ms.saturating_sub(process.started_ms),
+                "spawn_error":process.spawn_error
+            });
             if let Some(index) = process.child {
                 let child = &mut self.children[index];
                 let pid = child.id();

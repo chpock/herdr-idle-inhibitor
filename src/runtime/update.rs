@@ -327,8 +327,7 @@ pub async fn prepare_from(
     // a unique empty marker, not a file containing process or server data.
     crate::local::private_dir(&paths.runtime)?;
     let marker = paths.runtime.join(uuid::Uuid::new_v4().to_string());
-    let mut command =
-        super::bootstrap::detached(&image.path, &paths, &ipc::DesktopSession::current())?;
+    let mut command = super::process::detached(&image.path, &paths)?;
     command
         .arg("_upgrade_worker")
         .arg(source_root)
@@ -336,9 +335,6 @@ pub async fn prepare_from(
         .env("HERDR_BIN_PATH", base.herdr_bin);
     if let Some(commit) = commit {
         command.arg(commit);
-    }
-    if let Some(config) = std::env::var_os("HERDR_CONFIG_PATH") {
-        command.env("HERDR_CONFIG_PATH", config);
     }
     let mut child = command.spawn()?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);

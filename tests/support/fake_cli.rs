@@ -20,5 +20,9 @@ fn main() {
             std::fs::OpenOptions::new().append(true).open(reads).unwrap().write_all(b"+").unwrap();
         }
         print!("{reply}");
+    } else if args.len() == 2 && args[0] == "wait-for-lock" {
+        // The test can cancel this process if a detached worker never exits.
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&args[1]).unwrap();
+        file.lock().unwrap();
     } else {std::process::exit(2);}
 }

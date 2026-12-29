@@ -14,7 +14,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     process::Command,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 // The same test executable is the portable child: no shell or extra compiler is required.
@@ -35,11 +35,14 @@ fn diagnostic_child() {
         std::fs::File::open(std::env::var_os("DIAGNOSTIC_TEST_INPUT").unwrap()).unwrap();
     let mut bytes = [0; 17];
     input.read_exact(&mut bytes).unwrap();
-    std::fs::write(std::env::var_os("DIAGNOSTIC_TEST_READY").unwrap(), "ready").unwrap();
-    loop {
-        std::hint::black_box(&input);
-        std::thread::park_timeout(Duration::from_secs(1));
-    }
+    // The first connection signals that the file is open at byte 17. Keep
+    // it open until the parent collects diagnostics or closes its end.
+    use interprocess::local_socket::{Stream, traits::Stream as _};
+    let endpoint = std::env::var("DIAGNOSTIC_TEST_READY").unwrap();
+    let mut ready = Stream::connect(peer::name(&endpoint)).unwrap();
+    ready.write_all(b"R").unwrap();
+    let _ = ready.read(&mut [0]).unwrap();
+    drop(input);
 }
 fn child(mode: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -121,31 +124,29 @@ async fn stalled_ipc_captures_alive_process_fds_last_timeout_and_fixture_markers
     let dir = fixtures::tempdir();
     let mut diagnostics = Diagnostics::new(dir, Some(artifacts.path().to_owned()));
     let input = diagnostics.path().join("held.bin");
-    let ready = diagnostics.path().join("child-ready");
-    std::fs::write(&input, [42; 100]).unwrap();
-    let mut command = child("stall");
-    command
-        .env("DIAGNOSTIC_TEST_INPUT", &input)
-        .env("DIAGNOSTIC_TEST_READY", &ready);
-    diagnostics.spawn("monitor", &mut command).unwrap();
-    let pid = diagnostics.children_mut()[0].id();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !ready.is_file() {
-        assert!(
-            Instant::now() < deadline,
-            "diagnostic child did not become ready"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    #[cfg(unix)]
     let endpoint = diagnostics
         .path()
         .join("stalled.sock")
         .to_string_lossy()
         .into_owned();
-    #[cfg(windows)]
-    let endpoint = format!("diagnostic-stalled-{}", uuid::Uuid::new_v4());
     let listener = peer::listen(&endpoint);
+    std::fs::write(&input, [42; 100]).unwrap();
+    let mut command = child("stall");
+    command
+        .env("DIAGNOSTIC_TEST_INPUT", &input)
+        .env("DIAGNOSTIC_TEST_READY", &endpoint);
+    diagnostics.spawn("monitor", &mut command).unwrap();
+    let pid = diagnostics.children_mut()[0].id();
+    let _ready = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ready = listener.accept().await.unwrap();
+        assert_eq!(
+            tokio::io::AsyncReadExt::read_u8(&mut ready).await.unwrap(),
+            b'R'
+        );
+        ready
+    })
+    .await
+    .expect("diagnostic child did not become ready");
     let peer = tokio::spawn(async move {
         let mut stream = listener.accept().await.unwrap();
         let _: ipc::Request = peer::read(&mut stream).await.unwrap();
@@ -174,6 +175,7 @@ async fn stalled_ipc_captures_alive_process_fds_last_timeout_and_fixture_markers
     let (artifact, data) = report(artifacts.path());
     assert_eq!(data["processes"][0]["pid"], pid);
     assert_eq!(data["processes"][0]["state"], "running");
+    assert!(data["processes"][0]["elapsed_ms"].is_u64());
     assert_eq!(data["context"]["last_query"]["code"], "query_timeout");
     assert!(
         artifact

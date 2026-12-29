@@ -599,18 +599,8 @@ impl Controller {
         self.root.is_some() && (self.desktop != r.desktop || self.bus != r.bus)
     }
 
-    fn register(&mut self, mut r: Registration, now: u64) -> anyhow::Result<bool> {
-        r.validate()?;
-        r.endpoint = crate::herdr::discovery::normalize_endpoint(&r.endpoint)?;
-        // A hook can wait behind another startup while its address changes
-        // owners. Reject it before changing any live registration or session.
-        let socket_id = protocol::SocketId::read(&r.endpoint).ok();
-        if let Some(captured) = r.socket_id {
-            anyhow::ensure!(
-                socket_id == Some(captured),
-                "Herdr endpoint changed since invocation"
-            );
-        }
+    fn register(&mut self, r: Registration, now: u64) -> anyhow::Result<bool> {
+        let (mut r, socket_id) = r.checked_for_registration()?;
         if self.conflicts_with(&r) {
             self.conflict = true;
             anyhow::bail!("conflicting desktop session context");
@@ -899,12 +889,7 @@ impl Controller {
             let mut retry = r.retry.clone();
             let was_managed = r.managed;
             let job = tokio::spawn(async move {
-                let discovery = registration.running_endpoints().await.map(|paths| {
-                    paths
-                        .into_iter()
-                        .map(protocol::Peer::capture)
-                        .collect::<Vec<_>>()
-                });
+                let discovery = registration.running_peers().await;
                 // An unsuccessful enumeration does not revoke previously known peers.
                 let listed = discovery.as_deref().unwrap_or_default();
                 let addresses = listed.iter().map(|p| p.address.clone()).collect::<Vec<_>>();
@@ -1105,11 +1090,11 @@ impl Controller {
                         for peer in endpoints {
                             // A hook may have registered a replacement while
                             // plugin.list was in flight. Don't undo its bind.
-                            if self.servers.get(&peer.address).is_some_and(|s| {
-                                s.socket_id != peer.identity
-                                    && s.socket_id.is_some()
-                                    && s.socket_id == protocol::SocketId::read(&peer.address).ok()
-                            }) {
+                            if self
+                                .servers
+                                .get(&peer.address)
+                                .is_some_and(|s| peer.superseded_by(s.socket_id))
+                            {
                                 continue;
                             }
                             bind_server(

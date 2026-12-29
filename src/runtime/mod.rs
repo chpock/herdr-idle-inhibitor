@@ -3,6 +3,7 @@ pub mod cache;
 pub mod config;
 pub mod ipc;
 pub mod paths;
+mod process;
 pub mod singleton;
 pub mod update;
 #[cfg(windows)]

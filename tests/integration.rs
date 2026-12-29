@@ -124,22 +124,27 @@ async fn fake_server(
     }
 }
 async fn wait_status(
+    owner: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
     endpoint: &str,
     predicate: impl Fn(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        let outcome = match ipc::query(endpoint, Operation::GetStatus { details: false }).await {
-            Ok(reply) if predicate(&reply.status) => return reply.status,
-            Ok(reply) => serde_json::json!({"predicate_satisfied":false,"reply":reply}),
-            Err(error) => serde_json::json!({"code":error.code,"exit":error.exit}),
-        };
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "status condition timeout after 8 seconds; endpoint={endpoint}; last outcome={outcome}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let mut outcome = serde_json::Value::Null;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            outcome = match ipc::query(endpoint, Operation::GetStatus { details: false }).await {
+                Ok(reply) if predicate(&reply.status) => return reply.status,
+                Ok(reply) => serde_json::json!({"predicate_satisfied":false,"reply":reply}),
+                Err(error) => serde_json::json!({"code":error.code,"exit":error.exit}),
+            };
+            // Status is a one-shot query. Watch for early controller exit
+            // between probes rather than flooding its IPC queue with reads.
+            if let Ok(exit) = tokio::time::timeout(Duration::from_millis(20), &mut *owner).await {
+                panic!("monitor exited while awaiting status: {exit:?}; endpoint={endpoint}; last outcome={outcome}");
+            }
+        }
+    }).await.unwrap_or_else(|_| panic!(
+        "status condition timeout after 8 seconds; endpoint={endpoint}; last outcome={outcome}"
+    ))
 }
 #[tokio::test]
 async fn same_stamp_save_conflict_loads_on_schedule_through_private_transport() {
@@ -169,11 +174,11 @@ async fn same_stamp_save_conflict_loads_on_schedule_through_private_transport() 
     let (_, stamp) = edit(5);
 
     let fake = Fake::default();
-    let task = tokio::spawn(herdr_idle_inhibitor::controller::serve_with(
+    let mut task = tokio::spawn(herdr_idle_inhibitor::controller::serve_with(
         paths.clone(),
         Box::new(fake.clone()),
     ));
-    wait_status(&paths.endpoint, |s| {
+    wait_status(&mut task, &paths.endpoint, |s| {
         s["monitor"]["snapshot_seq"].as_u64().unwrap() > 0
     })
     .await;
@@ -215,7 +220,7 @@ async fn same_stamp_save_conflict_loads_on_schedule_through_private_transport() 
     assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), text);
     // Do not assume another client can beat the next scheduled poll. Unit
     // tests check the effective settings before that tick with a fixed clock.
-    wait_status(&paths.endpoint, |s| !conflicted(s)).await;
+    wait_status(&mut task, &paths.endpoint, |s| !conflicted(s)).await;
     assert_eq!(
         effective().await,
         Config {
@@ -291,7 +296,7 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
     };
     config.linux.backend = "hypridle".into();
     std::fs::write(&paths.config, toml::to_string(&config).unwrap()).unwrap();
-    let task = tokio::spawn(herdr_idle_inhibitor::controller::serve_with(
+    let mut task = tokio::spawn(herdr_idle_inhibitor::controller::serve_with(
         paths.clone(),
         Box::new(fake.clone()),
     ));
@@ -307,7 +312,7 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
         desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
         bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
     };
-    wait_status(&paths.endpoint, |_| true).await;
+    wait_status(&mut task, &paths.endpoint, |_| true).await;
     ipc::query(
         &paths.endpoint,
         Operation::RegisterAndRefresh {
@@ -316,7 +321,7 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
     )
     .await
     .unwrap();
-    wait_status(&paths.endpoint, |v| {
+    wait_status(&mut task, &paths.endpoint, |v| {
         v["observation"]["working_agents_observed"] == 2
             && v["inhibition"]["resource_owned"] == true
     })
@@ -407,7 +412,7 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
     )
     .await
     .unwrap();
-    wait_status(&paths.endpoint, |v| {
+    wait_status(&mut task, &paths.endpoint, |v| {
         v["observation"]["working_agents_observed"] == 1
     })
     .await;
@@ -425,7 +430,7 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
     .await
     .unwrap();
     sa.abort();
-    wait_status(&paths.endpoint, |v| {
+    wait_status(&mut task, &paths.endpoint, |v| {
         v["diagnostics"]["counters"]["discovery_attempts"]
             .as_u64()
             .unwrap()
@@ -437,7 +442,7 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
     ipc::query(&paths.endpoint, Operation::SetPaused { paused: true })
         .await
         .unwrap();
-    let paused = wait_status(&paths.endpoint, |v| {
+    let paused = wait_status(&mut task, &paths.endpoint, |v| {
         v["inhibition"]["resource_owned"] == false
     })
     .await;
@@ -446,7 +451,7 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
     ipc::query(&paths.endpoint, Operation::SetPaused { paused: false })
         .await
         .unwrap();
-    wait_status(&paths.endpoint, |v| {
+    wait_status(&mut task, &paths.endpoint, |v| {
         v["inhibition"]["resource_owned"] == true
     })
     .await;
@@ -458,7 +463,7 @@ async fn real_transport_controller_replay_two_servers_pause_and_read_counters() 
     )
     .await
     .unwrap();
-    wait_status(&paths.endpoint, |v| {
+    wait_status(&mut task, &paths.endpoint, |v| {
         v["observation"]["working_agents_observed"] == 0
             && v["inhibition"]["resource_owned"] == false
     })
@@ -553,7 +558,7 @@ async fn replay_capture(ping: &str, agents: &str, expected: usize) {
     };
     config.linux.backend = "hypridle".into();
     std::fs::write(&paths.config, toml::to_string(&config).unwrap()).unwrap();
-    let owner = tokio::spawn(herdr_idle_inhibitor::controller::serve_with(
+    let mut owner = tokio::spawn(herdr_idle_inhibitor::controller::serve_with(
         paths.clone(),
         Box::new(fake.clone()),
     ));
@@ -569,7 +574,7 @@ async fn replay_capture(ping: &str, agents: &str, expected: usize) {
         desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
         bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
     };
-    wait_status(&paths.endpoint, |_| true).await;
+    wait_status(&mut owner, &paths.endpoint, |_| true).await;
     ipc::query(
         &paths.endpoint,
         Operation::RegisterAndRefresh {
@@ -578,7 +583,7 @@ async fn replay_capture(ping: &str, agents: &str, expected: usize) {
     )
     .await
     .unwrap();
-    let status = wait_status(&paths.endpoint, |v| {
+    let status = wait_status(&mut owner, &paths.endpoint, |v| {
         v["observation"]["working_agents_observed"] == expected
             && v["inhibition"]["resource_owned"] == true
     })
@@ -597,7 +602,7 @@ async fn replay_capture(ping: &str, agents: &str, expected: usize) {
     config.paused = true;
     config.release_delay_secs = 7;
     std::fs::write(&paths.config, toml::to_string(&config).unwrap()).unwrap();
-    let paused = wait_status(&paths.endpoint, |v| {
+    let paused = wait_status(&mut owner, &paths.endpoint, |v| {
         v["control"]["paused"] == true && v["inhibition"]["resource_owned"] == false
     })
     .await;
@@ -608,7 +613,7 @@ async fn replay_capture(ping: &str, agents: &str, expected: usize) {
 
     let invalid = "release_delay_secs = 999\n";
     std::fs::write(&paths.config, invalid).unwrap();
-    wait_status(&paths.endpoint, |v| {
+    wait_status(&mut owner, &paths.endpoint, |v| {
         v["diagnostics"]["issues"]
             .as_array()
             .unwrap()
@@ -633,14 +638,16 @@ async fn replay_capture(ping: &str, agents: &str, expected: usize) {
     assert_eq!(fake.releases.load(Ordering::SeqCst), 1);
 
     std::fs::remove_file(&paths.config).unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    while !paths.config.exists() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "config was not recreated"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Re-creation must clear the live parse error as well as restoring the file.
+    wait_status(&mut owner, &paths.endpoint, |s| {
+        paths.config.is_file()
+            && s["diagnostics"]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["code"] != "config_write_or_reload_failed")
+    })
+    .await;
     let restored = herdr_idle_inhibitor::runtime::config::Config::parse(
         &std::fs::read_to_string(&paths.config).unwrap(),
     )
@@ -656,7 +663,7 @@ async fn replay_capture(ping: &str, agents: &str, expected: usize) {
     let replacement = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
     std::fs::write(replacement.path(), toml::to_string(&config).unwrap()).unwrap();
     replacement.persist(&paths.config).unwrap();
-    let resumed = wait_status(&paths.endpoint, |v| {
+    let resumed = wait_status(&mut owner, &paths.endpoint, |v| {
         v["control"]["paused"] == false && v["inhibition"]["resource_owned"] == true
     })
     .await;
@@ -672,7 +679,7 @@ async fn replay_capture(ping: &str, agents: &str, expected: usize) {
     )
     .await
     .unwrap();
-    let done = wait_status(&paths.endpoint, |v| {
+    let done = wait_status(&mut owner, &paths.endpoint, |v| {
         v["observation"]["work"] == "none" && v["inhibition"]["resource_owned"] == false
     })
     .await;

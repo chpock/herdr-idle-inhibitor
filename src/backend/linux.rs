@@ -493,9 +493,19 @@ mod tests {
         // Closing a socket does not wait for the bus to retire its unique
         // name. A query on a different connection can overtake that cleanup.
         tokio::time::timeout(Duration::from_secs(2), async {
+            use futures_util::StreamExt;
             let bus = zbus::fdo::DBusProxy::new(observer).await.unwrap();
-            while bus.name_has_owner(name.try_into().unwrap()).await.unwrap() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            // Subscribe before checking: the name may already be gone, or it
+            // may disappear while NameHasOwner is in flight.
+            let mut lost = bus
+                .receive_name_owner_changed_with_args(&[(0, name), (2, "")])
+                .await
+                .unwrap();
+            if bus.name_has_owner(name.try_into().unwrap()).await.unwrap() {
+                lost.next()
+                    .await
+                    .expect("bus closed before NameOwnerChanged");
+                assert!(!bus.name_has_owner(name.try_into().unwrap()).await.unwrap());
             }
         })
         .await
@@ -598,6 +608,24 @@ mod tests {
         }
     }
 
+    const OUTAGE: &str = "Linux power-event source unavailable; retrying";
+
+    async fn wait_for_outage(
+        path: &std::path::Path,
+        rx: &mut tokio::sync::mpsc::Receiver<PowerEvent>,
+    ) {
+        // The log is written only after a failed setup or a lost subscription.
+        // A running task alone doesn't tell us whether it has tried to connect.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !std::fs::read_to_string(path).unwrap().contains(OUTAGE) {
+                // A missing service cannot report either suspend or resume.
+                assert_no_power_event(rx, Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("outage missing from the active monitor log");
+    }
+
     #[tokio::test]
     async fn power_watch_reports_loss_and_recovery_to_the_current_log_after_rotation() {
         let dir = crate::fixtures::tempdir();
@@ -639,14 +667,7 @@ mod tests {
             assert!(std::fs::read_to_string(&path).unwrap().contains(marker));
         }
         service.release_name(LOGIN1_SERVICE).await.unwrap();
-        let lost = "Linux power-event source unavailable; retrying";
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !std::fs::read_to_string(&path).unwrap().contains(lost) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("outage missing from the active monitor log");
+        wait_for_outage(&path, &mut rx).await;
         service.request_name(LOGIN1_SERVICE).await.unwrap();
         assert!(matches!(
             receive_power_event(&mut rx).await,
@@ -659,17 +680,20 @@ mod tests {
             .unwrap();
         let log = std::fs::read_to_string(path).unwrap();
         let restored = "Linux power-event subscription restored";
-        assert_eq!(log.matches(lost).count(), 1);
+        assert_eq!(log.matches(OUTAGE).count(), 1);
         assert_eq!(log.matches(restored).count(), 1);
-        assert!(log.find(lost).unwrap() < log.find(restored).unwrap());
+        assert!(log.find(OUTAGE).unwrap() < log.find(restored).unwrap());
     }
 
     #[tokio::test]
     async fn power_watch_recovers_setup_and_reconciles_login1_owner_changes() {
         let bus = Bus::start();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone()), None));
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let dir = crate::fixtures::tempdir();
+        let state = dir.path().join("state");
+        let logger = Logger::new(&state).unwrap();
+        let task = tokio::spawn(watch_power_on(tx, Some(bus.address.clone()), Some(logger)));
+        wait_for_outage(&state.join("monitor.log"), &mut rx).await;
         assert!(
             !task.is_finished(),
             "watcher should survive a setup failure"
@@ -1015,7 +1039,7 @@ mod tests {
     struct Gnome {
         calls: GnomeCalls,
         released: Arc<Mutex<Vec<u32>>>,
-        delay: Arc<AtomicBool>,
+        withhold_reply: bool,
         release_fail: Arc<AtomicBool>,
     }
     #[zbus::interface(name = "org.gnome.SessionManager")]
@@ -1025,8 +1049,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((app.into(), xid, reason.into(), flags));
-            if self.delay.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            if self.withhold_reply {
+                std::future::pending::<()>().await;
             }
             7
         }
@@ -1233,34 +1257,24 @@ mod tests {
             unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
             0
         );
+        let mut peer = peer.lock().unwrap().take().unwrap();
         let mut byte = [0u8; 1];
         assert_eq!(
-            peer.lock()
-                .unwrap()
-                .as_mut()
-                .unwrap()
-                .read(&mut byte)
-                .unwrap_err()
-                .kind(),
+            peer.read(&mut byte).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
         r.release().await.unwrap();
-        // The isolated bus may briefly retain the transferred FD in its outgoing
-        // message. Await observable EOF, not an assumed synchronous daemon drop.
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                let result = peer.lock().unwrap().as_mut().unwrap().read(&mut byte);
-                match result {
-                    Ok(0) => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                    other => panic!("unexpected released inhibitor FD state: {other:?}"),
-                }
-            }
-        })
-        .await
-        .unwrap();
+        // The bus may briefly retain the transferred FD. Only EOF proves that
+        // all copies are closed; a readable socket could also contain data.
+        let mut peer = tokio::net::UnixStream::from_std(peer).unwrap();
+        let read = tokio::io::AsyncReadExt::read(&mut peer, &mut byte);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), read)
+                .await
+                .expect("inhibitor FD remained open")
+                .unwrap(),
+            0
+        );
     }
     #[tokio::test]
     async fn gnome_exact_flag_cookie_and_sole_connection_cleanup() {
@@ -1275,7 +1289,7 @@ mod tests {
                 Gnome {
                     calls: calls.clone(),
                     released: released.clone(),
-                    delay: Arc::new(AtomicBool::new(false)),
+                    withhold_reply: false,
                     release_fail: Default::default(),
                 },
             )
@@ -1325,7 +1339,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.state().await.unwrap(), "pending");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Another query with unchanged PowerDevil lists must stay pending.
         assert_eq!(r.state().await.unwrap(), "pending");
         assert_eq!(*calls.lock().unwrap(), vec![1]);
         flags.store(3, Ordering::SeqCst);
@@ -1355,7 +1369,7 @@ mod tests {
                 Gnome {
                     calls: Default::default(),
                     released: released.clone(),
-                    delay: Default::default(),
+                    withhold_reply: false,
                     release_fail: Arc::new(AtomicBool::new(true)),
                 },
             )
@@ -1404,7 +1418,7 @@ mod tests {
                 Gnome {
                     calls: Default::default(),
                     released: old_releases.clone(),
-                    delay: Default::default(),
+                    withhold_reply: false,
                     release_fail: Arc::new(AtomicBool::new(true)),
                 },
             )
@@ -1441,7 +1455,7 @@ mod tests {
                         Gnome {
                             calls: Default::default(),
                             released: replacement_releases.clone(),
-                            delay: Default::default(),
+                            withhold_reply: false,
                             release_fail: Default::default(),
                         },
                     )
@@ -1477,7 +1491,7 @@ mod tests {
                 Gnome {
                     calls: Default::default(),
                     released: released.clone(),
-                    delay: Default::default(),
+                    withhold_reply: false,
                     release_fail: Default::default(),
                 },
             )
@@ -1497,7 +1511,7 @@ mod tests {
                 Gnome {
                     calls: Default::default(),
                     released: wrong.clone(),
-                    delay: Default::default(),
+                    withhold_reply: false,
                     release_fail: Default::default(),
                 },
             )
@@ -1516,14 +1530,15 @@ mod tests {
     async fn lost_acquire_reply_closes_uncertain_owner_connection() {
         let bus = Bus::start();
         let service = bus.connect().await;
+        let calls = GnomeCalls::default();
         service
             .object_server()
             .at(
                 "/org/gnome/SessionManager",
                 Gnome {
-                    calls: Default::default(),
+                    calls: calls.clone(),
                     released: Default::default(),
-                    delay: Arc::new(AtomicBool::new(true)),
+                    withhold_reply: true,
                     release_fail: Default::default(),
                 },
             )
@@ -1535,7 +1550,14 @@ mod tests {
             .unwrap();
         let conn = bus.connect().await;
         let name = conn.unique_name().unwrap().to_string();
-        assert!(Resource::acquire_on(&Kind::Gnome, conn).await.is_err());
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            Resource::acquire_on(&Kind::Gnome, conn),
+        )
+        .await
+        .expect("GNOME acquisition did not enforce its deadline");
+        assert!(matches!(result, Err(e) if e.is::<tokio::time::error::Elapsed>()));
+        assert_eq!(calls.lock().unwrap().len(), 1);
         assert_disconnected(&service, &name).await;
     }
 }

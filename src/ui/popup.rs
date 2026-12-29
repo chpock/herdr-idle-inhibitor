@@ -509,29 +509,53 @@ mod tests {
                 assert_eq!(fixture.check_calls(View::Diagnostics, true), 1, "{open}");
             }
         }
+
+        async fn failed_transition(
+            fixture: &Fixture,
+            view: View,
+            retry_budget: Duration,
+            limit: Duration,
+        ) -> anyhow::Error {
+            // Tokio polls the command before its timer, so a late final poll
+            // can return a result. Measure real process time independently of
+            // the executor clock as well as bounding a hung future.
+            let began = crate::clock::now_ms();
+            let error =
+                tokio::time::timeout(limit, transition_with(&fixture.bin, view, retry_budget))
+                    .await
+                    .expect("popup transition did not finish")
+                    .unwrap_err();
+            let elapsed = Duration::from_millis(crate::clock::now_ms() - began);
+            assert!(
+                elapsed < limit,
+                "popup transition finished late: {elapsed:?}"
+            );
+            error
+        }
+
         #[tokio::test]
         async fn repeated_busy_obeys_total_deadline_and_does_not_close_foreign_popup() {
             let fixture = Fixture::new(&busy(), &notify());
-            let began = Instant::now();
-            assert!(
-                transition_with(&fixture.bin, View::Main, Duration::from_millis(140))
-                    .await
-                    .is_err()
-            );
-            assert!(began.elapsed() < Duration::from_secs(1));
+            let _ = failed_transition(
+                &fixture,
+                View::Main,
+                Duration::from_millis(140),
+                Duration::from_secs(1),
+            )
+            .await;
             let attempts = fixture.check_calls(View::Main, true);
             assert!(attempts > 1 && attempts < 10);
         }
         #[tokio::test]
         async fn hung_cli_is_killed_and_reaped_before_one_notification() {
             let fixture = Fixture::new("echo $$ > hung-pid; while :; do :; done", &notify());
-            let began = Instant::now();
-            assert!(
-                transition_with(&fixture.bin, View::Settings, Duration::from_millis(150))
-                    .await
-                    .is_err()
-            );
-            assert!(began.elapsed() < Duration::from_secs(1));
+            let _ = failed_transition(
+                &fixture,
+                View::Settings,
+                Duration::from_millis(150),
+                Duration::from_secs(1),
+            )
+            .await;
             let pid: i32 = fs::read_to_string(fixture.dir.path().join("hung-pid"))
                 .unwrap()
                 .trim()
@@ -554,13 +578,15 @@ mod tests {
         async fn failed_or_hung_notification_is_not_retried_and_returns_failure() {
             for notification in ["exit 1", "printf '{}'; exit 0", "while :; do :; done"] {
                 let fixture = Fixture::new("exit 1", notification);
-                let began = Instant::now();
-                let error = transition_with(&fixture.bin, View::Main, Duration::from_millis(150))
-                    .await
-                    .unwrap_err()
-                    .to_string();
+                let error = failed_transition(
+                    &fixture,
+                    View::Main,
+                    Duration::from_millis(150),
+                    Duration::from_secs(2),
+                )
+                .await
+                .to_string();
                 assert_eq!(error, "Popup transition and failure notification failed");
-                assert!(began.elapsed() < Duration::from_secs(2));
                 assert_eq!(fixture.check_calls(View::Main, true), 1);
             }
         }

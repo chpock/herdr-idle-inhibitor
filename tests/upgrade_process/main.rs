@@ -1,8 +1,7 @@
-#[path = "support/tempdir.rs"]
+#[path = "../support/tempdir.rs"]
 mod fixtures;
-#[path = "upgrade_process/monitor.rs"]
 mod monitor;
-#[path = "support/peer.rs"]
+#[path = "../support/peer.rs"]
 mod peer;
 
 use herdr_idle_inhibitor::runtime::paths::Paths;
@@ -36,7 +35,9 @@ struct HerdrCalls {
     action_invokes: AtomicUsize,
     action_was_start: AtomicBool,
     owner_free_at_action: AtomicBool,
-    action_finished: AtomicBool,
+    action_started: tokio::sync::Notify,
+    action_finished: tokio::sync::Notify,
+    traffic: tokio::sync::Notify,
     action_succeeded: AtomicBool,
     post_action_agent_lists: AtomicUsize,
     action_executable: Mutex<Option<PathBuf>>,
@@ -91,14 +92,17 @@ fn fixture_runtime(config: &Path) -> PathBuf {
 
 // Runtime files live outside TempDir, including in LocalAppData on Windows.
 // Clean up after the monitor guards even when a scenario assertion unwinds.
-struct RuntimeDir(PathBuf);
+struct RuntimeDir {
+    path: PathBuf,
+    fixture_cli: PathBuf,
+}
 
 impl Drop for RuntimeDir {
     fn drop(&mut self) {
         if let Err(error) = self.clean() {
             // Keep the original failure rather than panicking twice.
             if !std::thread::panicking() {
-                panic!("clean {}: {error}", self.0.display());
+                panic!("clean {}: {error}", self.path.display());
             }
         }
     }
@@ -111,30 +115,52 @@ impl RuntimeDir {
         // applies only to teardown, never to restart or readiness assertions.
         for name in ["update.lock", "activation.lock", "owner.lock"] {
             let timeout = if name == "update.lock" { 35 } else { 5 };
-            let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
-            let path = self.0.join(name);
+            let path = self.path.join(name);
             if !path.try_exists()? {
                 continue;
             }
-            loop {
-                if let Some(_guard) = try_claim(&path)? {
-                    fs::remove_file(&path)?;
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
+            let _guard = match try_claim(&path)? {
+                Some(lock) => lock,
+                None => self.wait_for_lock(&path, Duration::from_secs(timeout))?,
+            };
+            fs::remove_file(path)?;
+        }
+        #[cfg(unix)]
+        if self.path.join("control.sock").try_exists()? {
+            fs::remove_file(self.path.join("control.sock"))?;
+        }
+        fs::remove_dir(&self.path)
+    }
+
+    fn wait_for_lock(&self, path: &Path, timeout: Duration) -> std::io::Result<fs::File> {
+        // A thread stuck in File::lock cannot be cancelled. On contention
+        // only, let the fixture process wait for the OS lock; it never removes
+        // anything. The test still has to claim the lock before unlinking it.
+        // Drop runs inside the scenario's multithreaded Tokio runtime.
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut waiter = tokio::process::Command::new(&self.fixture_cli)
+                    .arg("wait-for-lock")
+                    .arg(path)
+                    .kill_on_drop(true)
+                    .spawn()?;
+                let Ok(exit) = tokio::time::timeout(timeout, waiter.wait()).await else {
+                    waiter.kill().await?;
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         format!("still locked: {}", path.display()),
                     ));
+                };
+                if !exit?.success() {
+                    return Err(std::io::Error::other(format!(
+                        "could not wait for {}",
+                        path.display()
+                    )));
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        #[cfg(unix)]
-        if self.0.join("control.sock").try_exists()? {
-            fs::remove_file(self.0.join("control.sock"))?;
-        }
-        fs::remove_dir(&self.0)
+                try_claim(path)?
+                    .ok_or_else(|| std::io::Error::other(format!("relocked: {}", path.display())))
+            })
+        })
     }
 }
 
@@ -168,6 +194,7 @@ fn spawn_fake_herdr(
                 let Some(request) = peer::read::<Value>(&mut stream).await else {
                     return;
                 };
+                calls.traffic.notify_one();
                 let id = request["id"].clone();
                 let response = match request["method"].as_str() {
                     Some("plugin.list") if calls.reject_list => {
@@ -225,6 +252,7 @@ fn spawn_fake_herdr(
                     }
                     Some("plugin.action.invoke") => {
                         calls.action_invokes.fetch_add(1, Ordering::SeqCst);
+                        calls.action_started.notify_one();
                         let is_start = request["params"]["plugin_id"] == PLUGIN_ID
                             && request["params"]["action_id"] == "start";
                         calls.action_was_start.store(is_start, Ordering::SeqCst);
@@ -235,11 +263,11 @@ fn spawn_fake_herdr(
                         let action_path = manifest_image(&plugin_root);
                         *calls.action_executable.lock().unwrap() = Some(action_path);
                         if calls.lose_reply.load(Ordering::SeqCst) {
-                            calls.action_finished.store(true, Ordering::SeqCst);
+                            calls.action_finished.notify_one();
                             return;
                         }
                         if !is_start || calls.reject_start.load(Ordering::SeqCst) {
-                            calls.action_finished.store(true, Ordering::SeqCst);
+                            calls.action_finished.notify_one();
                             json!({
                                 "id": id,
                                 "error": {"code": "invalid_action", "message": "expected start"}
@@ -257,7 +285,7 @@ fn spawn_fake_herdr(
                             calls
                                 .action_succeeded
                                 .store(output.status.success(), Ordering::SeqCst);
-                            calls.action_finished.store(true, Ordering::SeqCst);
+                            calls.action_finished.notify_one();
                             json!({"id":id,"error":{"code":"rejected","message":"action refused"}})
                         } else {
                             if calls.action_retry.swap(false, Ordering::SeqCst) {
@@ -312,7 +340,7 @@ fn spawn_fake_herdr(
                                 start.output().await.is_ok_and(|o| o.status.success())
                             };
                             calls.action_succeeded.store(succeeded, Ordering::SeqCst);
-                            calls.action_finished.store(true, Ordering::SeqCst);
+                            calls.action_finished.notify_one();
                             if calls.drop_after_launch.load(Ordering::SeqCst) {
                                 return;
                             }
@@ -340,38 +368,77 @@ fn spawn_fake_herdr(
 }
 
 async fn public_status(binary: &Path, env: &BTreeMap<String, String>) -> Option<Value> {
-    let output = tokio::process::Command::new(binary)
+    let mut command = tokio::process::Command::new(binary);
+    command
         .args(["status", "--json"])
         .env_clear()
         .envs(env)
-        .output()
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(5), command.output())
         .await
+        .expect("status command did not exit")
         .ok()?;
     serde_json::from_slice(&output.stdout).ok()
 }
 
 async fn wait_for_status(
+    calls: &HerdrCalls,
     binary: &Path,
     env: &BTreeMap<String, String>,
     timeout: Duration,
     reason: &str,
     mut matches: impl FnMut(&Value) -> bool,
 ) -> Value {
-    let deadline = tokio::time::Instant::now() + timeout;
     let mut latest = Value::Null;
-    loop {
-        if let Some(status) = public_status(binary, env).await {
-            if matches(&status) {
-                return status;
+    tokio::time::timeout(timeout, async {
+        loop {
+            if let Some(status) = public_status(binary, env).await {
+                if matches(&status) {
+                    return status;
+                }
+                latest = status;
             }
-            latest = status;
+            // Recheck on Herdr activity. Local changes (e.g. a failed image
+            // probe) can also change status without another server request.
+            let _ = tokio::time::timeout(Duration::from_millis(25), calls.traffic.notified()).await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{reason}; last public status: {latest}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{reason}; last public status: {latest}"))
+}
+
+async fn assert_no_start_during_poll(
+    calls: &HerdrCalls,
+    evidence: impl Fn() -> bool,
+    missing: &str,
+) {
+    let before = calls.plugin_lists.load(Ordering::SeqCst);
+    let no_start = calls.action_started.notified();
+    tokio::pin!(no_start);
+    // Observe the entire original negative window. A five-second scheduling
+    // interval does not guarantee that discovery and the CLI finish in six.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), &mut no_start)
+            .await
+            .is_err(),
+        "Herdr received Start before the update was eligible"
+    );
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        while calls.plugin_lists.load(Ordering::SeqCst) == before || !evidence() {
+            tokio::select! {
+                _ = &mut no_start => panic!("Herdr received Start while waiting for {missing}"),
+                // Registry reads need not coincide with socket traffic.
+                _ = tokio::time::timeout(Duration::from_millis(25), calls.traffic.notified()) => (),
+            }
+        }
+    })
+    .await;
+    assert!(
+        calls.plugin_lists.load(Ordering::SeqCst) > before,
+        "no plugin.list during the protected interval"
+    );
+    assert!(observed.is_ok(), "missing evidence: {missing}");
+    assert_eq!(calls.action_invokes.load(Ordering::SeqCst), 0);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -451,16 +518,23 @@ async fn exercise(case: Scenario) {
     fs::create_dir(&plugin_config).unwrap();
     let runtime = fixture_runtime(&plugin_config);
     assert!(!runtime.try_exists().unwrap());
-    let runtime = RuntimeDir(runtime);
-    run_scenario(case, &fixture, &plugin_config, runtime.0.join("owner.lock")).await;
+    let runtime = RuntimeDir {
+        path: runtime,
+        fixture_cli: fixture
+            .path()
+            .join("fake-bin")
+            .join(format!("herdr{}", std::env::consts::EXE_SUFFIX)),
+    };
+    run_scenario(case, &fixture, &plugin_config, &runtime).await;
 }
 
 async fn run_scenario(
     case: Scenario,
     fixture: &tempfile::TempDir,
     plugin_config: &Path,
-    lock: PathBuf,
+    runtime: &RuntimeDir,
 ) {
+    let lock = runtime.path.join("owner.lock");
     let plugin_root = fixture.path().join("linked-plugin");
     let installed = manifest_image(&plugin_root);
     fs::create_dir_all(installed.parent().unwrap()).unwrap();
@@ -470,7 +544,8 @@ async fn run_scenario(
     let xdg_state = fixture.path().join("xdg/state");
     let xdg_data = fixture.path().join("xdg/data");
     let xdg_cache = fixture.path().join("xdg/cache");
-    let fake_bin = fixture.path().join("fake-bin");
+    let herdr = &runtime.fixture_cli;
+    let fake_bin = herdr.parent().unwrap();
     let herdr_config = fixture.path().join("sessions.json");
     let endpoint = fixture
         .path()
@@ -483,16 +558,15 @@ async fn run_scenario(
         &xdg_state,
         &xdg_data,
         &xdg_cache,
-        &fake_bin,
+        fake_bin,
     ] {
         fs::create_dir_all(directory).unwrap();
     }
 
-    let herdr = fake_bin.join(format!("herdr{}", std::env::consts::EXE_SUFFIX));
     assert!(
         Command::new("rustc")
             .args(["tests/support/fake_cli.rs", "-o"])
-            .arg(&herdr)
+            .arg(herdr)
             .status()
             .unwrap()
             .success()
@@ -736,6 +810,7 @@ async fn run_scenario(
         String::from_utf8_lossy(&initial_start.stderr)
     );
     let before = wait_for_status(
+        &calls,
         &installed,
         &env,
         Duration::from_secs(10),
@@ -751,6 +826,7 @@ async fn run_scenario(
     );
     if case == Scenario::HealthySibling {
         let status = wait_for_status(
+            &calls,
             &installed,
             &env,
             Duration::from_secs(10),
@@ -784,6 +860,7 @@ async fn run_scenario(
             .unwrap();
         assert!(new.status.success());
         let restarted = wait_for_status(
+            &calls,
             &installed,
             &env,
             Duration::from_secs(5),
@@ -805,6 +882,7 @@ async fn run_scenario(
         let original = fs::read(&installed).unwrap();
         publish_image(&installed, b"not executable".to_vec(), false);
         let running = wait_for_status(
+            &calls,
             Path::new(env!("CARGO_BIN_EXE_herdr-idle-inhibitor")),
             &env,
             Duration::from_secs(15),
@@ -820,6 +898,7 @@ async fn run_scenario(
         assert_eq!(calls.action_invokes.load(Ordering::SeqCst), 0);
         publish_image(&installed, original, false);
         let healthy = wait_for_status(
+            &calls,
             &installed,
             &env,
             Duration::from_secs(12),
@@ -838,6 +917,10 @@ async fn run_scenario(
     let original = fs::read(&installed).unwrap();
     publish_image(&installed, original, case != Scenario::Identical);
     let registry = PathBuf::from(format!("{}.plugins", herdr_config.display()));
+    let reads = herdr_config.with_extension("json.plugins.reads");
+    if managed || case == Scenario::Identical {
+        fs::write(&reads, []).unwrap();
+    }
     let publish = |revision: &str, enabled: bool| {
         let mut value: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
         value["result"]["plugins"][0]["enabled"] = json!(enabled);
@@ -851,7 +934,16 @@ async fn run_scenario(
         publish("old", true);
     }
 
-    let prepared = tokio::process::Command::new(&installed)
+    let assert_original_owner = async || {
+        assert_eq!(
+            public_status(&installed, &env).await.unwrap()["monitor"]["instance_id"],
+            old_instance
+        );
+        // The CLI can return a snapshot taken just before a premature Start.
+        // Check the dispatch count after it exits, before changing the fixture.
+        assert_eq!(calls.action_invokes.load(Ordering::SeqCst), 0);
+    };
+    let mut prepared = tokio::process::Command::new(&installed)
         .current_dir(&plugin_root)
         .arg(if managed {
             "_upgrade_worker"
@@ -873,21 +965,32 @@ async fn run_scenario(
         .spawn()
         .unwrap();
     if managed {
+        let ready = fixture.path().join("ready");
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !fixture.path().join("ready").exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            while !ready.try_exists().unwrap() {
+                if let Ok(exit) =
+                    tokio::time::timeout(Duration::from_millis(20), prepared.wait()).await
+                {
+                    panic!("worker exited before publishing its ready marker: {exit:?}");
+                }
             }
         })
         .await
-        .unwrap();
+        .expect("worker did not signal readiness");
         // Even when the server sees a new commit, the CLI still reports the old registry stamp.
         calls.revision_published.store(true, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        assert_eq!(calls.action_invokes.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            public_status(&installed, &env).await.unwrap()["monitor"]["instance_id"],
-            old_instance
+        let previous = fs::metadata(&reads).unwrap().len();
+        assert_no_start_during_poll(
+            &calls,
+            || fs::metadata(&reads).unwrap().len() > previous,
+            "worker recheck of the old registry",
+        )
+        .await;
+        assert!(
+            prepared.try_wait().unwrap().is_none(),
+            "worker accepted the old registry"
         );
+        assert_original_owner().await;
         publish("new", case != Scenario::Reenabled);
     }
     let prepared = prepared.wait_with_output().await.unwrap();
@@ -897,23 +1000,31 @@ async fn run_scenario(
         String::from_utf8_lossy(&prepared.stderr)
     );
     if case == Scenario::Reenabled {
-        // The live socket still advertises enabled. Keep the registry disabled
-        // until at least one replacement scan has actually checked the CLI.
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        assert_eq!(calls.action_invokes.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            public_status(&installed, &env).await.unwrap()["monitor"]["instance_id"],
-            old_instance
-        );
+        // The worker has exited. Only the monitor can read the disabled
+        // registry now, despite the live socket still advertising enabled.
+        let previous = fs::metadata(&reads).unwrap().len();
+        assert_no_start_during_poll(
+            &calls,
+            || fs::metadata(&reads).unwrap().len() > previous,
+            "monitor check of the disabled registry",
+        )
+        .await;
+        assert_original_owner().await;
         publish("new", true);
     }
     if case == Scenario::Identical {
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        assert_eq!(
-            public_status(&installed, &env).await.unwrap()["monitor"]["instance_id"],
-            old_instance
-        );
-        assert_eq!(calls.action_invokes.load(Ordering::SeqCst), 0);
+        assert_no_start_during_poll(
+            &calls,
+            || {
+                fs::metadata(&reads).unwrap().len() >= 3
+                    && try_claim(&lock.with_file_name("update.lock"))
+                        .unwrap()
+                        .is_some()
+            },
+            "registry recheck and publication worker completion",
+        )
+        .await;
+        assert_original_owner().await;
         // A no-op publication must not pin a developer link to the old bytes.
         publish_image(&installed, fs::read(&installed).unwrap(), true);
     }
@@ -985,6 +1096,7 @@ async fn run_scenario(
         return;
     }
     let after = wait_for_status(
+        &calls,
         &installed,
         &env,
         Duration::from_secs(30),
@@ -999,21 +1111,9 @@ async fn run_scenario(
     let after_pid = after["monitor"]["pid"].as_u64().unwrap() as u32;
     let replacement = Monitor::track(after_pid);
 
-    let action_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while calls.action_invokes.load(Ordering::SeqCst) == 0 {
-        assert!(
-            tokio::time::Instant::now() < action_deadline,
-            "replacement owner appeared without Herdr plugin.action.invoke start"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    while !calls.action_finished.load(Ordering::SeqCst) {
-        assert!(
-            tokio::time::Instant::now() < action_deadline,
-            "Herdr accepted start but the installed hook did not finish"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), calls.action_finished.notified())
+        .await
+        .expect("replacement appeared without a completed Herdr Start action");
 
     assert_eq!(calls.action_invokes.load(Ordering::SeqCst), 1);
     assert!(calls.action_was_start.load(Ordering::SeqCst));
@@ -1027,6 +1127,7 @@ async fn run_scenario(
     assert_ne!(after_pid, before_pid);
 
     let final_status = wait_for_status(
+        &calls,
         &installed,
         &env,
         Duration::from_secs(10),

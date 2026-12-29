@@ -95,7 +95,10 @@ The suite starts real monitor executables and uses a local peer and a small Rust
 It checks that the initial monitor holds its registry lock and that a successor can acquire it when Herdr receives Start.
 The retiring process can still be waiting for confirmation at that point.
 
-The Linux fixture uses `strip` and `install`; macOS uses `install` and `codesign` to keep the rebuilt image runnable.
+The Linux fixture uses `strip` and `install`.
+Run it on Linux 5.4 or newer with `pidfd_open` and `pidfd_send_signal` available to the test process, including inside a container.
+The fixture uses these calls to observe and stop the exact detached monitor it started, even if its PID is reused.
+On macOS the fixture uses `install` and `codesign` to keep the rebuilt image runnable and `kqueue` to observe process exit.
 Windows runs the installed `.exe` and uses a process handle to observe exit or force a crash.
 CI includes the suite in `cargo test --locked` on every native runner.
 Cross-target type checks do not run these processes. Neither the simulated replies nor the native power probes verify an update with Herdr installed or a physical sleep and wake cycle.

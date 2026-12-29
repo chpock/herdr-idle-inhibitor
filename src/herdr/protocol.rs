@@ -1,5 +1,8 @@
 use super::Object;
-use super::discovery::{PLUGIN_ID, Registration, bounded_command, validate_endpoint};
+pub(crate) use super::address::Peer;
+pub use super::address::SocketId;
+use super::address::validate_endpoint;
+use super::discovery::{PLUGIN_ID, Registration, bounded_command};
 use crate::{local, model::Agent};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -7,64 +10,6 @@ use std::{path::PathBuf, time::Duration};
 use tokio::io::{AsyncWriteExt, BufReader};
 
 pub(crate) const PEER_ATTEMPTS: usize = 8;
-
-// A custom address learned from a hook may later be bound by an unrelated
-// registry. Match the socket instance, not the plugin checkout or user ID.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
-pub struct SocketId {
-    #[cfg(unix)]
-    file: (u64, u64, i64, i64),
-    #[cfg(windows)]
-    marker: (u32, u128),
-}
-
-impl SocketId {
-    pub fn read(path: &str) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let m = std::fs::symlink_metadata(path)?;
-            Ok(Self {
-                file: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
-            })
-        }
-        #[cfg(windows)]
-        {
-            // Herdr writes PID:creation-time beside its named pipe.
-            use std::io::{Error, ErrorKind, Read};
-            let mut text = String::new();
-            std::fs::File::open(path)?
-                .take(64)
-                .read_to_string(&mut text)?;
-            let marker = text
-                .split_once(':')
-                .and_then(|(pid, stamp)| Some((pid.parse().ok()?, stamp.parse().ok()?)))
-                .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
-            Ok(Self { marker })
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Peer {
-    pub address: String,
-    pub identity: Option<SocketId>,
-}
-impl Peer {
-    pub fn capture(address: String) -> Self {
-        Self {
-            identity: SocketId::read(&address).ok(),
-            address,
-        }
-    }
-
-    fn verify(&self) -> std::io::Result<()> {
-        if Some(SocketId::read(&self.address)?) != self.identity {
-            return Err(std::io::ErrorKind::NotFound.into());
-        }
-        Ok(())
-    }
-}
 
 async fn request(
     endpoint: &Peer,
@@ -74,11 +19,7 @@ async fn request(
     validate_endpoint(&endpoint.address)?;
     let id = uuid::Uuid::new_v4().to_string();
     tokio::time::timeout(Duration::from_secs(1), async {
-        endpoint.verify()?;
-        let mut stream = local::connect(&endpoint.address).await?;
-        // Connect can yield. Do not send even the first request to a
-        // replacement that appeared while the connection was being opened.
-        endpoint.verify()?;
+        let mut stream = endpoint.connect().await?;
         let mut bytes = serde_json::to_vec(&json!({"id":id, "method":method, "params":params}))?;
         bytes.push(b'\n');
         stream.write_all(&bytes).await?;
@@ -263,7 +204,7 @@ pub(crate) struct Installation {
     pub(crate) managed: bool,
 }
 
-pub(crate) async fn installation_at(endpoint: &Peer) -> Result<Option<Installation>, Failure> {
+pub(super) async fn installation_at(endpoint: &Peer) -> Result<Option<Installation>, Failure> {
     let (id, frame) = plugin_list(endpoint).await?;
     let plugins = parse_plugins(&frame, &id)?;
     let Some(plugin) = plugins.into_iter().find(|p| p.plugin_id == PLUGIN_ID) else {

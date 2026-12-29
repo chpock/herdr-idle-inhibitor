@@ -1,4 +1,6 @@
 use super::Object;
+pub use super::address::normalize_endpoint;
+use super::address::{Peer, SocketId, validate_endpoint};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio};
 use tokio::io::AsyncReadExt;
@@ -17,7 +19,7 @@ const ROOT_ENV: &[&str] = &[
 #[serde(deny_unknown_fields)]
 pub struct Registration {
     pub endpoint: String,
-    pub socket_id: Option<super::protocol::SocketId>,
+    pub socket_id: Option<SocketId>,
     pub herdr_bin: PathBuf,
     pub plugin_root: PathBuf,
     pub env: BTreeMap<String, String>,
@@ -32,7 +34,7 @@ impl Registration {
             std::env::var("HERDR_SOCKET_PATH")?,
         )?;
         // Capture before a hook can queue behind a concurrent restart.
-        registration.socket_id = Some(super::protocol::SocketId::read(&registration.endpoint)?);
+        registration.socket_id = Some(SocketId::read(&registration.endpoint)?);
         Ok(registration)
     }
     pub fn for_root(
@@ -90,7 +92,32 @@ impl Registration {
         );
         Ok(())
     }
-    pub(crate) async fn running_endpoints(&self) -> anyhow::Result<Vec<String>> {
+
+    /// A hook can queue behind another startup while its address changes
+    /// owners. Check the captured identity before mutating monitor state.
+    pub(crate) fn checked_for_registration(mut self) -> anyhow::Result<(Self, Option<SocketId>)> {
+        self.validate()?;
+        self.endpoint = normalize_endpoint(&self.endpoint)?;
+        let current = SocketId::read(&self.endpoint).ok();
+        if let Some(captured) = self.socket_id {
+            anyhow::ensure!(
+                current == Some(captured),
+                "Herdr endpoint changed since invocation"
+            );
+        }
+        Ok((self, current))
+    }
+
+    pub(crate) async fn running_peers(&self) -> anyhow::Result<Vec<Peer>> {
+        Ok(self
+            .running_endpoints()
+            .await?
+            .into_iter()
+            .map(Peer::capture)
+            .collect())
+    }
+
+    pub(super) async fn running_endpoints(&self) -> anyhow::Result<Vec<String>> {
         let bytes =
             bounded_command(&self.herdr_bin, &["session", "list", "--json"], &self.env).await?;
         let Object(list): Object<Sessions> = serde_json::from_slice(&bytes)?;
@@ -174,50 +201,6 @@ pub(crate) async fn bounded_command(
             }
         }
     }
-}
-
-// Herdr uses an absolute local path even on Windows. The monitor's own
-// per-user pipe is a different namespace and does not use this rule.
-pub(crate) fn validate_endpoint(e: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !e.contains('\0') && !e.contains("://"),
-        "endpoint must be local"
-    );
-    anyhow::ensure!(
-        std::path::Path::new(e).is_absolute(),
-        "endpoint must be an absolute local path"
-    );
-    #[cfg(windows)]
-    anyhow::ensure!(
-        !e.starts_with("\\\\") && !e.starts_with("//"),
-        "remote UNC endpoint rejected"
-    );
-    Ok(())
-}
-
-pub fn normalize_endpoint(endpoint: &str) -> anyhow::Result<String> {
-    validate_endpoint(endpoint)?;
-    #[cfg(unix)]
-    {
-        let path = std::path::Path::new(endpoint);
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("endpoint parent missing"))?;
-        match std::fs::canonicalize(parent) {
-            Ok(parent) => {
-                let file = path
-                    .file_name()
-                    .ok_or_else(|| anyhow::anyhow!("endpoint filename missing"))?;
-                Ok(parent.join(file).to_string_lossy().into_owned())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(endpoint.into()),
-            Err(e) => Err(e.into()),
-        }
-    }
-    #[cfg(windows)]
-    {
-        Ok(endpoint.into())
-    } // Herdr names its pipe from this exact string; never case-fold it.
 }
 
 #[cfg(test)]

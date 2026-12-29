@@ -46,7 +46,7 @@ async fn a_single_lost_plugin_reply_recovers_without_a_second_start() {
     });
     let fake = Fake::default();
     let mut owner = tokio::spawn(serve_with(paths.clone(), Box::new(fake.clone())));
-    wait_status(&paths.endpoint, |_| true).await;
+    wait_status(&mut owner, &paths.endpoint, |_| true).await;
     register(
         &paths,
         Registration {
@@ -67,16 +67,16 @@ async fn a_single_lost_plugin_reply_recovers_without_a_second_start() {
             .iter()
             .any(|i| i["code"] == "plugin_list_unavailable")
     };
-    let first = wait_status(&paths.endpoint, |s| {
+    let first = wait_status(&mut owner, &paths.endpoint, |s| {
         unavailable(s) && s["observation"]["working_agents_observed"] == 5
     })
     .await;
     assert_eq!(first["inhibition"]["desired"], false);
     assert_eq!(fake.acquires.load(Ordering::SeqCst), 0);
-    let after = tokio::select! {
-        result = &mut owner => panic!("monitor exited after {} plugin checks: {result:?}", checks.load(Ordering::SeqCst)),
-        status = wait_status(&paths.endpoint, |s| s["inhibition"]["resource_owned"] == true) => status,
-    };
+    let after = wait_status(&mut owner, &paths.endpoint, |s| {
+        s["inhibition"]["resource_owned"] == true
+    })
+    .await;
     assert_eq!(
         first["monitor"]["instance_id"],
         after["monitor"]["instance_id"]
@@ -154,12 +154,12 @@ async fn discovered_survivor_can_verify_the_installation_after_eight_registratio
     ));
     std::fs::write(&paths.config, "[linux]\nbackend='hypridle'\n").unwrap();
     let fake = Fake::default();
-    let owner = tokio::spawn(serve_with(paths.clone(), Box::new(fake.clone())));
-    wait_status(&paths.endpoint, |_| true).await;
+    let mut owner = tokio::spawn(serve_with(paths.clone(), Box::new(fake.clone())));
+    wait_status(&mut owner, &paths.endpoint, |_| true).await;
     for r in registrations {
         register(&paths, r).await;
     }
-    let before = wait_status(&paths.endpoint, |s| {
+    let before = wait_status(&mut owner, &paths.endpoint, |s| {
         s["observation"]["servers_current"] == 9 && s["inhibition"]["resource_owned"] == true
     })
     .await;
@@ -168,7 +168,7 @@ async fn discovered_survivor_can_verify_the_installation_after_eight_registratio
         server.abort();
         let _ = server.await;
     }
-    let after = wait_status(&paths.endpoint, |s| {
+    let after = wait_status(&mut owner, &paths.endpoint, |s| {
         checks.load(Ordering::SeqCst) > 0
             && s["observation"]["servers_current"] == 1
             && s["observation"]["work"] == "working"
@@ -271,8 +271,8 @@ async fn linked_update_keeps_singleton_until_native_release_finishes() {
                 .unwrap();
         }
     });
-    let monitor = tokio::spawn(serve_with(paths.clone(), Box::new(fake.clone())));
-    wait_status(&paths.endpoint, |_| true).await;
+    let mut monitor = tokio::spawn(serve_with(paths.clone(), Box::new(fake.clone())));
+    wait_status(&mut monitor, &paths.endpoint, |_| true).await;
     register(
         &paths,
         Registration {
@@ -289,7 +289,7 @@ async fn linked_update_keeps_singleton_until_native_release_finishes() {
         },
     )
     .await;
-    wait_status(&paths.endpoint, |v| {
+    wait_status(&mut monitor, &paths.endpoint, |v| {
         v["inhibition"]["resource_owned"] == true
     })
     .await;

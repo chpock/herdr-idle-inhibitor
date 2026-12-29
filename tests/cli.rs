@@ -10,6 +10,34 @@ use herdr_idle_inhibitor::runtime::{
 };
 use std::{ffi::OsString, path::Path, process::Command, time::Duration};
 
+#[cfg(windows)]
+fn wait_for_contender_exit(children: &mut [std::process::Child]) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::WaitForMultipleObjects,
+    };
+    let handles: Vec<_> = children
+        .iter_mut()
+        .filter_map(|child| {
+            child
+                .try_wait()
+                .unwrap()
+                .is_none()
+                .then(|| child.as_raw_handle())
+        })
+        .collect();
+    assert!(!handles.is_empty(), "all monitor contenders exited");
+    let count = handles.len() as u32;
+    // SAFETY: The test retains the four children and waits only on live handles.
+    let result = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, 20) };
+    assert!(
+        result == WAIT_TIMEOUT || (WAIT_OBJECT_0..WAIT_OBJECT_0 + count).contains(&result),
+        "waiting for monitor contenders: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
 struct ScopedPathsEnvironment(Vec<(&'static str, Option<OsString>)>);
 
 impl ScopedPathsEnvironment {
@@ -123,38 +151,48 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
         std::fs::create_dir(&plugin_config).unwrap();
         std::fs::set_permissions(&plugin_config, std::fs::Permissions::from_mode(0o750)).unwrap();
     }
+    #[cfg(unix)]
+    let mut exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
     for _ in 0..4 {
         diagnostics
             .spawn("monitor", command().arg("_serve"))
             .unwrap();
     }
     let endpoint = Paths::get().unwrap().endpoint;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut attempts = 0;
     diagnostics.record("phase", serde_json::json!({"operation":"start four monitors; await one responding owner", "endpoint":endpoint,"deadline_seconds":5}));
-    loop {
-        attempts += 1;
-        match ipc::query(&endpoint, Operation::GetStatus { details: false }).await {
-            Ok(reply) => {
-                diagnostics.record("status.last_reply", serde_json::json!(reply));
-                break;
+    let startup = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            attempts += 1;
+            match ipc::query(&endpoint, Operation::GetStatus { details: false }).await {
+                Ok(reply) => {
+                    diagnostics.record("status.last_reply", serde_json::json!(reply));
+                    let owner = reply.status["monitor"]["pid"].as_u64().unwrap();
+                    // A responsive socket need not mean all three losing
+                    // processes have finished. Check their actual exit states.
+                    let mut running = Vec::new();
+                    for child in diagnostics.children_mut() {
+                        if child.try_wait().unwrap().is_none() {
+                            running.push(u64::from(child.id()));
+                        }
+                    }
+                    if running == [owner] {
+                        break;
+                    }
+                }
+                Err(error) => diagnostics.record("status.last_error", serde_json::json!({"endpoint":endpoint,"code":error.code,"exit":error.exit,"attempt":attempts})),
             }
-            Err(error) => diagnostics.record("status.last_error", serde_json::json!({"endpoint":endpoint,"code":error.code,"exit":error.exit,"attempt":attempts})),
+            // A losing child can exit before the winner starts serving. Retry
+            // on an exit, or probe for readiness if no more children exit.
+            #[cfg(unix)]
+            let _ = tokio::time::timeout(Duration::from_millis(20), exits.recv()).await;
+            #[cfg(windows)]
+            wait_for_contender_exit(diagnostics.children_mut());
         }
-        diagnostics.check(
-            tokio::time::Instant::now() < deadline,
-            "monitor startup deadline expired after 5 seconds",
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        diagnostics
-            .children_mut()
-            .iter_mut()
-            .map(|c| c.try_wait().unwrap().is_none() as usize)
-            .sum::<usize>(),
-        1
+    }).await;
+    diagnostics.check(
+        startup.is_ok(),
+        "expected one responding child and three exits within 5 seconds",
     );
     for _ in 0..100 {
         let output = command().args(["status", "--json"]).output().unwrap();
