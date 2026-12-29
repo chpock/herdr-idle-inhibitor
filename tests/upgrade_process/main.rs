@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -36,9 +36,9 @@ struct HerdrCalls {
     action_was_start: AtomicBool,
     owner_free_at_action: AtomicBool,
     action_started: tokio::sync::Notify,
-    action_finished: tokio::sync::Notify,
+    hooks_finished: tokio::sync::Notify,
     traffic: tokio::sync::Notify,
-    action_succeeded: AtomicBool,
+    hooks_succeeded: AtomicBool,
     post_action_agent_lists: AtomicUsize,
     action_executable: Mutex<Option<PathBuf>>,
     reject_start: AtomicBool,
@@ -57,6 +57,15 @@ struct HerdrCalls {
     managed: AtomicBool,
     revision_published: AtomicBool,
     plugin_lists: AtomicUsize,
+}
+
+impl HerdrCalls {
+    async fn assert_hooks_succeeded(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.hooks_finished.notified())
+            .await
+            .expect("replacement appeared without a completed hook");
+        assert!(self.hooks_succeeded.load(Ordering::SeqCst));
+    }
 }
 
 struct FakeHerdr(tokio::task::JoinHandle<()>);
@@ -263,33 +272,29 @@ fn spawn_fake_herdr(
                         let action_path = manifest_image(&plugin_root);
                         *calls.action_executable.lock().unwrap() = Some(action_path);
                         if calls.lose_reply.load(Ordering::SeqCst) {
-                            calls.action_finished.notify_one();
                             return;
                         }
+                        if calls.action_retry.swap(false, Ordering::SeqCst) {
+                            calls.lose_next_check.store(true, Ordering::SeqCst);
+                        }
                         if !is_start || calls.reject_start.load(Ordering::SeqCst) {
-                            calls.action_finished.notify_one();
                             json!({
                                 "id": id,
                                 "error": {"code": "invalid_action", "message": "expected start"}
                             })
-                        } else if calls.reject_with_event.load(Ordering::SeqCst) {
-                            // Herdr refuses Start but a normal hook already won.
-                            let output = tokio::process::Command::new(manifest_image(&plugin_root))
-                                .current_dir(&plugin_root)
-                                .arg("_ensure")
-                                .env_clear()
-                                .envs(&hook_env)
-                                .output()
-                                .await
-                                .unwrap();
-                            calls
-                                .action_succeeded
-                                .store(output.status.success(), Ordering::SeqCst);
-                            calls.action_finished.notify_one();
-                            json!({"id":id,"error":{"code":"rejected","message":"action refused"}})
                         } else {
-                            if calls.action_retry.swap(false, Ordering::SeqCst) {
-                                calls.lose_next_check.store(true, Ordering::SeqCst);
+                            // Herdr replies to the dispatch, not to the eventual hook exit.
+                            // On rejection an ordinary event can still launch the same hook.
+                            let dispatch = if calls.reject_with_event.load(Ordering::SeqCst) {
+                                json!({"id":id,"error":{"code":"rejected","message":"action refused"}})
+                            } else {
+                                json!({"id":id,"result":{"accepted":true}})
+                            };
+                            if !calls.drop_after_launch.load(Ordering::SeqCst) {
+                                stream
+                                    .write_all(format!("{dispatch}\n").as_bytes())
+                                    .await
+                                    .unwrap();
                             }
                             // The registry moved between preflight and Start.
                             // Both checkouts have exactly the same executable.
@@ -339,19 +344,9 @@ fn spawn_fake_herdr(
                             } else {
                                 start.output().await.is_ok_and(|o| o.status.success())
                             };
-                            calls.action_succeeded.store(succeeded, Ordering::SeqCst);
-                            calls.action_finished.notify_one();
-                            if calls.drop_after_launch.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            if succeeded {
-                                json!({"id": id, "result": {"accepted": true}})
-                            } else {
-                                json!({
-                                    "id": id,
-                                    "error": {"code": "start_failed", "message": "installed start hook failed"}
-                                })
-                            }
+                            calls.hooks_succeeded.store(succeeded, Ordering::SeqCst);
+                            calls.hooks_finished.notify_one();
+                            return;
                         }
                     }
                     _ => json!({
@@ -365,6 +360,33 @@ fn spawn_fake_herdr(
             });
         }
     }))
+}
+
+async fn initial_hook(
+    binary: &Path,
+    root: &Path,
+    env: &BTreeMap<String, String>,
+) -> anyhow::Result<std::process::Output> {
+    let mut hook = tokio::process::Command::new(binary)
+        .current_dir(root)
+        .arg("_ensure")
+        .env_clear()
+        .envs(env)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    // Herdr collects both output streams. A detached monitor must not keep
+    // those pipes open after the short-lived command itself has exited.
+    let Ok(exit) = tokio::time::timeout(Duration::from_secs(15), hook.wait()).await else {
+        hook.kill().await?;
+        anyhow::bail!("initial _ensure did not exit");
+    };
+    let exit = exit?;
+    match tokio::time::timeout(Duration::from_secs(5), hook.wait_with_output()).await {
+        Ok(output) => Ok(output?),
+        Err(_) => anyhow::bail!("_ensure exited with {exit}, but stdout/stderr stayed open"),
+    }
 }
 
 async fn public_status(binary: &Path, env: &BTreeMap<String, String>) -> Option<Value> {
@@ -777,38 +799,34 @@ async fn run_scenario(
             fixture.path().join("old-checkout").display().to_string(),
         );
     }
-    let initial_start = tokio::process::Command::new(&installed)
-        .current_dir(&plugin_root)
-        .arg("_ensure")
-        .env_clear()
-        .envs(&first_env)
-        .output()
-        .await
-        .unwrap();
-    if matches!(
+    let initial_start = initial_hook(&installed, &plugin_root, &first_env).await;
+    let expect_rejection = matches!(
         case,
         Scenario::Disabled
             | Scenario::Unavailable
             | Scenario::StaleRoot
             | Scenario::RejectedSibling
-    ) {
+    );
+    if expect_rejection || !initial_start.as_ref().is_ok_and(|o| o.status.success()) {
+        // Even a failed or timed-out hook can leave a responsive detached
+        // owner. Track it before asserting so unwinding cleans up this fixture.
+        let status = public_status(&installed, &env).await;
+        let pid = status.as_ref().and_then(|s| s["monitor"]["pid"].as_u64());
+        let _monitor = pid.map(|pid| Monitor::track(pid as u32));
+        let output = initial_start.unwrap_or_else(|e| panic!("{e}; monitor PID {pid:?}"));
         assert!(
-            !initial_start.status.success(),
+            expect_rejection,
+            "manifest startup hook failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
             "startup without verified enablement succeeded"
         );
-        assert!(
-            public_status(&installed, &env)
-                .await
-                .is_some_and(|s| s["available"] == false)
-        );
+        assert!(status.is_some_and(|s| s["available"] == false));
         assert_eq!(calls.action_invokes.load(Ordering::SeqCst), 0);
         return;
     }
-    assert!(
-        initial_start.status.success(),
-        "manifest startup hook failed: {}",
-        String::from_utf8_lossy(&initial_start.stderr)
-    );
     let before = wait_for_status(
         &calls,
         &installed,
@@ -842,9 +860,15 @@ async fn run_scenario(
     let old_instance = before["monitor"]["instance_id"].clone();
     let settings = plugin_config.join("config.toml");
     let saved = fs::read(&settings).unwrap();
-    calls
-        .action_retry
-        .store(case == Scenario::Retry, Ordering::SeqCst);
+    // A transport retry takes at least the whole dispatch deadline. Herdr's
+    // immediate acceptance or rejection must still reach the retiring owner.
+    calls.action_retry.store(
+        matches!(
+            case,
+            Scenario::Retry | Scenario::RejectedWithEvent | Scenario::MovedAtDispatch
+        ),
+        Ordering::SeqCst,
+    );
     if case == Scenario::Crash {
         retired.crash();
         assert_eq!(
@@ -1054,7 +1078,7 @@ async fn run_scenario(
             assert_eq!(status["available"], true);
             _replacement = Monitor::track(status["monitor"]["pid"].as_u64().unwrap() as u32);
             assert_ne!(status["monitor"]["instance_id"], old_instance);
-            assert!(calls.action_succeeded.load(Ordering::SeqCst));
+            calls.assert_hooks_succeeded().await;
             assert!(calls.post_action_agent_lists.load(Ordering::SeqCst) > 0);
         }
         let logs = fs::read_dir(xdg_state.join("herdr/plugins/herdr-idle-inhibitor"))
@@ -1111,14 +1135,11 @@ async fn run_scenario(
     let after_pid = after["monitor"]["pid"].as_u64().unwrap() as u32;
     let replacement = Monitor::track(after_pid);
 
-    tokio::time::timeout(Duration::from_secs(5), calls.action_finished.notified())
-        .await
-        .expect("replacement appeared without a completed Herdr Start action");
+    calls.assert_hooks_succeeded().await;
 
     assert_eq!(calls.action_invokes.load(Ordering::SeqCst), 1);
     assert!(calls.action_was_start.load(Ordering::SeqCst));
     assert!(calls.owner_free_at_action.load(Ordering::SeqCst));
-    assert!(calls.action_succeeded.load(Ordering::SeqCst));
     assert_eq!(
         calls.action_executable.lock().unwrap().as_ref(),
         Some(&installed),

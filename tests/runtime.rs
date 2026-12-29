@@ -8,6 +8,51 @@ use herdr_idle_inhibitor::runtime::{
     paths::Paths,
     singleton::Owner,
 };
+
+#[tokio::test]
+async fn full_registration_request_preserves_the_herdr_socket_identity() {
+    use herdr_idle_inhibitor::herdr::{discovery::Registration, protocol::SocketId};
+
+    let dir = fixtures::tempdir();
+    let endpoint = dir.path().join("herdr.sock").display().to_string();
+    let _server = peer::listen(&endpoint);
+    #[cfg(windows)]
+    {
+        // Unix nanoseconds need more than 32 bits and must not wrap on input.
+        std::fs::write(&endpoint, format!("123:{}", u128::from(u64::MAX) + 1)).unwrap();
+        assert_eq!(
+            SocketId::read(&endpoint).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        std::fs::write(&endpoint, "123:1798566000000000001").unwrap();
+    }
+    let mut registration = Registration::for_root(
+        std::env::current_exe().unwrap(),
+        dir.path().to_owned(),
+        endpoint,
+    )
+    .unwrap();
+    registration.socket_id = Some(SocketId::read(&registration.endpoint).unwrap());
+
+    // Decoding Registration alone bypasses the tagged operation used by the monitor.
+    let request = ipc::Request {
+        protocol_version: 1,
+        request_id: "register".into(),
+        operation: Operation::RegisterAndRefresh {
+            registration: registration.clone(),
+        },
+    };
+    let frame = serde_json::to_vec(&request).unwrap();
+    let received: ipc::Request = serde_json::from_slice(&frame).unwrap();
+    let Operation::RegisterAndRefresh {
+        registration: actual,
+    } = received.operation
+    else {
+        panic!("not a registration");
+    };
+    assert_eq!(actual, registration);
+}
+
 #[tokio::test]
 async fn lock_inode_survives_and_loser_cannot_remove_socket() {
     let dir = fixtures::tempdir();

@@ -55,7 +55,32 @@ pub(super) fn detached(binary: &Path, paths: &Paths) -> anyhow::Result<Command> 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        keep_hook_pipes_local()?;
         command.creation_flags(0x00000008 | 0x08000000);
     }
     Ok(command)
+}
+
+#[cfg(windows)]
+fn keep_hook_pipes_local() -> std::io::Result<()> {
+    use std::{io, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+    };
+
+    // Redirecting the child's stdio to the log does not stop CreateProcess
+    // from also copying inheritable pipe handles. Herdr waits for EOF on
+    // both command outputs, not just for _ensure or _prepare_update to exit.
+    for handle in [io::stdout().as_raw_handle(), io::stderr().as_raw_handle()] {
+        // SAFETY: borrow the process's standard handles without closing them.
+        // Only the inheritance flag changes; the hook can still report errors.
+        if !handle.is_null()
+            && unsafe { GetFileType(handle) } == FILE_TYPE_PIPE
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }

@@ -53,7 +53,7 @@ pub struct SocketId {
     #[cfg(unix)]
     file: (u64, u64, i64, i64),
     #[cfg(windows)]
-    marker: (u32, u128),
+    marker: (u32, u64),
 }
 
 impl SocketId {
@@ -68,7 +68,7 @@ impl SocketId {
         }
         #[cfg(windows)]
         {
-            // Herdr writes PID:creation-time beside its named pipe.
+            // Herdr writes PID:Unix-nanoseconds. Serde's tagged IPC decoder rejects u128.
             use io::{Error, ErrorKind, Read};
             let mut text = String::new();
             std::fs::File::open(path)?
