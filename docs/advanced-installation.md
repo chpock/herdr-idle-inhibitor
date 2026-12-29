@@ -71,7 +71,7 @@ If you intentionally need a particular branch, tag or commit rather than the def
 herdr plugin install chpock/herdr-idle-inhibitor --ref <branch-tag-or-commit>
 ```
 
-Herdr builds that revision with its source manifest. It still needs the native source-build toolchain described in the [README requirements](../README.md#requirements). Automatic replacement rejects an executable without the compatible update protocol; installing an old revision is not a supported way to downgrade a running monitor. See [update behavior](behavior.md#automatic-updates).
+Herdr builds that revision with its source manifest. It still needs the native source-build toolchain described in the [README requirements](../README.md#requirements). A changed installed executable follows the ordinary per-configuration restart described in [update behavior](behavior.md#automatic-updates); selecting an older revision does not restore a previous running monitor.
 
 ## Linked installation maintenance
 
@@ -79,13 +79,11 @@ A linked directory is the installation, not a temporary input that Herdr copies 
 
 ### Update a linked bundle
 
-Extract the replacement bundle into a persistent directory and link that directory with `--enabled`, as above.
-The resident monitor detects a changed registered directory or executable and switches automatically between compatible builds, preserving settings and Pause.
-For an earlier alpha, check [update compatibility](troubleshooting.md#automatic-update) before relinking.
+Extract the replacement bundle into a persistent directory and link that directory with `--enabled`, as above. When the installed executable changes, the monitor verifies its `--version` and SHA-256 identity, releases its native request and gives up ownership of this Herdr configuration's monitor, then asks Herdr to invoke `start`. The new process reloads saved settings for that Herdr configuration and waits for its registration and a fresh agent poll. It starts without the old process's runtime state or an unsaved Pause; a failed launch after the old monitor stops is logged and is not rolled back.
 
 Do not overwrite a running Windows popup's executable in place; close that popup first, or use a new directory.
 
-For a linked source checkout, follow [the rebuild instructions](development.md#change-and-rebuild-a-linked-checkout) instead. Common process-switch behavior and its brief protection gap are described in [How it works](behavior.md#automatic-updates).
+For a linked source checkout, follow [the rebuild instructions](development.md#change-and-rebuild-a-linked-checkout) instead. The common restart behavior and its brief protection gap are described in [How it works](behavior.md#automatic-updates).
 
 ### Unlink or change installation type
 
@@ -95,4 +93,4 @@ For a linked source checkout, follow [the rebuild instructions](development.md#c
 herdr plugin unlink herdr-idle-inhibitor
 ```
 
-You can then remove the linked directory or install another type normally. On Windows, close any open **Idle Inhibitor** window before deleting the directory so its installed `.exe` can be removed. Preferences and logs are not deleted. An enabled registration in another Herdr configuration directory can keep the shared monitor alive.
+You can then remove the linked directory or install another type normally. On Windows, close any open **Idle Inhibitor** window before deleting the directory so its installed `.exe` can be removed. Unlinking one Herdr configuration does not stop an independent monitor in another configuration.

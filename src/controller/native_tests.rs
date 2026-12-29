@@ -80,7 +80,7 @@ fn controller(dir: &std::path::Path) -> Controller {
         runtime: dir.join("runtime"),
         endpoint: dir.join("control.sock").to_string_lossy().into_owned(),
     };
-    let mut controller = Controller::new(initial_handoff(paths)).unwrap();
+    let mut controller = Controller::new(paths).unwrap();
     controller.started = 0;
     controller.last_tick = 0;
     controller.last_useful = 0;
@@ -91,6 +91,7 @@ fn controller(dir: &std::path::Path) -> Controller {
 
 fn request(dir: &std::path::Path, desktop: &str, bus: Option<String>) -> Registration {
     Registration {
+        socket_id: None,
         endpoint: dir.join("a.sock").to_string_lossy().into_owned(),
         herdr_bin: std::env::current_exe().unwrap(),
         plugin_root: dir.into(),
@@ -108,13 +109,11 @@ fn prepare_eligible_work(c: &mut Controller, dir: &std::path::Path, now: u64) {
         })
         .unwrap();
     let registration = request(dir, "Hyprland", c.bus.clone());
-    let key = registration.root_key();
     let endpoint = registration.endpoint.clone();
     c.register(registration, now).unwrap();
     c.result(
         ResultEvent::Root {
-            generation: c.roots[&key].generation,
-            key,
+            generation: c.root.as_ref().unwrap().generation,
             discovery: Ok(vec![]),
             source_change: None,
             eligibility: Ok(true),
@@ -741,17 +740,10 @@ async fn pause_during_release_retry_does_not_preserve_the_resolved_failure() {
 
 fn lose_eligibility_during_revalidation(
     c: &mut Controller,
-    dir: &std::path::Path,
     commands: &mpsc::Sender<NativeCommand>,
 ) {
-    // The real deferred-publication path forces this root's eligibility check.
-    let key = c.roots.keys().next().unwrap().clone();
-    c.defer_update(dir.to_path_buf(), "a".repeat(64), 4400)
-        .unwrap();
-    assert_eq!(c.roots[&key].due, 4400);
     c.result(
         ResultEvent::Root {
-            key,
             generation: 0,
             discovery: Ok(vec![]),
             source_change: None,
@@ -789,7 +781,7 @@ async fn a_late_failed_check_still_reports_loss_during_revalidation() {
     c.result(next_result(&mut results).await, 3200);
     c.evaluate(4200, &commands);
     let check = next_result(&mut results).await;
-    lose_eligibility_during_revalidation(&mut c, dir.path(), &commands);
+    lose_eligibility_during_revalidation(&mut c, &commands);
     c.result(check, 4401);
     c.evaluate(4401, &commands);
     assert_eq!(backend.0.lock().unwrap().releases, 1);
@@ -852,7 +844,7 @@ async fn revalidation_withdrawal(conflict: bool, pause_during_retry: bool) {
         assert_eq!(c.native_due, 5300);
     }
 
-    lose_eligibility_during_revalidation(&mut c, dir.path(), &commands);
+    lose_eligibility_during_revalidation(&mut c, &commands);
     if !conflict {
         assert!(
             c.native_busy,
@@ -981,7 +973,7 @@ async fn release_retry_schedule_throttles_retained_resource_until_each_due_time(
 
     // Keep discovery and snapshots out of the shared result channel so the
     // next result can only come from a native command issued by the controller.
-    for root in c.roots.values_mut() {
+    if let Some(root) = &mut c.root {
         root.due = u64::MAX;
     }
     for server in c.servers.values_mut() {

@@ -39,11 +39,11 @@ enum Commands {
     #[command(name = "_prepare_update", hide = true)]
     PrepareUpdate,
     #[command(name = "_upgrade_worker", hide = true)]
-    UpgradeWorker { plan: std::path::PathBuf },
-    #[command(name = "_resume", hide = true)]
-    Resume { handoff: std::path::PathBuf },
-    #[command(name = "_capabilities", hide = true)]
-    Capabilities,
+    UpgradeWorker {
+        root: std::path::PathBuf,
+        marker: std::path::PathBuf,
+        commit: Option<String>,
+    },
 }
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -94,28 +94,11 @@ async fn main() -> ExitCode {
             herdr_idle_inhibitor::ui::popup::transition(target).await
         }
         Commands::PrepareUpdate => herdr_idle_inhibitor::runtime::update::prepare().await,
-        Commands::UpgradeWorker { plan } => {
-            return herdr_idle_inhibitor::runtime::update::worker_command(&plan).await;
-        }
-        Commands::Resume { handoff } => {
-            match herdr_idle_inhibitor::runtime::update::read_handoff(&handoff) {
-                Ok(boot) => {
-                    herdr_idle_inhibitor::controller::serve_with_handoff(
-                        boot,
-                        Box::new(herdr_idle_inhibitor::backend::NativeBackend),
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
-            }
-        }
-        Commands::Capabilities => {
-            println!(
-                "{{\"update_protocol\":{}}}",
-                herdr_idle_inhibitor::runtime::update::UPDATE_PROTOCOL
-            );
-            Ok(())
-        }
+        Commands::UpgradeWorker {
+            root,
+            marker,
+            commit,
+        } => herdr_idle_inhibitor::runtime::update::watch_publication(root, marker, commit).await,
         Commands::Status { .. } => unreachable!(),
     };
     match result {

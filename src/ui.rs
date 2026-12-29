@@ -45,7 +45,8 @@ pub enum Effect {
     Close,
     Navigate(View),
     Start,
-    Operation(Operation),
+    SetPaused(bool),
+    ApplySettings(SettingsPatch),
 }
 
 /// Shared by the terminal loop and render/input tests. Only explicit controls emit effects.
@@ -248,7 +249,7 @@ impl Popup {
     }
     fn pause(&self) -> Effect {
         match &self.status.control {
-            Some(c) => Effect::Operation(Operation::SetPaused { paused: !c.paused }),
+            Some(c) => Effect::SetPaused(!c.paused),
             None => Effect::None,
         }
     }
@@ -281,7 +282,7 @@ impl Popup {
             }
             _ => return Effect::None,
         };
-        Effect::Operation(Operation::ApplySettings { patch })
+        Effect::ApplySettings(patch)
     }
     fn issues(&self) -> Vec<&Issue> {
         let mut issues = vec![];
@@ -716,9 +717,10 @@ pub async fn run() -> anyhow::Result<()> {
     let background = background::load();
     let view = View::from_env()?;
     let paths = Paths::get()?;
-    crate::local::private_dir(&paths.state)?;
-    // Do not keep a Windows checkout open as the popup's working directory.
-    std::env::set_current_dir(&paths.state)?;
+    // Leave a replaceable Windows checkout without creating a state
+    // directory just to display an unavailable monitor.
+    #[cfg(windows)]
+    std::env::set_current_dir(std::env::temp_dir())?;
     panic_restore();
     terminal::enable_raw_mode()?;
     let _guard = TerminalGuard;
@@ -752,13 +754,14 @@ pub async fn run() -> anyhow::Result<()> {
             continue;
         };
         let size = terminal.size()?;
-        match popup.handle_key(key, size.width, size.height, background.1) {
-            Effect::None => (),
+        let operation = match popup.handle_key(key, size.width, size.height, background.1) {
+            Effect::None => continue,
             Effect::Close => break,
             Effect::Navigate(target) => {
                 if popup.navigate_with(target, popup::spawn_transition) {
                     break;
                 }
+                continue;
             }
             Effect::Start => {
                 let (message, failure) = match crate::herdr::discovery::Registration::from_env() {
@@ -776,22 +779,23 @@ pub async fn run() -> anyhow::Result<()> {
                 };
                 popup.record_operation(message, failure);
                 refresh = tokio::time::Instant::now();
+                continue;
             }
-            Effect::Operation(operation) => {
-                match ipc::query(&paths.endpoint, operation).await {
-                    Ok(reply) => popup.accept_mutation(reply)?,
-                    Err(e) => {
-                        popup.record_operation(
-                            "Operation not acknowledged; check status before retrying",
-                            Some("Change not confirmed; check state before retrying."),
-                        );
-                        popup.unavailable(e.code);
-                    }
-                }
-                // Acknowledgements carry Status, not effective Settings. Requery read-only.
-                refresh = tokio::time::Instant::now();
+            Effect::SetPaused(paused) => Operation::SetPaused { paused },
+            Effect::ApplySettings(patch) => Operation::ApplySettings { patch },
+        };
+        match ipc::query(&paths.endpoint, operation).await {
+            Ok(reply) => popup.accept_mutation(reply)?,
+            Err(e) => {
+                popup.record_operation(
+                    "Operation not acknowledged; check status before retrying",
+                    Some("Change not confirmed; check state before retrying."),
+                );
+                popup.unavailable(e.code);
             }
         }
+        // Acknowledgements carry Status, not effective Settings. Requery read-only.
+        refresh = tokio::time::Instant::now();
     }
     Ok(())
 }

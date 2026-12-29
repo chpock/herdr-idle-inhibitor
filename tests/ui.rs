@@ -3,7 +3,7 @@ use herdr_idle_inhibitor::{
     model::Work,
     runtime::{
         config::Config,
-        ipc::{Details, Operation, Reply, ServerRow},
+        ipc::{Details, Reply, ServerRow},
     },
     status::{Control as StatusControl, Diagnostics, Issue, Monitor, Status},
     ui::{Control, Effect, Popup, View, draw},
@@ -42,7 +42,6 @@ fn live() -> Popup {
             config: Config::default(),
             config_path: "private-config".into(),
             servers: vec![],
-            runtime: None,
         }),
         focus: Control::Pause,
         ..Default::default()
@@ -72,8 +71,6 @@ fn reply(status: &Status, details: Option<Details>, error: Option<Issue>) -> Rep
         status: serde_json::to_value(status).unwrap(),
         details,
         error,
-        update: None,
-        registration_added: false,
     }
 }
 #[test]
@@ -272,7 +269,7 @@ fn disconnect_never_arms_start_and_p_never_bootstraps() {
     let mut popup = live();
     assert!(matches!(
         press(&mut popup, KeyCode::Char('p')),
-        Effect::Operation(Operation::SetPaused { paused: true })
+        Effect::SetPaused(true)
     ));
     popup.unavailable("monitor_unavailable");
     assert_eq!(popup.focus, Control::Settings);
@@ -305,7 +302,7 @@ fn effective_settings_only_change_after_acknowledgement_and_read_only_requery() 
     popup.view = View::Settings;
     popup.focus = Control::Delay;
     assert!(
-        matches!(press(&mut popup, KeyCode::Right), Effect::Operation(Operation::ApplySettings { patch }) if patch.release_delay_secs == Some(6))
+        matches!(press(&mut popup, KeyCode::Right), Effect::ApplySettings(patch) if patch.release_delay_secs == Some(6))
     );
     assert_eq!(popup.details.as_ref().unwrap().config.release_delay_secs, 5);
     assert!(screen(&popup, 80, 20, "").contains("agents finish: 5s"));
@@ -352,7 +349,7 @@ fn effective_settings_only_change_after_acknowledgement_and_read_only_requery() 
     popup.view = View::Main;
     assert!(matches!(
         press(&mut popup, KeyCode::Char('p')),
-        Effect::Operation(Operation::SetPaused { paused: false })
+        Effect::SetPaused(false)
     ));
     assert!(popup.status.control.as_ref().unwrap().paused);
     popup
@@ -376,7 +373,7 @@ fn delay_bounds_backend_cycles_and_settings_are_not_hidden_hotkeys() {
     ] {
         popup.details.as_mut().unwrap().config.release_delay_secs = n;
         assert!(
-            matches!(press(&mut popup, key), Effect::Operation(Operation::ApplySettings { patch }) if patch.release_delay_secs == Some(expected))
+            matches!(press(&mut popup, key), Effect::ApplySettings(patch) if patch.release_delay_secs == Some(expected))
         );
     }
     if cfg!(target_os = "linux") {
@@ -389,11 +386,11 @@ fn delay_bounds_backend_cycles_and_settings_are_not_hidden_hotkeys() {
         ] {
             popup.details.as_mut().unwrap().config.linux.backend = current.into();
             assert!(
-                matches!(press(&mut popup, KeyCode::Right), Effect::Operation(Operation::ApplySettings { patch }) if patch.linux_backend.as_deref() == Some(next))
+                matches!(press(&mut popup, KeyCode::Right), Effect::ApplySettings(patch) if patch.linux_backend.as_deref() == Some(next))
             );
         }
         assert!(
-            matches!(press(&mut popup, KeyCode::Left), Effect::Operation(Operation::ApplySettings { patch }) if patch.linux_backend.as_deref() == Some("gnome"))
+            matches!(press(&mut popup, KeyCode::Left), Effect::ApplySettings(patch) if patch.linux_backend.as_deref() == Some("gnome"))
         );
     }
     popup.view = View::Main;
@@ -911,7 +908,7 @@ fn successful_settings_acknowledgement_reads_effective_values_without_predicting
     popup.view = View::Settings;
     popup.focus = Control::Delay;
     assert!(
-        matches!(press(&mut popup, KeyCode::Right), Effect::Operation(Operation::ApplySettings { patch }) if patch.release_delay_secs == Some(6))
+        matches!(press(&mut popup, KeyCode::Right), Effect::ApplySettings(patch) if patch.release_delay_secs == Some(6))
     );
     assert!(screen(&popup, 50, 10, "").contains("agents finish: 5s"));
     popup

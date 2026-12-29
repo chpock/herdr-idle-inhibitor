@@ -12,14 +12,14 @@ herdr-idle-inhibitor status --json
 
 A syntactically valid invocation writes one UTF-8 JSON object followed by one newline and exits. No banners, progress output, ANSI sequences, streaming, or additional stdout lines. A caller gets a snapshot, not a transaction that freezes Herdr or the OS.
 
-The query only reads an already running per-user monitor. It does not create application directories/files, bootstrap/restart/register anything, query Herdr, validate a desktop through a new power request, or acquire/release an inhibitor. An in-memory diagnostic read counter may advance. The command has a total two-second deadline; no retry loop that outlives it.
+The query reads only the already-running monitor for the Herdr configuration selected by the caller's normal Herdr configuration rules. It does not create application directories/files, bootstrap/restart/register anything, query Herdr, validate a desktop through a new power request, or acquire/release an inhibitor. It never enumerates, aggregates or falls back to another Herdr configuration. An in-memory diagnostic read counter may advance. The command has a total two-second deadline; no retry loop that outlives it.
 
 There is no public `watch`, outbound command hook, HTTP endpoint, or remote address option. Internal local IPC can evolve independently as long as this public projection remains compatible.
 
 ## Finding the executable
 
 Herdr's action command launches asynchronously and does **not** return the plugin's JSON stdout or exit code.
-Call the executable directly. It does not require a plugin invocation environment.
+Call the executable directly. The caller's normal Herdr configuration selection must match the installation being queried; the command does not need a plugin-invocation environment.
 
 For GitHub installations, linked bundles and source checkouts, find the registered directory with:
 
@@ -28,7 +28,7 @@ herdr plugin list --plugin herdr-idle-inhibitor --json
 ```
 
 Read `plugin_root` from the matching entry in `result.plugins`.
-Use the same Herdr configuration as the installation. `herdr plugin config-dir` reports a separate settings directory.
+Use the same Herdr configuration selection as the installation. `herdr plugin config-dir` can create the plugin config directory, so do not use it from a read-only status check.
 Look up the path again after an update: Herdr can register a different directory even when the version number stays the same.
 
 ### Linux and macOS
@@ -61,7 +61,7 @@ All top-level fields listed below are required, including explicit `null` values
 | `available` | boolean | A live compatible monitor answered this query. It does not mean observation is complete or inhibition is effective. |
 | `error` | issue or null | Query-level failure only. A live backend/observation problem belongs in diagnostics and does not make the query unavailable. |
 | `monitor` | object or null | Instance identity and evaluation metadata. |
-| `control` | object or null | Current shared Pause state and its persistence status. |
+| `control` | object or null | Current Pause state for the selected Herdr configuration and whether it was saved. |
 | `observation` | object | Work and confidence; remains present with unknown/null values when unavailable. |
 | `inhibition` | object | Desired policy and separately reported native facts. |
 | `diagnostics` | object or null | Non-sensitive issues, static known limitations, and per-instance counters. |
@@ -79,15 +79,15 @@ An **issue** is `{ "code": "stable_machine_code", "message": "Human-readable exp
 - `snapshot_seq`: local controller evaluation sequence. It resets with the instance; it is not a Herdr event cursor or persistent revision.
 - `evaluated_at_unix_ms`: wall-clock correlation time of that evaluation. Clock adjustments can move it backward; it is not used for freshness decisions.
 
-`control` contains `paused: boolean` and `pause_persisted: boolean`. `pause_persisted = false` reports a live Pause that could not be saved; a restart can restore the previous saved setting. A successful persisted Pause remains until an explicit Resume. Pause never means agents stopped working.
+`control` contains `paused: boolean` and `pause_persisted: boolean` for the selected Herdr configuration. `pause_persisted = false` reports a live Pause that could not be saved; a restart restores the last successfully saved setting. Pause never means agents stopped working.
 
 ### Observation
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `scope` | string | `registered_local_herdr_roots_and_endpoints`. Never implies remote machines, other OS users, or exhaustive discovery of unregistered custom roots. |
+| `scope` | string | `registered_local_herdr_roots_and_endpoints` (the unchanged v1 scope label); observations are limited to the selected Herdr configuration. Never implies remote machines, other OS users, or exhaustive discovery of unregistered custom roots. |
 | `work` | `working`, `none`, or `unknown` | Defined below; never infer it from inhibitor ownership. |
-| `complete` | boolean | Known discovery roots are current/successful, all relevant running endpoints have current valid snapshots, and no unclassified/unknown agent status remains. Completeness is relative to the declared scope. |
+| `complete` | boolean | Discovery within the selected Herdr configuration is current/successful, all relevant running endpoints have current valid snapshots, and no unclassified/unknown agent status remains. Completeness is relative to the declared scope. |
 | `working_agents_observed` | nonnegative integer or null | Deduplicated fresh `working` terminals. With incomplete observation it is a lower bound, not an exact machine-wide total. Null when the monitor is unavailable. |
 | `servers_tracked` | nonnegative integer or null | Endpoints under active observation, including bounded disconnected/uncertain retention; confirmed stopped/retired endpoints are excluded. Not a count of workspaces, attached clients, or proven live processes. |
 | `servers_current` | nonnegative integer or null | Endpoints with current successful snapshots. |

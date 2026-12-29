@@ -6,7 +6,6 @@ use std::{io::Write, path::PathBuf};
 pub struct Config {
     pub paused: bool,
     pub release_delay_secs: u64,
-    pub additional_endpoints: Vec<String>,
     pub linux: Linux,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +29,6 @@ impl Default for Config {
         Self {
             paused: false,
             release_delay_secs: 5,
-            additional_endpoints: vec![],
             linux: Linux::default(),
         }
     }
@@ -53,10 +51,6 @@ impl Config {
             ),
             "invalid backend"
         );
-        anyhow::ensure!(self.additional_endpoints.len() <= 128, "too many endpoints");
-        for e in &self.additional_endpoints {
-            crate::herdr::discovery::validate_endpoint(e)?;
-        }
         Ok(())
     }
 }
@@ -96,8 +90,7 @@ pub(crate) struct IoCounts {
     pub writes: u64,
 }
 
-/// The values used by the monitor, without cloning the configured endpoint
-/// list on every evaluation. A failed reload may leave valid settings in use.
+/// The values used by the monitor. A failed reload may leave valid settings in use.
 pub struct EffectiveSettings<'a> {
     pub valid: bool,
     pub error: Option<&'a str>,
@@ -159,27 +152,8 @@ impl ConfigStore {
         }
     }
 
-    /// Owned copy for detailed replies, including the original endpoint spellings.
     pub fn snapshot(&self) -> Config {
         self.config.clone()
-    }
-
-    pub(crate) fn unsaved_pause(&self) -> Option<bool> {
-        (!self.pause_persisted).then_some(self.config.paused)
-    }
-
-    pub(crate) fn additional_endpoints(&self) -> impl Iterator<Item = String> + '_ {
-        // Resolve each time: an alias can be retargeted without editing the config.
-        // Keep the configured address if its parent cannot currently be resolved.
-        let mut seen = std::collections::BTreeSet::new();
-        self.config
-            .additional_endpoints
-            .iter()
-            .filter(move |e| seen.insert(*e))
-            .map(|endpoint| {
-                crate::herdr::discovery::normalize_endpoint(endpoint)
-                    .unwrap_or_else(|_| endpoint.clone())
-            })
     }
 
     /// Called only by the monitor's timer, never by a status query.
@@ -380,13 +354,6 @@ impl ConfigStore {
             self.error = Some(error.to_string());
         }
         result
-    }
-    /// Carry an explicitly unsaved Pause through an update without writing settings.
-    pub fn inherit_pause(&mut self, paused: bool) {
-        if self.config.paused != paused {
-            self.config.paused = paused;
-            self.pause_persisted = false;
-        }
     }
     pub fn set_paused(&mut self, paused: bool) -> anyhow::Result<()> {
         let mut c = self.config.clone();
@@ -704,7 +671,8 @@ mod tests {
                     && !message.contains("private_key")
             );
             assert_eq!(store.config.release_delay_secs, 5);
-            assert_eq!(store.unsaved_pause(), Some(true));
+            assert!(store.config.paused);
+            assert!(!store.pause_persisted);
         }
         let before = store.io;
         assert!(!store.poll(6000).unwrap());
@@ -773,18 +741,16 @@ mod tests {
     }
 
     #[test]
-    fn deletion_restores_current_preferences_and_unsaved_pause_without_reading() {
+    fn deletion_restores_preferences_and_unsaved_pause_after_failed_save() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/config.toml");
         let mut store = ConfigStore::open(path.clone());
         let mut config = store.config.clone();
         config.release_delay_secs = 7;
-        config
-            .additional_endpoints
-            .push(dir.path().join("extra.sock").to_string_lossy().into_owned());
         config.linux.backend = "kde".into();
         store.apply(config).unwrap();
-        store.inherit_pause(true);
+        std::fs::write(&path, "paused = false\nrelease_delay_secs = 9\n").unwrap();
+        assert!(store.set_paused(true).is_err());
         assert!(!store.pause_persisted);
         let expected = store.config.clone();
         let before = store.io;

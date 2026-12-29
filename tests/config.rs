@@ -2,14 +2,66 @@ use herdr_idle_inhibitor::runtime::config::{Config, ConfigStore, SettingsPatch};
 #[test]
 fn strict_config_and_defaults() {
     assert_eq!(Config::default().release_delay_secs, 5);
+    let endpoint = std::env::temp_dir()
+        .join("agent.sock")
+        .to_string_lossy()
+        .into_owned();
+    let populated = format!("additional_endpoints = [{}]", toml::Value::String(endpoint));
     for text in [
         "bogus = true",
         "release_delay_secs = 61",
         "release_delay_secs = -1",
+        "additional_endpoints = []",
+        populated.as_str(),
         "additional_endpoints = ['ssh://host']",
         "[linux]\nbackend = 'sleep'",
     ] {
         assert!(Config::parse(text).is_err(), "accepted {text}");
+    }
+}
+#[test]
+fn removed_additional_endpoints_are_rejected_at_startup_and_reload() {
+    let endpoint = std::env::temp_dir()
+        .join("agent.sock")
+        .to_string_lossy()
+        .into_owned();
+    let populated = format!(
+        "additional_endpoints = [{}]\n",
+        toml::Value::String(endpoint)
+    );
+    for old in ["additional_endpoints = []\n".to_owned(), populated] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, &old).unwrap();
+        let mut store = ConfigStore::open(path.clone());
+        assert!(!store.effective().valid, "accepted startup file {old:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+
+        let corrected = "paused = true\nrelease_delay_secs = 7\n[linux]\nbackend = 'gnome'\n";
+        std::fs::write(&path, corrected).unwrap();
+        store.reload().unwrap();
+        assert!(store.effective().valid);
+        assert!(store.effective().paused);
+        assert_eq!(store.effective().release_delay_secs, 7);
+
+        let invalid_reload = format!("{old}paused = false\n");
+        std::fs::write(&path, &invalid_reload).unwrap();
+        assert!(store.reload().is_err(), "accepted reload file {old:?}");
+        assert!(store.effective().paused, "reload discarded saved Pause");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid_reload);
+
+        std::fs::write(&path, corrected).unwrap();
+        store.reload().unwrap();
+        store
+            .apply_settings(SettingsPatch {
+                release_delay_secs: Some(9),
+                linux_backend: Some("kde".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("additional_endpoints"));
+        assert_eq!(Config::parse(&saved).unwrap(), store.snapshot());
     }
 }
 #[test]

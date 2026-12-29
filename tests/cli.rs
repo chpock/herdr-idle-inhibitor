@@ -8,31 +8,74 @@ use herdr_idle_inhibitor::runtime::{
     ipc::{self, Operation},
     paths::Paths,
 };
-use std::{process::Command, time::Duration};
-#[tokio::test]
+use std::{ffi::OsString, path::Path, process::Command, time::Duration};
+
+struct ScopedPathsEnvironment(Vec<(&'static str, Option<OsString>)>);
+
+impl ScopedPathsEnvironment {
+    fn install(home: &Path, config_home: &Path, state_home: &Path, plugin_config: &Path) -> Self {
+        let names = [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "HERDR_PLUGIN_CONFIG_DIR",
+            "HERDR_PLUGIN_STATE_DIR",
+            "HERDR_IDLE_INHIBITOR_CONFIG",
+            "HERDR_IDLE_INHIBITOR_STATE",
+        ];
+        let saved = names
+            .into_iter()
+            .map(|name| (name, std::env::var_os(name)))
+            .collect();
+        // The integration test uses one scoped environment and restores it on drop.
+        unsafe {
+            std::env::set_var("HOME", home);
+            std::env::set_var("XDG_CONFIG_HOME", config_home);
+            std::env::set_var("XDG_STATE_HOME", state_home);
+            std::env::set_var("HERDR_PLUGIN_CONFIG_DIR", plugin_config);
+            std::env::remove_var("HERDR_PLUGIN_STATE_DIR");
+            std::env::remove_var("HERDR_IDLE_INHIBITOR_CONFIG");
+            std::env::remove_var("HERDR_IDLE_INHIBITOR_STATE");
+        }
+        Self(saved)
+    }
+}
+
+impl Drop for ScopedPathsEnvironment {
+    fn drop(&mut self) {
+        for (name, value) in &self.0 {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
     let mut diagnostics = Diagnostics::new(fixtures::tempdir(), None);
     let directory = diagnostics.path().to_owned();
+    let home = directory.join("home");
+    let config_home = directory.join("config");
+    let state_home = directory.join("state");
+    let plugin_config = directory.join("plugin-config");
+    let _paths_environment =
+        ScopedPathsEnvironment::install(&home, &config_home, &state_home, &plugin_config);
     let binary = env!("CARGO_BIN_EXE_herdr-idle-inhibitor");
     let command = || {
         let mut c = Command::new(binary);
-        c.env("XDG_CONFIG_HOME", directory.as_path().join("config"))
-            .env("XDG_STATE_HOME", directory.as_path().join("state"));
-        c.env(
-            "HERDR_IDLE_INHIBITOR_CONFIG",
-            directory.as_path().join("config/config.toml"),
-        )
-        .env(
-            "HERDR_IDLE_INHIBITOR_STATE",
-            directory.as_path().join("state"),
-        );
         for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().starts_with("HERDR_")
-                && !k.to_string_lossy().starts_with("HERDR_IDLE_INHIBITOR_")
-            {
+            if k.to_string_lossy().starts_with("HERDR_") {
                 c.env_remove(k);
             }
         }
+        c.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_STATE_HOME", &state_home)
+            .env("HERDR_PLUGIN_CONFIG_DIR", &plugin_config);
         c
     };
     let before = command().args(["status", "--json"]).output().unwrap();
@@ -72,6 +115,13 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
         );
         assert!(!directory.as_path().join("config").exists());
         assert!(!directory.as_path().join("state").exists());
+    }
+    #[cfg(unix)]
+    {
+        // Herdr, not the monitor, owns the plugin settings directory.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(&plugin_config).unwrap();
+        std::fs::set_permissions(&plugin_config, std::fs::Permissions::from_mode(0o750)).unwrap();
     }
     for _ in 0..4 {
         diagnostics
@@ -135,6 +185,16 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
     assert_eq!(paused.status["control"]["paused"], true);
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+        let path = plugin_config.join("config.toml");
+        let settings = std::fs::read_to_string(&path).unwrap();
+        let saved = herdr_idle_inhibitor::runtime::config::Config::parse(&settings).unwrap();
+        assert!(saved.paused);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&plugin_config), 0o750);
+        // The process umask may further restrict the default 0600 file.
+        assert_eq!(mode(&path) & !0o600, 0);
+
         let before_popup = ipc::query(&endpoint, Operation::GetStatus { details: true })
             .await
             .unwrap();
@@ -158,15 +218,7 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
                 "SHOW induced {key}"
             );
         }
-        assert!(
-            after_popup
-                .details
-                .unwrap()
-                .runtime
-                .unwrap()
-                .registrations
-                .is_empty()
-        );
+        assert!(after_popup.details.unwrap().servers.is_empty());
 
         // Only the separately named START action may register and refresh this root.
         let manifest: toml::Value = toml::from_str(include_str!("../herdr-plugin.toml")).unwrap();
@@ -178,6 +230,8 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
             .expect("an explicit start action must be available independently of SHOW");
         let arguments = directory.as_path().join("popup-arguments");
         std::fs::remove_file(&arguments).unwrap();
+        let _server = std::os::unix::net::UnixListener::bind(directory.join("herdr.sock")).unwrap();
+        let _second = std::os::unix::net::UnixListener::bind(directory.join("new.sock")).unwrap();
         let started = command()
             .args(
                 start["command"].as_array().unwrap()[1..]
@@ -212,22 +266,14 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
             after_start.status["diagnostics"]["counters"]["native_releases"],
             0
         );
-        let registrations = after_start.details.unwrap().runtime.unwrap().registrations;
-        assert_eq!(registrations.len(), 1);
-        assert_eq!(registrations[0].plugin_root, directory.as_path());
+        let servers = after_start.details.unwrap().servers;
+        assert_eq!(servers.len(), 1);
         assert_eq!(
-            registrations[0].endpoint,
-            directory.as_path().join("herdr.sock").to_str().unwrap()
+            servers[0].endpoint,
+            directory.join("herdr.sock").to_str().unwrap()
         );
-        // During installation the checkout is reserved, but a live owner can
-        // still acknowledge a hook and include it in any later handover.
+        // Hooks are delivered to the live owner, never exported for replay.
         let paths = Paths::get().unwrap();
-        let publication = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(paths.runtime.join("update.lock"))
-            .unwrap();
-        publication.try_lock().unwrap();
         let hook = |socket: &str| {
             let result = command()
                 .arg("_ensure")
@@ -243,41 +289,22 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
             );
         };
         hook("herdr.sock");
-        let pending = paths.runtime.join("pending");
-        assert!(!pending.exists(), "already registered before publication");
+        assert!(!paths.runtime.join("pending").exists());
         hook("new.sock");
         hook("new.sock");
         let reply = ipc::query(&endpoint, Operation::GetStatus { details: true })
             .await
             .unwrap();
-        assert!(
-            reply
-                .details
-                .unwrap()
-                .runtime
-                .unwrap()
-                .registrations
-                .iter()
-                .any(|r| r.endpoint.ends_with("new.sock"))
-        );
-        // If the owner exits independently, the updater can only restart
-        // from its earlier snapshot. Protect the new address until replay.
-        let files = std::fs::read_dir(&pending)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(files.len(), 1);
-        let record: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(files[0].path()).unwrap()).unwrap();
+        let servers = reply.details.unwrap().servers;
+        assert_eq!(servers.len(), 2);
         assert_eq!(
-            record["endpoint"],
-            directory.join("new.sock").to_str().unwrap()
+            servers
+                .iter()
+                .filter(|s| s.endpoint.ends_with("new.sock"))
+                .count(),
+            1
         );
-        publication.unlock().unwrap();
-        herdr_idle_inhibitor::runtime::update::replay_pending(&paths)
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 0);
+        assert!(!paths.runtime.join("pending").exists());
     }
     diagnostics.record(
         "phase",
@@ -292,15 +319,8 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
     assert_eq!(after.status.code(), Some(3));
     #[cfg(unix)]
     {
-        // The new process can bind its socket before it starts servicing
-        // requests. A hook that times out in this window still needs delivery.
+        // A hook that nobody acknowledged must fail, not persist an address.
         let paths = Paths::get().unwrap();
-        let publication = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(paths.runtime.join("update.lock"))
-            .unwrap();
-        publication.try_lock().unwrap();
         let _starting = herdr_idle_inhibitor::runtime::singleton::Owner::claim(paths.clone())
             .unwrap()
             .unwrap();
@@ -313,22 +333,7 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
             .output()
             .unwrap();
         assert!(!hook.status.success());
-        assert!(
-            String::from_utf8_lossy(&hook.stderr).contains("Update in progress"),
-            "{}",
-            String::from_utf8_lossy(&hook.stderr)
-        );
-        let pending = paths.runtime.join("pending");
-        let files = std::fs::read_dir(&pending)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(files.len(), 1);
-        let registration: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(files[0].path()).unwrap()).unwrap();
-        assert_eq!(registration["endpoint"], late.to_str().unwrap());
-        std::fs::remove_file(files[0].path()).unwrap();
-        std::fs::remove_dir(pending).unwrap();
+        assert!(!paths.runtime.join("pending").exists());
     }
 }
 

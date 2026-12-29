@@ -56,12 +56,20 @@ pub(super) async fn qualify(kind: &Kind) -> anyhow::Result<()> {
     );
     Ok(())
 }
+fn kde_reason(tag: Option<String>) -> String {
+    match tag {
+        Some(tag) => format!("{REASON} ({tag})"),
+        None => REASON.to_owned(),
+    }
+}
+
 pub struct Resource {
     conn: Option<Connection>,
     kind: Kind,
     service_owner: String,
     cookie: Option<u32>,
     fd: Option<OwnedFd>,
+    reason: String,
     kde_confirmed: bool,
 }
 impl Resource {
@@ -77,6 +85,21 @@ impl Resource {
         Self::acquire_on(kind, conn).await
     }
     async fn acquire_on(kind: &Kind, conn: Connection) -> anyhow::Result<Self> {
+        // PowerDevil lists requests by application and reason, without the
+        // cookie. Keep this pair stable for saved blocks but distinct across
+        // Herdr configurations sharing the same desktop.
+        let reason = if *kind == Kind::Kde {
+            kde_reason(crate::runtime::paths::kde_config_tag()?)
+        } else {
+            REASON.to_owned()
+        };
+        Self::acquire_with_reason(kind, conn, reason).await
+    }
+    async fn acquire_with_reason(
+        kind: &Kind,
+        conn: Connection,
+        reason: String,
+    ) -> anyhow::Result<Self> {
         let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             let (service, path, iface) = spec(kind);
             let service_owner = owner(&conn, service).await?;
@@ -84,7 +107,7 @@ impl Resource {
             let (cookie, fd) = match kind {
                 Kind::Hypridle => {
                     let fd: OwnedFd = proxy
-                        .call("Inhibit", &("idle", APP_ID, REASON, "block"))
+                        .call("Inhibit", &("idle", APP_ID, reason.as_str(), "block"))
                         .await?;
                     // SAFETY: descriptor is live and uniquely owned; CLOEXEC prevents child inheritance.
                     unsafe {
@@ -96,14 +119,22 @@ impl Resource {
                     (None, Some(fd))
                 }
                 Kind::Gnome => (
-                    Some(proxy.call("Inhibit", &(APP_ID, 0u32, REASON, 4u32)).await?),
+                    Some(
+                        proxy
+                            .call("Inhibit", &(APP_ID, 0u32, reason.as_str(), 4u32))
+                            .await?,
+                    ),
                     None,
                 ),
                 Kind::Kde => {
                     let _: Vec<KdeRow> = proxy.get_property("RequestedInhibitions").await?;
                     let _: Vec<KdeRow> = proxy.get_property("ActiveInhibitions").await?;
                     (
-                        Some(proxy.call("AddInhibition", &(1u32, APP_ID, REASON)).await?),
+                        Some(
+                            proxy
+                                .call("AddInhibition", &(1u32, APP_ID, reason.as_str()))
+                                .await?,
+                        ),
                         None,
                     )
                 }
@@ -119,6 +150,7 @@ impl Resource {
                 service_owner,
                 cookie,
                 fd,
+                reason,
                 kde_confirmed: false,
             }),
             other => {
@@ -145,7 +177,13 @@ impl Resource {
                 let p = Proxy::new(conn, self.service_owner.as_str(), path, iface).await?;
                 let requested: Vec<KdeRow> = p.get_property("RequestedInhibitions").await?;
                 let active: Vec<KdeRow> = p.get_property("ActiveInhibitions").await?;
-                Ok(super::kde_state(&requested, &active, &mut self.kde_confirmed)?.into())
+                Ok(super::kde_state_for_reason(
+                    &requested,
+                    &active,
+                    &self.reason,
+                    &mut self.kde_confirmed,
+                )?
+                .into())
             } else {
                 Ok("accepted".into())
             }
@@ -1004,12 +1042,14 @@ mod tests {
     struct Kde {
         calls: Arc<Mutex<Vec<u32>>>,
         flags: Arc<std::sync::atomic::AtomicU32>,
+        reason: Arc<Mutex<Option<String>>>,
     }
     #[zbus::interface(name = "org.kde.Solid.PowerManagement.PolicyAgent")]
     impl Kde {
         fn add_inhibition(&self, types: u32, app: &str, reason: &str) -> u32 {
             assert_eq!(app, APP_ID);
-            assert_eq!(reason, REASON);
+            assert!(reason.starts_with(REASON));
+            *self.reason.lock().unwrap() = Some(reason.into());
             self.calls.lock().unwrap().push(types);
             9
         }
@@ -1020,16 +1060,21 @@ mod tests {
         #[zbus(property)]
         fn requested_inhibitions(&self) -> Vec<KdeRow> {
             if self.flags.load(Ordering::SeqCst) == u32::MAX {
-                vec![]
-            } else {
-                vec![(
-                    "sleep".into(),
-                    APP_ID.into(),
-                    REASON.into(),
-                    "block".into(),
-                    self.flags.load(Ordering::SeqCst),
-                )]
+                return vec![];
             }
+            let reason = self
+                .reason
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| REASON.into());
+            vec![(
+                "sleep".into(),
+                APP_ID.into(),
+                reason,
+                "block".into(),
+                self.flags.load(Ordering::SeqCst),
+            )]
         }
         #[zbus(property)]
         fn active_inhibitions(&self) -> Vec<KdeRow> {
@@ -1039,6 +1084,117 @@ mod tests {
                 vec![]
             }
         }
+    }
+    struct KdeRequests {
+        requests: Arc<Mutex<Vec<(u32, KdeRow)>>>,
+    }
+    #[zbus::interface(name = "org.kde.Solid.PowerManagement.PolicyAgent")]
+    impl KdeRequests {
+        fn add_inhibition(&self, types: u32, app: &str, reason: &str) -> u32 {
+            assert_eq!(types, 1);
+            assert_eq!(app, APP_ID);
+            let mut requests = self.requests.lock().unwrap();
+            let cookie = requests.len() as u32 + 1;
+            requests.push((
+                cookie,
+                ("sleep".into(), app.into(), reason.into(), "block".into(), 3),
+            ));
+            cookie
+        }
+        fn release_inhibition(&self, cookie: u32) {
+            self.requests
+                .lock()
+                .unwrap()
+                .retain(|(id, _)| *id != cookie);
+        }
+        #[zbus(property)]
+        fn requested_inhibitions(&self) -> Vec<KdeRow> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, row)| row.clone())
+                .collect()
+        }
+        #[zbus(property)]
+        fn active_inhibitions(&self) -> Vec<KdeRow> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, row)| row.4 & 1 != 0)
+                .map(|(_, row)| row.clone())
+                .collect()
+        }
+    }
+    #[test]
+    fn kde_only_labels_nonstandard_configurations() {
+        assert_eq!(kde_reason(None), REASON);
+        assert_eq!(
+            kde_reason(Some("a91c42e70b35".into())),
+            format!("{REASON} (a91c42e70b35)")
+        );
+    }
+    #[tokio::test]
+    async fn kde_resources_do_not_claim_sibling_request_state() {
+        let bus = Bus::start();
+        let service = bus.connect().await;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        service
+            .object_server()
+            .at(
+                "/org/kde/Solid/PowerManagement/PolicyAgent",
+                KdeRequests {
+                    requests: requests.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        service
+            .request_name("org.kde.Solid.PowerManagement")
+            .await
+            .unwrap();
+        // PowerDevil remembers the application and reason across requests.
+        let mut previous = Resource::acquire_on(&Kind::Kde, bus.connect().await)
+            .await
+            .unwrap();
+        let saved_reason = requests.lock().unwrap()[0].1.2.clone();
+        previous.release().await.unwrap();
+        let mut first = Resource::acquire_on(&Kind::Kde, bus.connect().await)
+            .await
+            .unwrap();
+        let mut second = Resource::acquire_with_reason(
+            &Kind::Kde,
+            bus.connect().await,
+            kde_reason(Some("a91c42e70b35".into())),
+        )
+        .await
+        .unwrap();
+        let reasons = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, row)| row.2.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(reasons[0], saved_reason);
+        assert_eq!(first.state().await.unwrap(), "accepted");
+        assert_eq!(second.state().await.unwrap(), "accepted");
+
+        let first_cookie = requests.lock().unwrap()[0].0;
+        requests
+            .lock()
+            .unwrap()
+            .retain(|(cookie, _)| *cookie != first_cookie);
+        assert!(
+            first.state().await.is_err(),
+            "the sibling's remaining request must not keep this resource accepted"
+        );
+        assert_eq!(second.state().await.unwrap(), "accepted");
+        assert_ne!(reasons[0], reasons[1]);
+
+        first.release().await.unwrap();
+        second.release().await.unwrap();
+        assert!(requests.lock().unwrap().is_empty());
     }
     #[tokio::test]
     async fn logind_requests_idle_only_and_fd_is_close_on_exec() {
@@ -1156,6 +1312,7 @@ mod tests {
                 Kde {
                     calls: calls.clone(),
                     flags: flags.clone(),
+                    reason: Arc::new(Mutex::new(None)),
                 },
             )
             .await

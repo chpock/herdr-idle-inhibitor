@@ -17,6 +17,7 @@ const ROOT_ENV: &[&str] = &[
 #[serde(deny_unknown_fields)]
 pub struct Registration {
     pub endpoint: String,
+    pub socket_id: Option<super::protocol::SocketId>,
     pub herdr_bin: PathBuf,
     pub plugin_root: PathBuf,
     pub env: BTreeMap<String, String>,
@@ -25,11 +26,14 @@ pub struct Registration {
 }
 impl Registration {
     pub fn from_env() -> anyhow::Result<Self> {
-        Self::for_root(
+        let mut registration = Self::for_root(
             std::env::var("HERDR_BIN_PATH")?.into(),
             std::env::var("HERDR_PLUGIN_ROOT")?.into(),
             std::env::var("HERDR_SOCKET_PATH")?,
-        )
+        )?;
+        // Capture before a hook can queue behind a concurrent restart.
+        registration.socket_id = Some(super::protocol::SocketId::read(&registration.endpoint)?);
+        Ok(registration)
     }
     pub fn for_root(
         herdr_bin: PathBuf,
@@ -37,6 +41,7 @@ impl Registration {
         endpoint: String,
     ) -> anyhow::Result<Self> {
         let r = Self {
+            socket_id: None,
             endpoint,
             herdr_bin,
             plugin_root,
@@ -59,18 +64,6 @@ impl Registration {
         Ok(())
     }
 
-    // A previously accepted endpoint can still answer while its discovery
-    // CLI is missing. Retain the exact root and retry only its absolute path.
-    pub(crate) fn validate_inherited(&self) -> anyhow::Result<()> {
-        self.validate_fields()?;
-        match std::fs::metadata(&self.herdr_bin) {
-            Ok(metadata) => anyhow::ensure!(metadata.is_file(), "Herdr binary must be a file"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
-    }
-
     fn validate_fields(&self) -> anyhow::Result<()> {
         validate_endpoint(&self.endpoint)?;
         anyhow::ensure!(
@@ -89,8 +82,6 @@ impl Registration {
             self.env.values().all(|s| s.len() < 32768),
             "oversized registration"
         );
-        // A queued registration can supply the first monitor's environment.
-        // Reject invalid OS strings before it can select the session.
         anyhow::ensure!(
             !self.desktop.contains('\0')
                 && !self.bus.as_deref().is_some_and(|s| s.contains('\0'))
@@ -99,10 +90,6 @@ impl Registration {
         );
         Ok(())
     }
-    pub fn root_key(&self) -> String {
-        format!("{}:{:?}", self.herdr_bin.display(), self.env)
-    }
-
     pub(crate) async fn running_endpoints(&self) -> anyhow::Result<Vec<String>> {
         let bytes =
             bounded_command(&self.herdr_bin, &["session", "list", "--json"], &self.env).await?;
@@ -117,18 +104,6 @@ impl Registration {
             }
         }
         Ok(running)
-    }
-
-    pub(crate) async fn running_registrations(&self) -> anyhow::Result<Vec<Self>> {
-        Ok(self
-            .running_endpoints()
-            .await?
-            .into_iter()
-            .map(|endpoint| Self {
-                endpoint,
-                ..self.clone()
-            })
-            .collect())
     }
 }
 
@@ -251,10 +226,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn inheritance_only_tolerates_a_missing_file_at_the_original_absolute_path() {
+    fn live_registrations_require_a_valid_cli_environment_and_endpoint() {
         let dir = crate::fixtures::tempdir();
         let socket = dir.path().join("peer.sock");
         let mut r = super::Registration {
+            socket_id: None,
             endpoint: socket.to_string_lossy().into_owned(),
             herdr_bin: dir.path().join("absent"),
             plugin_root: dir.path().into(),
@@ -263,17 +239,18 @@ mod tests {
             bus: None,
         };
         assert!(r.validate().is_err());
-        r.validate_inherited().unwrap();
+        r.herdr_bin = std::env::current_exe().unwrap();
+        r.validate().unwrap();
         r.env.insert("PATH".into(), "replacement".into());
-        assert!(r.validate_inherited().is_err());
+        assert!(r.validate().is_err());
         r.env.clear();
         r.endpoint = "https://remote".into();
-        assert!(r.validate_inherited().is_err());
+        assert!(r.validate().is_err());
         r.endpoint = socket.to_string_lossy().into_owned();
         r.herdr_bin = "herdr".into();
-        assert!(r.validate_inherited().is_err());
+        assert!(r.validate().is_err());
         r.herdr_bin = dir.path().into();
-        assert!(r.validate_inherited().is_err());
+        assert!(r.validate().is_err());
     }
 
     #[test]

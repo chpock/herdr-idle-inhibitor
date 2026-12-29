@@ -179,6 +179,7 @@ async fn direct_publication_checks_id_and_error_without_requiring_a_result_tag()
         .to_string_lossy()
         .into_owned();
     let listener = peer::listen(&endpoint);
+    let endpoint = super::protocol::Peer::capture(endpoint);
     let root = dir.path().to_str().unwrap();
     let plugin = json!({"plugin_id":"herdr-idle-inhibitor","enabled":false,"plugin_root":root,
         "source":{"resolved_commit":"abc","extra":true}});

@@ -1,112 +1,34 @@
-//! Windows checkout replacement must not retain mapped source images or CWD handles.
-//! New popups cooperate via update.lock. The one-time compatibility fallback only
-//! closes current-user processes whose queried image is an exact installed binary.
-use std::path::{Path, PathBuf};
-use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
-    System::{
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
-        },
-        Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-            QueryFullProcessImageNameW, TerminateProcess,
-        },
-    },
-};
+//! Herdr 0.9.3 moves the old checkout as soon as the build command exits.
+//! Give this registry's popups time to notice update.lock. Another registry
+//! can use the very same executable, so never identify clients by image path.
+use std::{io, path::Path, time::Duration};
 
-struct Handle(HANDLE);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-fn equivalent(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy()),
-        _ => false,
-    }
-}
-fn clients(images: &[PathBuf]) -> anyhow::Result<Vec<Handle>> {
-    // SAFETY: ToolHelp writes initialized, correctly sized Win32 structures.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    anyhow::ensure!(
-        snapshot != INVALID_HANDLE_VALUE,
-        "cannot inspect installed Windows clients"
-    );
-    let snapshot = Handle(snapshot);
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) };
-    let own_sid = crate::local::windows::sid(None)?;
-    let mut matching = vec![];
-    while more != 0 {
-        if entry.th32ProcessID != std::process::id() {
-            let raw = unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-                    0,
-                    entry.th32ProcessID,
-                )
-            };
-            if !raw.is_null() {
-                let handle = Handle(raw);
-                let mut path = vec![0u16; 32768];
-                let mut length = path.len() as u32;
-                if unsafe {
-                    QueryFullProcessImageNameW(handle.0, 0, path.as_mut_ptr(), &mut length)
-                } != 0
-                {
-                    let path = PathBuf::from(String::from_utf16_lossy(&path[..length as usize]));
-                    if images.iter().any(|image| equivalent(image, &path))
-                        && crate::local::windows::sid(Some(entry.th32ProcessID))
-                            .is_ok_and(|sid| sid == own_sid)
-                    {
-                        // Keep the validated process handle, not a PID to reopen later.
-                        matching.push(handle);
-                    }
-                }
-            }
-        }
-        more = unsafe { Process32NextW(snapshot.0, &mut entry) };
-    }
-    Ok(matching)
+pub(super) fn sharing_violation(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    matches!(
+        error.raw_os_error().map(|e| e as u32),
+        Some(ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
+    )
 }
 
-pub async fn close_installed_clients(images: &[PathBuf]) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+pub(super) async fn wait_for_release(image: &Path) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        let matching = clients(images)?;
-        if matching.is_empty() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            for handle in matching {
-                // SAFETY: this exact handle was verified as our installed image
-                // and current user. The already retired monitor released power first.
+        // Opening for write (without truncation) detects a mapped executable.
+        // A missing image is normal when repairing an incomplete installation.
+        match std::fs::OpenOptions::new().write(true).open(image) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if sharing_violation(&e) || e.kind() == io::ErrorKind::PermissionDenied => {
                 anyhow::ensure!(
-                    unsafe { TerminateProcess(handle.0, 0) } != 0,
-                    "cannot close an installed Windows client"
+                    tokio::time::Instant::now() < deadline,
+                    "installed executable is busy or not writable; close its popups and retry: {e}"
                 );
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            break;
+            Err(e) => return Err(e.into()),
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !clients(images)?.is_empty() {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "installed Windows clients did not exit"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -133,7 +55,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn replacement_closes_only_current_user_exact_installed_images_and_releases_cwd() {
+    async fn replacement_waits_for_cooperative_exit_without_closing_other_clients() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("installed");
         let cache = dir.path().join("private-cache");
@@ -161,7 +83,7 @@ mod tests {
                 Command::new(executable)
                     .arg(&marker)
                     .current_dir(folder)
-                    .stdin(Stdio::null())
+                    .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
@@ -174,8 +96,15 @@ mod tests {
             std::fs::rename(&root, &moved).is_err(),
             "fixture must really lock the checkout directory"
         );
-        close_installed_clients(&[image]).await.unwrap();
-        assert!(children.0[0].try_wait().unwrap().is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), wait_for_release(&image))
+                .await
+                .is_err()
+        );
+        assert!(children.0[0].try_wait().unwrap().is_none());
+        drop(children.0[0].stdin.take());
+        wait_for_release(&image).await.unwrap();
+        assert!(children.0[0].wait().unwrap().success());
         assert!(
             children.0[1].try_wait().unwrap().is_none(),
             "cached monitor must not be terminated"

@@ -6,7 +6,7 @@ fn controller(dir: &std::path::Path) -> Controller {
         runtime: dir.join("runtime"),
         endpoint: dir.join("control.sock").to_string_lossy().into_owned(),
     };
-    let mut c = Controller::new(initial_handoff(paths)).unwrap();
+    let mut c = Controller::new(paths).unwrap();
     c.started = 0;
     c.last_tick = 0;
     c.last_useful = 0;
@@ -15,6 +15,7 @@ fn controller(dir: &std::path::Path) -> Controller {
 }
 fn registration(dir: &std::path::Path, n: &str) -> Registration {
     Registration {
+        socket_id: None,
         endpoint: dir.join(n).to_string_lossy().into_owned(),
         herdr_bin: std::env::current_exe().unwrap(),
         plugin_root: dir.into(),
@@ -23,70 +24,6 @@ fn registration(dir: &std::path::Path, n: &str) -> Registration {
         bus: std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
     }
 }
-#[test]
-fn cancelled_upgrade_keeps_the_owner_available_for_a_retry() {
-    let dir = fixtures::tempdir();
-    let mut c = controller(dir.path());
-    c.register(registration(dir.path(), "peer"), 0).unwrap();
-    let (native, _commands) = mpsc::channel(4);
-    let prepare = |reply| Incoming {
-        request: ipc::Request {
-            protocol_version: 1,
-            request_id: "retire".into(),
-            operation: Operation::PrepareUpgrade,
-        },
-        reply,
-    };
-
-    // Expiry of the connection deadline drops the receiver even if the
-    // request is still waiting in the controller's inbox.
-    let (reply, expired) = tokio::sync::oneshot::channel();
-    drop(expired);
-    c.control(prepare(reply), 10, &native);
-    assert!(c.upgrade_write.is_none());
-
-    let (reply, mut live) = tokio::sync::oneshot::channel();
-    c.control(prepare(reply), 11, &native);
-    let outgoing = live.try_recv().unwrap();
-    assert!(outgoing.reply.error.is_none());
-    let runtime = outgoing.reply.details.unwrap().runtime.unwrap();
-    assert_eq!(runtime.registrations.len(), 1);
-    outgoing.written.unwrap().send(()).unwrap();
-    c.upgrade_write.take().unwrap().try_recv().unwrap();
-}
-
-#[test]
-fn retirement_refuses_a_final_snapshot_over_the_resume_limit() {
-    let dir = fixtures::tempdir();
-    let mut c = controller(dir.path());
-    let (native, _commands) = mpsc::channel(4);
-    let prepare = |c: &mut Controller| {
-        let (reply, mut rx) = tokio::sync::oneshot::channel();
-        c.control(
-            Incoming {
-                request: ipc::Request {
-                    protocol_version: 1,
-                    request_id: "final".into(),
-                    operation: Operation::PrepareUpgrade,
-                },
-                reply,
-            },
-            10,
-            &native,
-        );
-        rx.try_recv().unwrap().reply
-    };
-    // The preparatory query succeeded. A hook can still add a registration
-    // before the controller handles the request that actually stops it.
-    for n in 0..=1024 {
-        c.register(registration(dir.path(), &format!("peer-{n}")), 0)
-            .unwrap();
-    }
-    assert!(prepare(&mut c).error.is_some());
-    assert!(c.upgrade_write.is_none());
-    assert_eq!(c.runtime_info().registrations.len(), 1025);
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn idle_desktop_selection_reports_only_current_setup_and_native_problems() {
@@ -207,75 +144,6 @@ fn idle_desktop_selection_reports_only_current_setup_and_native_problems() {
     assert_eq!(c.counters.native_releases, 0);
 }
 
-#[tokio::test]
-async fn relink_before_the_first_binary_sample_is_not_an_unchanged_baseline() {
-    let dir = fixtures::tempdir();
-    let mut c = controller(dir.path());
-    let old = crate::runtime::cache::installed(dir.path());
-    let root = dir.path().join("replacement");
-    let new = crate::runtime::cache::installed(&root);
-    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
-    std::fs::write(&old, b"old code").unwrap();
-    std::fs::write(&new, b"new code").unwrap();
-    c.source_tracker = Some(SourceTracker::new(
-        crate::runtime::cache::fingerprint(&old).unwrap(),
-        old,
-    ));
-    let r = registration(dir.path(), "a.sock");
-    let key = r.root_key();
-    c.register(r, 0).unwrap();
-    c.result(
-        ResultEvent::Root {
-            key,
-            generation: 0,
-            discovery: Ok(vec![]),
-            source_change: Some((root, false)),
-            eligibility: Ok(true),
-        },
-        1,
-    );
-    let (tx, mut rx) = mpsc::channel(8);
-    c.update_due = 0;
-    c.check_update(6000, &tx);
-    let result = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let ResultEvent::Update { candidate, .. } = result else {
-        panic!("missing update result")
-    };
-    assert!(
-        candidate.is_some(),
-        "relink before initial scan must replace loaded code"
-    );
-}
-#[test]
-fn handoff_preserves_discovered_endpoints_even_when_they_were_never_registered() {
-    let dir = fixtures::tempdir();
-    let mut c = controller(dir.path());
-    let r = registration(dir.path(), "registered.sock");
-    let key = r.root_key();
-    let discovered = dir
-        .path()
-        .join("discovered.sock")
-        .to_string_lossy()
-        .into_owned();
-    c.register(r.clone(), 0).unwrap();
-    c.roots.get_mut(&key).unwrap().endpoints =
-        BTreeSet::from([r.endpoint.clone(), discovered.clone()]);
-    let info = c.runtime_info();
-    assert_eq!(
-        info.registrations.len(),
-        2,
-        "handoff must deduplicate the known endpoint union"
-    );
-    assert!(
-        info.registrations
-            .iter()
-            .any(|v| v.endpoint == discovered && v.root_key() == key)
-    );
-}
 #[tokio::test]
 async fn startup_and_auto_reload_errors_never_publish_config_paths_or_source_lines() {
     let dir = fixtures::tempdir();
@@ -487,18 +355,19 @@ async fn failed_config_operations_remain_in_shared_status_until_successful_reloa
 }
 
 #[tokio::test]
-async fn settings_apply_together_and_do_not_discard_unsaved_pause_or_extra_endpoints() {
+async fn settings_apply_together_and_preserve_unsaved_pause() {
     let dir = fixtures::tempdir();
-    let extra = dir.path().join("extra.sock").to_string_lossy().into_owned();
-    let original = crate::runtime::config::Config {
-        additional_endpoints: vec![extra],
-        ..Default::default()
-    };
+    let original = crate::runtime::config::Config::default();
     let path = dir.path().join("config.toml");
     let text = toml::to_string(&original).unwrap();
     std::fs::write(&path, &text).unwrap();
     let mut c = controller(dir.path());
-    c.config.inherit_pause(true);
+    std::fs::write(&path, "paused = false\nrelease_delay_secs = 6\n").unwrap();
+    assert!(c.config.set_paused(true).is_err());
+    std::fs::write(&path, &text).unwrap();
+    c.config.reload().unwrap();
+    assert!(c.config.effective().paused);
+    assert!(!c.config.effective().pause_persisted);
     let (native, _) = mpsc::channel(8);
     let mut submit = |id: &str, operation| {
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -535,11 +404,11 @@ async fn settings_apply_together_and_do_not_discard_unsaved_pause_or_extra_endpo
             .reply;
         let current = reply.details.unwrap().config;
         assert!(current.paused);
-        assert_eq!(current.additional_endpoints, original.additional_endpoints);
         let saved = std::fs::read_to_string(&path).unwrap();
         if accepted {
             assert_eq!(current.release_delay_secs, 7);
             assert_eq!(current.linux.backend, "kde");
+            assert!(!saved.contains("additional_endpoints"));
             assert_eq!(
                 crate::runtime::config::Config::parse(&saved).unwrap(),
                 current
@@ -571,7 +440,6 @@ async fn wake_with_unreachable_peer(prior_work: bool) {
         .unwrap();
     let registration = registration(dir.path(), "a.sock");
     let endpoint = registration.endpoint.clone();
-    let key = registration.root_key();
     c.register(registration, 0).unwrap();
     let old = dir.path().join("old.sock").to_string_lossy().into_owned();
     let mut peer = Server::new(0, 0);
@@ -587,7 +455,6 @@ async fn wake_with_unreachable_peer(prior_work: bool) {
     c.servers.insert(old, peer);
     c.result(
         ResultEvent::Root {
-            key: key.clone(),
             generation: 0,
             discovery: Ok(vec![]),
             source_change: None,
@@ -642,7 +509,6 @@ async fn wake_with_unreachable_peer(prior_work: bool) {
     c.result(snapshot(0), 6);
     c.result(
         ResultEvent::Root {
-            key: key.clone(),
             generation: 0,
             discovery: Ok(vec![]),
             source_change: None,
@@ -653,11 +519,10 @@ async fn wake_with_unreachable_peer(prior_work: bool) {
     c.evaluate(6, &tx);
     assert!(commands.try_recv().is_err());
     assert_eq!(c.counters.old_results_ignored, 2);
-    let root_epoch = c.roots[&key].generation;
+    let root_epoch = c.root.as_ref().unwrap().generation;
     let server_epoch = c.servers[&endpoint].generation;
     c.result(
         ResultEvent::Root {
-            key,
             generation: root_epoch,
             discovery: Ok(vec![]),
             source_change: None,
@@ -709,22 +574,21 @@ fn a_reconnected_sleep_snapshot_must_be_applied_after_an_execution_gap() {
         })
         .unwrap();
     let r = registration(dir.path(), "gap.sock");
-    let key = r.root_key();
     let endpoint = r.endpoint.clone();
     c.register(r, 0).unwrap();
     c.power_event(backend::PowerEvent::Suspend, 1, &tx);
-    let suspended_generation = c.roots[&key].generation;
+    let suspended_generation = c.root.as_ref().unwrap().generation;
     c.power_event(backend::PowerEvent::Suspend, 2, &tx);
     assert_eq!(
-        c.roots[&key].generation, suspended_generation,
+        c.root.as_ref().unwrap().generation,
+        suspended_generation,
         "duplicate suspend restarted discovery"
     );
     c.observe_gap(10001);
     assert!(!c.suspended);
     c.result(
         ResultEvent::Root {
-            generation: c.roots[&key].generation,
-            key,
+            generation: c.root.as_ref().unwrap().generation,
             discovery: Ok(vec![]),
             source_change: None,
             eligibility: Ok(true),
@@ -782,28 +646,26 @@ fn sleep_event_before_delayed_execution_gap_must_stay_withdrawn() {
             })
             .unwrap();
         let r = registration(dir.path(), "gap.sock");
-        let key = r.root_key();
         let endpoint = r.endpoint.clone();
         c.register(r, 0).unwrap();
 
         if already_suspended {
             c.power_event(backend::PowerEvent::Suspend, 1, &tx);
         }
-        let before = c.roots[&key].generation;
+        let before = c.root.as_ref().unwrap().generation;
         c.power_event(backend::PowerEvent::Suspend, 10001, &tx);
-        let suspended_generation = c.roots[&key].generation;
+        let suspended_generation = c.root.as_ref().unwrap().generation;
         assert_eq!(suspended_generation, before + 1, "reset once for this gap");
         c.power_event(backend::PowerEvent::Suspend, 10002, &tx);
-        assert_eq!(c.roots[&key].generation, suspended_generation);
+        assert_eq!(c.root.as_ref().unwrap().generation, suspended_generation);
         c.observe_gap(10003);
         let (generation, request) = {
             let server = &c.servers[&endpoint];
             (server.generation, server.request)
         };
-        let root_generation = c.roots[&key].generation;
+        let root_generation = c.root.as_ref().unwrap().generation;
         c.result(
             ResultEvent::Root {
-                key,
                 generation: root_generation,
                 discovery: Ok(vec![]),
                 source_change: None,
@@ -848,7 +710,6 @@ fn only_an_execution_gap_beyond_the_threshold_retires_history() {
     c.register(r.clone(), 0).unwrap();
     c.result(
         ResultEvent::Root {
-            key: r.root_key(),
             generation: 0,
             discovery: Ok(vec![]),
             source_change: None,
@@ -878,17 +739,15 @@ fn only_an_execution_gap_beyond_the_threshold_retires_history() {
     assert_eq!(c.eligibility(10001), (false, false));
 }
 #[tokio::test]
-async fn registered_endpoints_survive_empty_discovery_and_handoff() {
+async fn registered_endpoints_survive_empty_discovery_in_the_live_monitor() {
     let dir = fixtures::tempdir();
     let mut c = controller(dir.path());
     let a = registration(dir.path(), "a.sock");
     let b = registration(dir.path(), "b.sock");
     c.register(a.clone(), 0).unwrap();
     c.register(b.clone(), 0).unwrap();
-    let key = a.root_key();
     c.result(
         ResultEvent::Root {
-            key: key.clone(),
             generation: 0,
             discovery: Ok(vec![]),
             source_change: None,
@@ -896,9 +755,10 @@ async fn registered_endpoints_survive_empty_discovery_and_handoff() {
         },
         1,
     );
-    assert_eq!(c.roots[&key].registered.len(), 2);
-    assert!(c.roots[&key].registered.contains(&b.endpoint));
-    assert!(c.roots[&key].endpoints.is_empty());
+    let root = c.root.as_ref().unwrap();
+    assert_eq!(root.registered.len(), 2);
+    assert!(root.registered.contains(&b.endpoint));
+    assert!(root.endpoints.is_empty());
     c.servers.get_mut(&a.endpoint).unwrap().observation.fail();
     c.servers
         .get_mut(&b.endpoint)
@@ -917,7 +777,7 @@ async fn registered_endpoints_survive_empty_discovery_and_handoff() {
 }
 #[cfg(unix)]
 #[tokio::test]
-async fn configured_alias_and_canonical_bootstrap_have_one_identity() {
+async fn discovered_alias_and_canonical_registration_have_one_identity() {
     let dir = fixtures::tempdir();
     let actual = dir.path().join("actual");
     std::fs::create_dir(&actual).unwrap();
@@ -927,34 +787,46 @@ async fn configured_alias_and_canonical_bootstrap_have_one_identity() {
         .join("alias/a.sock")
         .to_string_lossy()
         .into_owned();
-    let settings = crate::runtime::config::Config {
-        additional_endpoints: vec![alias.clone()],
-        ..Default::default()
-    };
-    std::fs::write(
-        dir.path().join("config.toml"),
-        toml::to_string(&settings).unwrap(),
-    )
-    .unwrap();
+    let canonical = crate::herdr::discovery::normalize_endpoint(&alias).unwrap();
     let mut c = controller(dir.path());
     let r = registration(&actual, "a.sock");
     c.register(r, 0).unwrap();
+    c.root.as_mut().unwrap().due = u64::MAX;
+    c.result(
+        ResultEvent::Root {
+            generation: 0,
+            discovery: Ok(vec![protocol::Peer::capture(canonical.clone())]),
+            source_change: None,
+            eligibility: Ok(true),
+        },
+        0,
+    );
     let (tx, _) = mpsc::channel(32);
     c.schedule(0, &tx);
     assert_eq!(c.servers.len(), 1);
     assert_eq!(c.snapshot_jobs.len(), 1);
-    // Filesystem changes must be visible even if the config file is unchanged.
+
     let other = dir.path().join("other");
     std::fs::create_dir(&other).unwrap();
     std::fs::remove_file(dir.path().join("alias")).unwrap();
     std::os::unix::fs::symlink(&other, dir.path().join("alias")).unwrap();
-    c.schedule(1, &tx);
-    assert!(
-        c.servers
-            .contains_key(other.join("a.sock").to_str().unwrap())
+    let redirected = crate::herdr::discovery::normalize_endpoint(&alias).unwrap();
+    c.result(
+        ResultEvent::Root {
+            generation: 0,
+            discovery: Ok(vec![protocol::Peer::capture(redirected.clone())]),
+            source_change: None,
+            eligibility: Ok(true),
+        },
+        1,
     );
-    assert_eq!(c.config.snapshot().additional_endpoints, [alias]);
-    for h in c.snapshot_jobs.values().chain(c.root_jobs.values()) {
+    c.schedule(1, &tx);
+    assert!(c.servers.contains_key(&redirected));
+    assert_eq!(
+        c.root.as_ref().unwrap().endpoints,
+        BTreeSet::from([redirected])
+    );
+    for h in c.snapshot_jobs.values().chain(c.root_job.iter()) {
         h.abort();
     }
 }
@@ -964,11 +836,9 @@ async fn queued_pre_gap_results_are_invalidated_before_tick() {
     let mut c = controller(dir.path());
     let r = registration(dir.path(), "a.sock");
     let e = r.endpoint.clone();
-    let key = r.root_key();
     c.register(r, 0).unwrap();
     c.result(
         ResultEvent::Root {
-            key: key.clone(),
             generation: 0,
             discovery: Ok(vec![]),
             source_change: None,
@@ -1034,16 +904,14 @@ fn simultaneous_snapshot_replies_keep_grace_after_each_evaluation() {
             registrations[0].endpoint.clone(),
             registrations[1].endpoint.clone(),
         ];
-        let key = registrations[0].root_key();
         for registration in registrations {
             c.register(registration, 0).unwrap();
         }
-        let root = c.roots.get_mut(&key).unwrap();
+        let root = c.root.as_mut().unwrap();
         root.healthy = true;
         root.last_check = Some(0);
         root.enabled = Some(true);
         root.eligibility_checked = Some(0);
-        c.scope_established = true;
         c.native.owned = true;
         c.native_busy = true;
         let snapshot = |endpoint: &str, agents| ResultEvent::Snapshot {

@@ -25,6 +25,36 @@ async fn partial_oversized_and_non_utf8_frames_are_not_empty_observations() {
         .is_err()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reused_hook_address_cannot_receive_observations_or_start() {
+    use interprocess::local_socket::tokio::prelude::*;
+    let dir = fixtures::tempdir();
+    let path = dir.path().join("custom.sock");
+    let address = path.to_string_lossy().into_owned();
+    let first = peer::listen(&address);
+    let registered = protocol::Peer::capture(address.clone());
+    std::fs::remove_file(&path).unwrap();
+    let other = peer::listen(&address);
+    assert_eq!(
+        protocol::snapshot(&registered).await.unwrap_err(),
+        protocol::Failure::Absent
+    );
+    assert!(
+        protocol::installation(std::slice::from_ref(&registered))
+            .await
+            .is_err()
+    );
+    assert!(protocol::endpoint_plugin(&registered).await.is_err());
+    assert!(protocol::start_monitor(&registered).await.is_err());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), other.accept())
+            .await
+            .is_err()
+    );
+    drop(first);
+}
 #[tokio::test]
 async fn stalled_native_peer_is_bounded_by_request_deadline() {
     use interprocess::local_socket::tokio::prelude::*;
@@ -38,6 +68,7 @@ async fn stalled_native_peer_is_bounded_by_request_deadline() {
         // Keep the peer connected without replying until the client finishes.
         stream
     };
+    let endpoint = protocol::Peer::capture(endpoint);
     let client = protocol::snapshot(&endpoint);
     let (_stream, result) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
         tokio::join!(server, client)
@@ -58,6 +89,7 @@ async fn snapshots_and_diagnostic_ping_match_independent_requests() {
         .to_string_lossy()
         .into_owned();
     let listener = peer::listen(&endpoint);
+    let endpoint = protocol::Peer::capture(endpoint);
     let server = async {
         let mut ids = std::collections::BTreeSet::new();
         for method in ["agent.list", "ping", "agent.list"] {
@@ -101,7 +133,7 @@ async fn discovery_retries_malformed_replies_but_stops_on_a_valid_empty_list() {
     let second = endpoint("discovered.sock");
     let registered = peer::listen(&first);
     let discovered = peer::listen(&second);
-    let peers = [first, second, endpoint("unreachable.sock")];
+    let peers = [first, second, endpoint("unreachable.sock")].map(protocol::Peer::capture);
     let invalid_path = json!({"type":"plugin_list","plugins":[{
         "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":"relative",
         "source":{"resolved_commit":{"new_format":true}}

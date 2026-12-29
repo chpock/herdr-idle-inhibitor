@@ -14,8 +14,16 @@ pub fn kde_state(
     active: &[KdeRow],
     confirmed: &mut bool,
 ) -> anyhow::Result<&'static str> {
+    kde_state_for_reason(requested, active, REASON, confirmed)
+}
+fn kde_state_for_reason(
+    requested: &[KdeRow],
+    active: &[KdeRow],
+    reason: &str,
+    confirmed: &mut bool,
+) -> anyhow::Result<&'static str> {
     let matching =
-        |r: &&KdeRow| r.1 == APP_ID && r.2 == REASON && r.0.split(':').any(|w| w == "sleep");
+        |r: &&KdeRow| r.1 == APP_ID && r.2 == reason && r.0.split(':').any(|w| w == "sleep");
     let Some(row) = requested.iter().find(matching) else {
         return if *confirmed {
             Err(anyhow::anyhow!("desktop no longer owns request"))

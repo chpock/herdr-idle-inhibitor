@@ -16,7 +16,7 @@ The monitor checks the request ID and result type on socket replies. A failed ca
 
 After the first successful agent list, the monitor requests `ping` separately to display the server version in Diagnostics. If the version is unavailable, Diagnostics shows `Herdr: unknown`. The monitor checks again after an agent list failure and recovery or after waking. Monitoring and sleep prevention do not wait for the version.
 
-Run as the current user on the native host, with one active OS desktop session and any number of registered local Herdr servers. Remote-host control, WSL-to-Windows/container-to-host power bridges, other users' agents, and concurrent mixed-desktop/multi-seat sessions are outside this deployment scope.
+Run as the current user on the native host, with one active OS desktop session and any number of registered local Herdr servers in one configuration. Each Herdr configuration has an independent monitor and state. Remote-host control, WSL-to-Windows/container-to-host power bridges, other users' agents, and concurrent mixed-desktop/multi-seat sessions are outside this deployment scope.
 
 ## Platforms
 
@@ -34,8 +34,6 @@ Linux binaries are built on Ubuntu 24.04 with **glibc 2.39**; older libc compati
 
 Local workstation checks were performed on Linux. [Hosted checks](https://github.com/chpock/herdr-idle-inhibitor/actions/runs/51979201828) passed on Ubuntu 24.04, macOS **15.8.3** for both architectures, and Windows Server 2022. macOS 13 and Windows 10 are runtime targets, not those hosted execution environments. **Physical idle-sleep, display/lock, lid and hardware resume behavior, installed-Herdr lifecycle and clean-machine security prompts have not been certified.** GNOME/KDE checks use isolated D-Bus interfaces rather than physical desktops. Please report platform failures as [issues](https://github.com/chpock/herdr-idle-inhibitor/issues).
 
-Linux process tests exercise automatic replacement, state transfer and recovery using captured Herdr replies. The Windows test verifies that the installed directory can be renamed after closing the installed executable, while cached and unrelated copies keep running. Neither test covers a full Herdr upgrade on Windows or macOS.
-
 Separate native probes exercise a power request and notification registration on Windows and a power assertion on macOS. They do not simulate sleep or verify delivery of wake events.
 
 Popup navigation between Main, Settings and Diagnostics has been exercised with the real Herdr client on Linux, including keyboard input, resizing and short-lived helper cleanup. Windows and both macOS targets have been type-checked, but these new popup transitions have not yet been exercised natively there; the earlier hosted power-API checks do not establish that behavior.
@@ -51,6 +49,17 @@ The plugin requests only automatic idle-sleep prevention. It does not explicitly
 PowerDevil has an approximately **five-second activation delay**. The plugin owns a cookie before the desktop reports it active and shows `pending` during that interval; it does not bridge the delay with a stronger request.
 
 If you suppress the application in KDE, the plugin reports `suppressed` and keeps the existing cookie state. It does not repeatedly reacquire or change identity to defeat your choice. Later allowance can restore the request while the monitor is alive.
+
+PowerDevil remembers your choice by application and request text.
+For `$HOME/.config/herdr`, the text is `Herdr agents are working`.
+Other configurations append a stable label, for example `Herdr agents are working (a91c42e70b35)`.
+The label uses the first 12 hexadecimal digits of the identifier derived from the resolved plugin settings directory.
+It does not show the path. Moving the directory changes the label.
+
+This rule affects only the text in KDE. Herdr still uses `XDG_CONFIG_HOME` to locate settings.
+Two monitors on the same desktop can run with different `XDG_CONFIG_HOME` values.
+If each used its own value to decide which request to leave unlabelled, KDE could apply your choice to both configurations.
+Default and named sessions of the same configuration share one request.
 
 ### PowerDevil suppressed-request cleanup
 
@@ -78,7 +87,7 @@ Microsoft documents the conditions in [PowerSetRequest](https://learn.microsoft.
 
 Native resources normally disappear after their owner terminates, subject to the precise PowerDevil exception above. A frozen/stopped process is not a dead process and can keep a request; application deadlines cannot execute while it is stopped.
 
-Herdr does not supervise the detached monitor. A later server startup or matching agent/lifecycle event starts it again; the optional `start` action requests an immediate launch. There is no finite automatic restart guarantee without another event.
+Herdr does not supervise a crashed detached monitor. A later server startup or matching agent/lifecycle event starts the monitor for that configuration again; the optional `start` action requests an immediate launch. There is no finite automatic restart guarantee without another event.
 
 After a restart or a detected wake, the monitor needs fresh responses from Herdr. It does not restore work from disk.
 On macOS the monitor does not subscribe to sleep or wake notifications.

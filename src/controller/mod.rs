@@ -2,18 +2,18 @@ use crate::{
     backend::{self, Kind, NativeBackend, OwnedRequest, PowerBackend},
     clock,
     diagnostics::Logger,
-    herdr::{discovery::Registration, protocol},
+    herdr::{
+        discovery::Registration,
+        protocol::{self, PEER_ATTEMPTS},
+    },
     model::*,
     policy::{Decision, Policy},
     runtime::{
         config::ConfigStore,
-        ipc::{
-            DesktopSession, Details, Incoming, Operation, Outgoing, ROOT_LIMIT, Reply, RuntimeInfo,
-            ServerRow, UpdateDecision, validate_publication,
-        },
+        ipc::{DesktopSession, Details, Incoming, Operation, Outgoing, Reply, ServerRow},
         paths::Paths,
         singleton::Owner,
-        update::{Handoff, SourceTracker},
+        update::{Candidate, SourceTracker},
     },
     status::*,
 };
@@ -22,15 +22,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
-
-// A result from a poll already in flight when the publication arrived is
-// still useful for monitoring, but cannot authorize this update.
-#[derive(PartialEq)]
-enum UpdateCheck {
-    Current,
-    Due,
-    Running,
-}
 
 struct Root {
     registration: Registration,
@@ -41,6 +32,7 @@ struct Root {
     last_check: Option<u64>,
     eligibility_checked: Option<u64>,
     retry: PeerCursor,
+    update_cursor: PeerCursor,
     // Keep this marker until completion: busy with a retry is cancellable
     // at the startup deadline, busy with an ordinary check is not.
     startup_retry: Option<StartupRetry>,
@@ -49,51 +41,28 @@ struct Root {
     last_enabled: Option<(u64, u64)>, // confirmation time and wake generation
     endpoints: BTreeSet<String>,
     registered: BTreeSet<String>,
+    pending_peers: BTreeSet<String>,
     managed: bool,
-    relinked: bool,
-    update_check: UpdateCheck,
-    legacy: bool,
 }
 impl Root {
-    fn peers(&self) -> impl Iterator<Item = &String> {
-        self.registered.union(&self.endpoints)
-    }
-
-    fn eligible_for_update(&self, deferred: &BTreeMap<std::path::PathBuf, String>) -> bool {
-        self.enabled == Some(true)
-            && self.update_check == UpdateCheck::Current
-            && (!self.managed || deferred.contains_key(&self.registration.plugin_root))
-    }
-
     fn record_path(
         &mut self,
         path: std::path::PathBuf,
         managed: bool,
-        deferred: bool,
-        recheck_at: u64,
+        publication: &mut Option<(std::path::PathBuf, String)>,
     ) {
-        // An installation can change type without changing directory. A
-        // GitHub checkout needs installer confirmation even at the old path.
+        // A delayed result for the previous checkout must not invalidate
+        // publication of its successor. Only revoke a proof we're leaving.
+        if publication.as_ref().is_some_and(|(target, _)| {
+            *target == self.registration.plugin_root && (*target != path || !managed)
+        }) {
+            *publication = None;
+        }
         self.managed = managed;
-        if managed {
-            self.relinked = false;
-        }
-        if self.registration.plugin_root != path {
-            // Herdr may report a GitHub checkout long after another build
-            // superseded it. Only a local relink is itself an update request.
-            self.relinked = !managed && !deferred;
-            if deferred {
-                self.update_check = UpdateCheck::Due;
-                self.due = recheck_at;
-            }
-            self.registration.plugin_root = path;
-        }
+        self.registration.plugin_root = path;
     }
 
     fn record_enabled(&mut self, enabled: bool, now: u64) {
-        if self.update_check == UpdateCheck::Running {
-            self.update_check = UpdateCheck::Current;
-        }
         self.enabled = Some(enabled);
         self.plugin_failure = None;
         self.retry = PeerCursor::default();
@@ -110,13 +79,11 @@ impl Root {
     }
 }
 
-const ROOT_SLOTS: usize = 8;
-const PEER_ATTEMPTS: usize = 8;
 const STARTUP_MS: u64 = 5000;
 
 struct StartupRetry {
     due: u64,
-    peers: Vec<String>,
+    peers: Vec<protocol::Peer>,
 }
 
 // Only failed rounds need a cursor. Names, unlike indices, survive inserts
@@ -169,9 +136,7 @@ fn eligibility_peers(
         preferred.extend(order);
         order = preferred;
     } else {
-        // The updater puts its verified plugin.list responder first in
-        // the handoff. BTreeSet ordering must not bury it under snapshots
-        // from peers that never answer the eligibility query.
+        // Prefer the invoking server on a fresh start, then rotate on failure.
         order.sort_by_key(|e| (!current.contains(*e), e.as_str() != first_registered));
         cursor.current = order
             .iter()
@@ -186,14 +151,30 @@ fn eligibility_peers(
     order.into_iter().cloned().collect()
 }
 
-#[derive(PartialEq)]
-enum ConfigSource {
-    Never,
-    Present,
-    Withdrawn,
+// Only a fresh hook or successful enumeration may admit a new socket at
+// an old address. A transport failure never grants that permission.
+fn bind_server(
+    servers: &mut BTreeMap<String, Server>,
+    epoch: &mut u64,
+    address: &str,
+    identity: Option<protocol::SocketId>,
+    now: u64,
+) {
+    let server = servers.entry(address.to_owned()).or_insert_with(|| Server {
+        socket_id: identity,
+        ..Server::new(now, *epoch)
+    });
+    if server.socket_id != identity {
+        *epoch = (*epoch).max(server.generation + 1);
+        *server = Server {
+            socket_id: identity,
+            ..Server::new(now, *epoch)
+        };
+    }
 }
 
 struct Server {
+    socket_id: Option<protocol::SocketId>,
     observation: ServerObservation,
     generation: u64,
     request: u64,
@@ -204,13 +185,13 @@ struct Server {
     errors: u32,
     version: Option<String>,
     version_probe: Option<tokio::task::AbortHandle>,
-    config_source: ConfigSource,
     failure: Option<protocol::Failure>,
     absent_since: Option<u64>,
 }
 impl Server {
     fn new(now: u64, generation: u64) -> Self {
         Self {
+            socket_id: None,
             observation: ServerObservation::default(),
             generation,
             request: 0,
@@ -221,36 +202,21 @@ impl Server {
             errors: 0,
             version: None,
             version_probe: None,
-            config_source: ConfigSource::Never,
             failure: None,
             absent_since: None,
         }
     }
 }
-struct StagedUpdate {
-    image: crate::runtime::cache::Binary,
-    sample: crate::runtime::update::Observed,
-    registration: Registration,
-    direct: bool,
-}
-
-struct Approval {
-    request_id: String,
-    scan: Option<(String, std::path::PathBuf)>,
-}
-
 enum ResultEvent {
     Root {
-        key: String,
         generation: u64,
-        discovery: anyhow::Result<Vec<String>>,
+        discovery: anyhow::Result<Vec<protocol::Peer>>,
         // The directory and the enabled flag come from one plugin.list row.
         // A switch must never use the old flag for a newly reported path.
         source_change: Option<(std::path::PathBuf, bool)>,
-        eligibility: Result<bool, (protocol::Failure, PeerCursor, Vec<String>)>,
+        eligibility: Result<bool, (protocol::Failure, PeerCursor, Vec<protocol::Peer>)>,
     },
     StartupRetry {
-        key: String,
         generation: u64,
         installation: Result<Option<protocol::Installation>, protocol::Failure>,
     },
@@ -262,7 +228,7 @@ enum ResultEvent {
     },
     Update {
         tracker: SourceTracker,
-        candidate: Option<Box<StagedUpdate>>,
+        candidate: anyhow::Result<Option<Candidate>>,
     },
     Native {
         generation: u64,
@@ -405,7 +371,9 @@ impl Default for Native {
 pub struct Controller {
     paths: Paths,
     config: ConfigStore,
-    roots: BTreeMap<String, Root>,
+    // The control endpoint already selects one Herdr registry. All sessions
+    // share its plugin state, discovery command, and eligibility check.
+    root: Option<Root>,
     servers: BTreeMap<String, Server>,
     policy: Policy,
     decision: Decision,
@@ -424,7 +392,6 @@ pub struct Controller {
     revalidation_until: u64,
     last_useful: u64,
     gone_since: Option<u64>,
-    scope_established: bool,
     instance: String,
     seq: u64,
     evaluated_at: u64,
@@ -434,51 +401,28 @@ pub struct Controller {
     logger: Logger,
     server_epoch: u64,
     snapshot_jobs: BTreeMap<(String, u64, u64), tokio::task::AbortHandle>,
-    root_jobs: BTreeMap<(String, u64), tokio::task::AbortHandle>,
+    root_job: Option<tokio::task::AbortHandle>,
     version_jobs: tokio::task::JoinSet<(String, u64, Option<String>)>,
-    // The helper must refer to this instance's latest positive decision.
-    // A publication notice alone never stops the monitor.
-    approved_publication: Option<Approval>,
-    upgrade_write: Option<tokio::sync::oneshot::Receiver<()>>,
-    executable: std::path::PathBuf,
     executable_digest: String,
-    source: std::path::PathBuf,
     source_tracker: Option<SourceTracker>,
     update_due: u64,
-    update_after: String,
-    update_ticket: Option<crate::runtime::update::Ticket>,
-    deferred_updates: BTreeMap<std::path::PathBuf, String>,
-    // Track the initiating registration for each forced check. A new
-    // notification cancels the claim even if it names the same bytes again.
-    updates_in_scan: BTreeMap<std::path::PathBuf, String>,
-    rejected_updates: BTreeSet<String>,
+    publication: Option<(std::path::PathBuf, String)>,
+    restart: Option<Candidate>,
     update_error: Option<Issue>,
 }
 impl Controller {
-    fn new(boot: Handoff) -> anyhow::Result<Self> {
-        let paths = boot.paths;
+    fn new(paths: Paths) -> anyhow::Result<Self> {
+        let session = DesktopSession::current();
         let now = clock::now_ms();
-        let mut config = ConfigStore::open(paths.config.clone());
+        let config = ConfigStore::open(paths.config.clone());
         let logger = Logger::new(&paths.state)?;
         let executable = std::env::current_exe()?;
         let executable_digest = crate::runtime::cache::fingerprint(&executable)?;
-        // The running image may be a cached copy. Track the installed source
-        // supplied by the previous monitor or, on first start, by bootstrap.
-        let source = boot
-            .source
-            .or_else(|| std::env::var_os("HERDR_IDLE_INHIBITOR_SOURCE_EXE").map(Into::into))
-            .unwrap_or_else(|| executable.clone());
-        let mut tracker = SourceTracker::new(executable_digest.clone(), source.clone());
-        for digest in &boot.rejected_updates {
-            tracker.reject(digest.clone());
-        }
-        if let Some(paused) = boot.effective_pause {
-            config.inherit_pause(paused);
-        }
-        let mut controller = Self {
+        let tracker = SourceTracker::new(executable_digest.clone());
+        Ok(Self {
             paths,
             config,
-            roots: BTreeMap::new(),
+            root: None,
             servers: BTreeMap::new(),
             policy: Policy::default(),
             decision: Decision::off("unknown"),
@@ -497,47 +441,31 @@ impl Controller {
             revalidation_until: now + STARTUP_MS,
             last_useful: now,
             gone_since: None,
-            scope_established: false,
             instance: uuid::Uuid::new_v4().to_string(),
             seq: 0,
             evaluated_at: clock::unix_ms(),
-            desktop: boot.session.desktop,
-            bus: boot.session.bus,
+            desktop: session.desktop,
+            bus: session.bus,
             conflict: false,
             logger,
             server_epoch: 0,
             snapshot_jobs: BTreeMap::new(),
-            root_jobs: BTreeMap::new(),
+            root_job: None,
             version_jobs: tokio::task::JoinSet::new(),
-            approved_publication: None,
-            upgrade_write: None,
-            executable,
             executable_digest,
             source_tracker: Some(tracker),
-            source,
             update_due: now,
-            update_after: String::new(),
-            update_ticket: None,
-            deferred_updates: boot.deferred_updates,
-            updates_in_scan: BTreeMap::new(),
-            rejected_updates: boot.rejected_updates,
+            publication: None,
+            restart: None,
             update_error: None,
-        };
-        for registration in boot.registrations {
-            controller.insert_registration(registration, clock::now_ms())?;
-        }
-        for endpoint in boot.legacy_endpoints {
-            controller.register_legacy(endpoint, clock::now_ms())?;
-        }
-        Ok(controller)
+        })
     }
     fn coverage(&self, now: u64) -> bool {
-        self.scope_established
-            && self.roots.values().all(|r| {
-                r.healthy
-                    && r.last_check
-                        .is_some_and(|t| now.saturating_sub(t) < CHECK_FRESH_MS)
-            })
+        self.root.as_ref().is_some_and(|r| {
+            r.healthy
+                && r.last_check
+                    .is_some_and(|t| now.saturating_sub(t) < CHECK_FRESH_MS)
+        })
     }
     fn observation(&self, now: u64) -> Observation {
         aggregate(
@@ -547,12 +475,12 @@ impl Controller {
         )
     }
     fn eligibility(&self, now: u64) -> (bool, bool) {
-        let fresh = self.roots.values().any(|r| {
+        let fresh = self.root.as_ref().is_some_and(|r| {
             r.enabled == Some(true)
                 && r.eligibility_checked
                     .is_some_and(|t| now.saturating_sub(t) < CHECK_FRESH_MS)
         });
-        let retained = self.roots.values().any(|r| {
+        let retained = self.root.as_ref().is_some_and(|r| {
             r.recently_enabled(now)
                 && r.last_enabled
                     .is_some_and(|(_, generation)| generation == r.generation)
@@ -597,7 +525,7 @@ impl Controller {
         report_failures(
             &mut issues,
             "plugin.list",
-            self.roots.values().filter_map(|root| root.plugin_failure),
+            self.root.iter().filter_map(|root| root.plugin_failure),
         );
         let observation = self.observation(now);
         if observation.servers_unknown.is_some_and(|n| n > 0) {
@@ -667,68 +595,88 @@ impl Controller {
             }),
         }
     }
-    fn register(&mut self, r: Registration, now: u64) -> anyhow::Result<bool> {
-        r.validate()?;
-        self.insert_registration(r, now)
-    }
-
     fn conflicts_with(&self, r: &Registration) -> bool {
-        !self.roots.is_empty() && (self.desktop != r.desktop || self.bus != r.bus)
+        self.root.is_some() && (self.desktop != r.desktop || self.bus != r.bus)
     }
 
-    // Live requests require a present CLI. A validated handoff can also
-    // contain known sockets whose CLI disappeared after retirement.
-    fn insert_registration(&mut self, mut r: Registration, now: u64) -> anyhow::Result<bool> {
+    fn register(&mut self, mut r: Registration, now: u64) -> anyhow::Result<bool> {
+        r.validate()?;
         r.endpoint = crate::herdr::discovery::normalize_endpoint(&r.endpoint)?;
-        anyhow::ensure!(
-            self.roots.len() < ROOT_LIMIT || self.roots.contains_key(&r.root_key()),
-            "too many roots"
-        );
+        // A hook can wait behind another startup while its address changes
+        // owners. Reject it before changing any live registration or session.
+        let socket_id = protocol::SocketId::read(&r.endpoint).ok();
+        if let Some(captured) = r.socket_id {
+            anyhow::ensure!(
+                socket_id == Some(captured),
+                "Herdr endpoint changed since invocation"
+            );
+        }
         if self.conflicts_with(&r) {
             self.conflict = true;
             anyhow::bail!("conflicting desktop session context");
         }
-        if self.roots.is_empty() {
+        if self.root.is_none() {
             anyhow::ensure!(
                 self.bus == r.bus,
                 "bootstrap desktop bus differs from owner"
             );
             self.desktop = r.desktop.clone();
         }
-        let key = r.root_key();
         let endpoint = r.endpoint.clone();
-        let added = if let Some(root) = self.roots.get_mut(&key) {
+        let added = if let Some(root) = self.root.as_mut() {
+            // Herdr can be upgraded or relinked without changing registries.
+            // Different hooks of one registry can alternate CLI contexts.
+            // Complete the current check to avoid starving plugin.list; use
+            // the latest discovery context for the next one.
+            let new_peer = !root.registered.contains(&endpoint)
+                || self
+                    .servers
+                    .get(&endpoint)
+                    .is_none_or(|s| s.socket_id != socket_id);
+            // A hook supplies the session and CLI context, not a new registry
+            // observation. Keep the installation path paired with its source
+            // until plugin.list confirms a move, even during publication.
+            r.plugin_root = std::mem::take(&mut root.registration.plugin_root);
+            root.registration = r;
+            if new_peer && root.enabled.is_none() && (root.busy || root.plugin_failure.is_some()) {
+                // Never alter the captured startup retry. If it too fails,
+                // give the new peer its own turn before startup expiry.
+                root.pending_peers.insert(endpoint.clone());
+                if !root.busy && root.startup_retry.is_none() {
+                    root.due = now;
+                    root.eligibility_checked = None;
+                }
+            }
             root.registered.insert(endpoint.clone())
         } else {
-            self.scope_established = false;
-            self.roots.insert(
-                key,
-                Root {
-                    registration: r,
-                    generation: 0,
-                    busy: false,
-                    due: now,
-                    healthy: false,
-                    last_check: None,
-                    eligibility_checked: None,
-                    retry: PeerCursor::default(),
-                    startup_retry: None,
-                    plugin_failure: None,
-                    enabled: None,
-                    last_enabled: None,
-                    endpoints: BTreeSet::new(),
-                    registered: BTreeSet::from([endpoint.clone()]),
-                    managed: false,
-                    relinked: false,
-                    update_check: UpdateCheck::Current,
-                    legacy: false,
-                },
-            );
+            self.root = Some(Root {
+                registration: r,
+                generation: 0,
+                busy: false,
+                due: now,
+                healthy: false,
+                last_check: None,
+                eligibility_checked: None,
+                retry: PeerCursor::default(),
+                update_cursor: PeerCursor::default(),
+                pending_peers: BTreeSet::new(),
+                startup_retry: None,
+                plugin_failure: None,
+                enabled: None,
+                last_enabled: None,
+                endpoints: BTreeSet::new(),
+                registered: BTreeSet::from([endpoint.clone()]),
+                managed: false,
+            });
             true
         };
-        self.servers
-            .entry(endpoint.clone())
-            .or_insert_with(|| Server::new(now, self.server_epoch));
+        bind_server(
+            &mut self.servers,
+            &mut self.server_epoch,
+            &endpoint,
+            socket_id,
+            now,
+        );
         self.counters.hints_received += 1;
         for s in self.servers.values_mut() {
             if s.busy || s.trigger == "hook" {
@@ -743,11 +691,10 @@ impl Controller {
     }
     fn control(&mut self, incoming: Incoming, now: u64, native: &mpsc::Sender<NativeCommand>) {
         let mut details = false;
-        let readonly = matches!(incoming.request.operation, Operation::GetStatus { .. });
-        let mut update = None;
-        let mut scan = None;
-        let mut registration_added = false;
-        let mut retiring = false;
+        let readonly = matches!(
+            incoming.request.operation,
+            Operation::GetStatus { .. } | Operation::CheckStart { .. }
+        );
         if !readonly {
             self.observe_gap(now);
         }
@@ -757,98 +704,43 @@ impl Controller {
                 details = d;
                 Ok(())
             }
-            // A live hook can win the first registration while the installer
-            // waits for the queue, or its ACK can be lost. Check and admit in
-            // one controller turn: stale discovery must not disable that owner.
-            Operation::ReplayRegistration { ref registration }
-                if self.conflicts_with(registration) =>
-            {
-                Err(anyhow::anyhow!("conflicting desktop session context"))
+            Operation::RegisterAndRefresh { registration } => {
+                self.register(registration, now).map(|_| ())
             }
-            Operation::RegisterAndRefresh { registration }
-            | Operation::ReplayRegistration { registration } => self
-                .register(registration, now)
-                .map(|added| registration_added = added),
-            Operation::SetPaused { paused } => self.config.set_paused(paused),
-            Operation::ApplySettings { patch } => self.config.apply_settings(patch),
-            Operation::ReloadSettings => self.config.reload().map(|()| self.reconcile_servers(now)),
-            Operation::DeferUpdate {
+            Operation::Published {
                 plugin_root,
                 digest,
-            } => self.defer_update(plugin_root, digest, now),
-            Operation::UpdatePublished {
-                instance_id,
-                plugin_root,
-                digest,
-                enabled,
-            } => self
-                .published(&instance_id, plugin_root, digest, enabled, now)
-                .map(|decision| update = Some(decision)),
-            Operation::ScanChecked {
-                instance_id,
-                root_key,
-                plugin_root,
-                digest,
-                deferred,
-            } => self
-                .checked_image(&instance_id, &root_key, &plugin_root, digest, deferred)
-                .map(|decision| {
-                    scan = Some((root_key, plugin_root));
-                    update = Some(decision);
-                }),
-            Operation::TakeHandoff {
-                instance_id,
-                publication_id,
             } => {
-                let accepted = match publication_id {
-                    Some(id) => self.approved_publication.as_ref().is_some_and(|approval| {
-                        approval.request_id == id
-                            && approval
-                                .scan
-                                .as_ref()
-                                .is_none_or(|(key, path)| self.scan_eligible(key, path))
-                    }),
-                    None => !self.executable.starts_with(self.paths.state.join("bin")),
-                };
-                if instance_id != self.instance || !accepted {
-                    Err(anyhow::anyhow!("no matching handoff decision"))
-                } else {
-                    retiring = true;
-                    details = true;
-                    Ok(())
-                }
-            }
-            Operation::RetireIfEmpty {
-                instance_id,
-                unsaved_pause,
-            } => {
-                // A hook or a Pause change may have arrived since the worker
-                // saw the rejection. Never discard state it cannot restore.
-                if instance_id != self.instance
-                    || !self.roots.is_empty()
-                    || self.config.unsaved_pause() != unsaved_pause
-                {
-                    Err(anyhow::anyhow!("startup owner changed or already in use"))
-                } else {
-                    retiring = true;
-                    details = true;
-                    Ok(())
-                }
-            }
-            Operation::PrepareUpgrade => {
-                retiring = true;
-                details = true;
+                self.publication = Some((plugin_root, digest));
+                self.update_due = now;
                 Ok(())
             }
+            Operation::CheckStart {
+                endpoint,
+                plugin_root,
+                digest,
+            } => {
+                let ready = self.executable_digest == digest
+                    && self.root.as_ref().is_some_and(|r| {
+                        r.enabled == Some(true)
+                            && r.registration.plugin_root == plugin_root
+                            && r.registered.contains(&endpoint)
+                    })
+                    && self
+                        .servers
+                        .get(&endpoint)
+                        .is_some_and(|s| s.observation.current(now));
+                if ready {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("monitor not ready"))
+                }
+            }
+            Operation::SetPaused { paused } => self.config.set_paused(paused),
+            Operation::ApplySettings { patch } => self.config.apply_settings(patch),
+            Operation::ReloadSettings => self.config.reload(),
         };
-        if let Some(decision) = update {
-            self.approved_publication = (decision == UpdateDecision::Replace).then(|| Approval {
-                request_id: incoming.request.request_id.clone(),
-                scan,
-            });
-            details = true;
-        }
-        if !readonly && !retiring {
+        if !readonly {
             self.evaluate(now, native);
         }
         let error = result.err().map(|_| {
@@ -858,7 +750,6 @@ impl Controller {
             )
         });
         let details = details.then(|| Details {
-            runtime: Some(self.runtime_info()),
             config: self.config.snapshot(),
             config_path: self.paths.config.to_string_lossy().into_owned(),
             servers: self
@@ -872,414 +763,87 @@ impl Controller {
                 })
                 .collect(),
         });
-        let mut reply = Reply {
+        let reply = Reply {
             protocol_version: 1,
             request_id: incoming.request.request_id,
             status: serde_json::to_value(self.status(now)).unwrap(),
             error,
             details,
-            update,
-            registration_added,
         };
-        if retiring {
-            if crate::runtime::update::check_retirement(&reply).is_ok() {
-                let (done, wait) = tokio::sync::oneshot::channel();
-                let outgoing = Outgoing {
-                    reply,
-                    written: Some(done),
-                };
-                // The connection can expire while the snapshot is checked.
-                // Without a writer the updater cannot take over recovery.
-                if incoming.reply.send(outgoing).is_ok() {
-                    self.upgrade_write = Some(wait);
-                }
-                return;
-            }
-            reply.error = Some(Issue::new(
-                "control_failed",
-                "Monitor state cannot be restored; update cancelled",
-            ));
-            reply.details = None;
-            reply.update = None;
-        }
-        let _ = incoming.reply.send(Outgoing {
-            reply,
-            written: None,
-        });
-    }
-    fn register_legacy(&mut self, endpoint: String, now: u64) -> anyhow::Result<()> {
-        let registration = Registration {
-            endpoint: endpoint.clone(),
-            herdr_bin: self.executable.clone(),
-            plugin_root: self.paths.state.clone(),
-            env: BTreeMap::from([("HERDR_CONFIG_PATH".into(), endpoint)]),
-            desktop: self.desktop.clone(),
-            bus: self.bus.clone(),
-        };
-        let key = registration.root_key();
-        self.register(registration, now)?;
-        self.roots.get_mut(&key).unwrap().legacy = true;
-        Ok(())
-    }
-    // Multiple Herdr configurations can name the same installed file. A
-    // local link cannot authorize a GitHub checkout on another one's behalf.
-    fn can_scan(&self, r: &Root) -> bool {
-        r.eligible_for_update(&self.deferred_updates)
-            && (r.managed
-                || !self.roots.values().any(|other| {
-                    other.managed && other.registration.plugin_root == r.registration.plugin_root
-                }))
+        let _ = incoming.reply.send(Outgoing { reply });
     }
 
-    fn scan_eligible(&self, key: &str, root: &std::path::Path) -> bool {
-        self.roots
-            .get(key)
-            .is_some_and(|r| r.registration.plugin_root == root && self.can_scan(r))
-    }
-
-    fn checked_image(
-        &mut self,
-        instance: &str,
-        key: &str,
-        root: &std::path::Path,
-        digest: String,
-        deferred: Option<String>,
-    ) -> anyhow::Result<UpdateDecision> {
-        anyhow::ensure!(instance == self.instance, "scan for another monitor");
-        validate_publication(root, &digest)?;
-        if self.deferred_updates.get(root) != deferred.as_ref() {
-            return Ok(UpdateDecision::Keep);
-        }
-        if deferred.is_some_and(|expected| expected != digest) {
-            if let Some(tracker) = &mut self.source_tracker {
-                tracker.record_mismatch(root, digest);
-                self.deferred_updates.remove(root);
-            }
-            return Ok(UpdateDecision::Keep);
-        }
-        // The controller can learn about a withdrawal or relink while the
-        // helper waits for the gate or reads a stale CLI snapshot.
-        if !self.scan_eligible(key, root) || digest == self.executable_digest {
-            return Ok(UpdateDecision::Keep);
-        }
-        Ok(UpdateDecision::Replace)
-    }
-
-    // Installation and local file detection provide evidence, not a stop
-    // command. Only this instance can authorize transfer of its final state.
-    fn published(
-        &mut self,
-        instance: &str,
-        root: std::path::PathBuf,
-        digest: String,
-        enabled: bool,
-        now: u64,
-    ) -> anyhow::Result<UpdateDecision> {
-        anyhow::ensure!(instance == self.instance, "publication for another monitor");
-        validate_publication(&root, &digest)?;
-        if !enabled {
-            self.defer_update(root, digest, now)?;
-            return Ok(UpdateDecision::Defer);
-        }
-        if digest == self.executable_digest {
-            self.deferred_updates.remove(&root);
-            self.updates_in_scan.remove(&root);
-            return Ok(UpdateDecision::Keep);
-        }
-        Ok(UpdateDecision::Replace)
-    }
-    fn defer_update(
-        &mut self,
-        plugin_root: std::path::PathBuf,
-        digest: String,
-        now: u64,
-    ) -> anyhow::Result<()> {
-        validate_publication(&plugin_root, &digest)?;
-        // A disabled installation may not have sent its first hook yet. Keep
-        // the latest result per directory without registering it or reading
-        // any path until Herdr independently identifies that installation.
-        anyhow::ensure!(
-            self.deferred_updates.len() < ROOT_LIMIT
-                || self.deferred_updates.contains_key(&plugin_root),
-            "too many deferred installations"
-        );
-        self.approved_publication = None;
-        for r in self
-            .roots
-            .values_mut()
-            .filter(|r| r.registration.plugin_root == plugin_root)
-        {
-            r.update_check = UpdateCheck::Due;
-            // The publication supersedes even an earlier, not-yet-scanned relink.
-            r.relinked = false;
-            r.due = now;
-        }
-        self.updates_in_scan.remove(&plugin_root);
-        self.deferred_updates.insert(plugin_root, digest);
-        Ok(())
-    }
     fn check_update(&mut self, now: u64, tx: &mpsc::Sender<ResultEvent>) {
-        if let Some(ticket) = &mut self.update_ticket {
-            if let Ok(Some(status)) = ticket.exited() {
-                if !status.success() {
-                    self.update_error = Some(Issue::new(
-                        "update_failed",
-                        "Automatic monitor replacement failed; inspect application logs",
-                    ));
-                    if let Some(digest) = ticket.rejected_digest(status) {
-                        self.rejected_updates.insert(digest.clone());
-                        if let Some(tracker) = &mut self.source_tracker {
-                            tracker.reject(digest);
-                        }
-                    }
-                }
-                self.update_ticket = None;
-            } else {
-                return;
-            }
+        if now < self.update_due {
+            return;
         }
-        if now < self.update_due || crate::runtime::update::pending(&self.paths).unwrap_or(true) {
+        let Some(root) = self.root.as_mut().filter(|r| r.enabled == Some(true)) else {
+            return;
+        };
+        let expected = self
+            .publication
+            .as_ref()
+            .filter(|(p, _)| root.managed && *p == root.registration.plugin_root)
+            .map(|(_, d)| d.clone());
+        if root.managed && expected.is_none() {
             return;
         }
         let Some(mut tracker) = self.source_tracker.take() else {
             return;
         };
         self.update_due = now + 5000;
-        // Inspect each installed file once. If B has just relinked to the
-        // file already used by A, B's registry must authorize that switch.
-        // Only one worker can run at a time. Start after the last attempt
-        // so a temporarily unconfirmable edit cannot starve other updates.
-        use std::ops::Bound::{Excluded, Unbounded};
-        let after = &self.update_after;
-        let order = self
-            .roots
-            .range::<String, _>((Excluded(after), Unbounded))
-            .chain(self.roots.range::<String, _>(..=after));
-        let mut sources = BTreeSet::new();
-        let mut relinks = BTreeSet::new();
-        let mut roots = Vec::new();
-        for (key, r) in order {
-            let root = &r.registration.plugin_root;
-            let source = crate::runtime::cache::installed(root);
-            sources.insert(source.clone());
-            if !self.can_scan(r) {
-                continue;
-            }
-            let expected = self.deferred_updates.get(root).cloned();
-            if r.relinked {
-                relinks.insert(source.clone());
-            }
-            if r.relinked || expected.is_some() {
-                self.updates_in_scan
-                    .entry(root.clone())
-                    .or_insert_with(|| key.clone());
-                tracker.retry(&source);
-            }
-            roots.push((
-                source,
-                r.registration.clone(),
-                r.legacy,
-                expected,
-                r.relinked,
-            ));
-        }
-        tracker.retain_sources(|path| sources.contains(path));
-        let rotating = !after.is_empty();
-        let state = self.paths.state.clone();
-        let tx = tx.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut candidate = None;
-            let mut samples = BTreeMap::new();
-            for (source, registration, direct, expected, relinked) in roots {
-                let slot = samples
-                    .entry(source.clone())
-                    .or_insert_with(|| tracker.inspect_installed(&source).ok().flatten());
-                let Some(sample) = slot.take() else { continue };
-                // Keep the registration order even for a shared path. Only
-                // the initiator may switch to an unchanged relink. After a
-                // failed attempt any eligible peer can confirm a real edit.
-                let relink = relinks.contains(&source);
-                if relink && !relinked && (!rotating || !tracker.rebuilt(&sample)) {
-                    *slot = Some(sample);
-                    tracker.retry(&source);
-                    continue;
-                }
-                if expected
-                    .as_ref()
-                    .is_some_and(|digest| *digest != sample.image.digest)
-                {
-                    // Remember the mismatch, so a peer cannot later select
-                    // these same bytes as a new developer build.
-                    tracker.record_installed(sample);
-                    continue;
-                }
-                // Staging reopens the file. Don't accept substituted bytes.
-                if let Ok(image) = crate::runtime::cache::stage(&source, &state)
-                    && image.digest == sample.image.digest
-                {
-                    candidate = Some(Box::new(StagedUpdate {
-                        image,
-                        sample,
-                        registration,
-                        direct,
-                    }));
-                    break;
-                }
-                if relink || expected.is_some() {
-                    tracker.retry(&source);
-                }
-            }
-            let _ = tx.blocking_send(ResultEvent::Update { tracker, candidate });
-        });
-    }
-    fn launch_staged(&mut self, staged: StagedUpdate) {
-        let StagedUpdate {
-            image,
-            sample,
-            registration,
-            direct,
-        } = staged;
-        let key = registration.root_key();
-        // Herdr can report a relink or withdrawal while we copy the file.
-        // A worker for an obsolete registration could reject an image still
-        // valid for another configuration.
-        if !self.scan_eligible(&key, &registration.plugin_root) {
-            return;
-        }
-        let deferred = self
-            .deferred_updates
-            .get(&registration.plugin_root)
-            .cloned();
-        let plan = crate::runtime::update::Plan {
-            paths: self.paths.clone(),
-            publication: crate::runtime::update::Publication {
-                executable: sample.image.path.clone(),
-                digest: image.digest.clone(),
-                plugin_root: registration.plugin_root.clone(),
-                expected_commit: None,
-            },
-            candidate: image,
-            base: registration,
-            scan: Some(crate::runtime::update::Scan {
-                instance_id: self.instance.clone(),
-                deferred,
-            }),
-            direct,
-            discover_root: false,
-            source_root: None,
-            previous_source: None,
-            timeout_ms: 30_000,
-        };
-        match crate::runtime::update::launch(&plan, &self.executable) {
-            Ok(ticket) => {
-                // Staging does not confirm publication. Keep the previous
-                // baseline and any relink with its initiating registration:
-                // a missing registry row must not consume an edit. A verified
-                // switch starts a new tracker; a failed probe rejects its bytes.
-                self.update_after = key;
-                self.update_ticket = Some(ticket);
-            }
-            Err(_) => {
-                self.update_error = Some(Issue::new(
-                    "update_failed",
-                    "Automatic monitor replacement failed; inspect application logs",
-                ));
-            }
-        }
-    }
-    fn runtime_info(&self) -> RuntimeInfo {
-        // The retiring monitor knows which sockets still respond. Preserve
-        // that information as probe order, not as permission to restart.
-        let now = clock::now_ms();
-        let mut registrations: Vec<_> = self
-            .roots
-            .values()
-            .filter(|r| !r.legacy)
-            .flat_map(|r| {
-                // At equal freshness keep the same first peer as the resident
-                // check. Sorting all names again could reverse a valid answer.
-                let first = &r.registration;
-                std::iter::once(first.clone()).chain(
-                    r.peers()
-                        .filter(move |e| **e != first.endpoint)
-                        .map(move |endpoint| Registration {
-                            endpoint: endpoint.clone(),
-                            ..first.clone()
-                        }),
-                )
+        let current = self
+            .servers
+            .iter()
+            .filter(|(_, server)| server.observation.current(now))
+            .map(|(e, _)| e.clone())
+            .collect();
+        let peers = eligibility_peers(
+            root.registered.clone(),
+            &root.endpoints.iter().cloned().collect::<Vec<_>>(),
+            &current,
+            &root.registration.endpoint,
+            &mut root.update_cursor,
+        );
+        let peers = peers
+            .into_iter()
+            .map(|address| protocol::Peer {
+                identity: self.servers[&address].socket_id,
+                address,
             })
             .collect();
-        registrations.sort_by_key(|r| {
-            !self
-                .servers
-                .get(&r.endpoint)
-                .is_some_and(|s| s.observation.current(now))
+        let registration = root.registration.clone();
+        let paths = self.paths.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let candidate = tracker.check(&paths, registration, peers, expected).await;
+            let _ = tx.send(ResultEvent::Update { tracker, candidate }).await;
         });
-        RuntimeInfo {
-            paths: self.paths.clone(),
-            executable: self.executable.clone(),
-            source: self.source.clone(),
-            digest: self.executable_digest.clone(),
-            session: DesktopSession {
-                desktop: self.desktop.clone(),
-                bus: self.bus.clone(),
-            },
-            registrations,
-            legacy_endpoints: self
-                .roots
-                .values()
-                .filter(|r| r.legacy)
-                .flat_map(|r| r.peers().cloned())
-                .collect(),
-            effective_pause: self.config.unsaved_pause(),
-            rejected_updates: self.rejected_updates.clone(),
-            deferred_updates: self.deferred_updates.clone(),
-        }
-    }
-    fn reconcile_servers(&mut self, now: u64) {
-        for server in self.servers.values_mut() {
-            if server.config_source == ConfigSource::Present {
-                server.config_source = ConfigSource::Withdrawn;
-            }
-        }
-        for endpoint in self.config.additional_endpoints() {
-            self.servers
-                .entry(endpoint)
-                .or_insert_with(|| Server::new(now, self.server_epoch))
-                .config_source = ConfigSource::Present;
-        }
-        self.prune_servers(now);
     }
     fn prune_servers(&mut self, now: u64) {
         let complete = self.coverage(now);
         self.servers.retain(|endpoint, server| {
-            // Keep the withdrawal until the last independent source is gone.
-            let configured = server.config_source == ConfigSource::Present;
-            let discovered = (server.config_source == ConfigSource::Withdrawn
-                || server.failure == Some(protocol::Failure::Absent))
-                && self.roots.values().any(|r| r.endpoints.contains(endpoint));
-            let withdrawn = server.config_source == ConfigSource::Withdrawn
-                && !discovered
-                && !self.roots.values().any(|r| r.registered.contains(endpoint));
-            // An explicit withdrawal is not a transient absence. Registrations
-            // can outlive a socket: retire the row, not the root's fallback.
-            let expired = if !complete {
-                false
-            } else if !configured
-                && !discovered
-                && server.failure == Some(protocol::Failure::Absent)
-            {
-                now.saturating_sub(*server.absent_since.get_or_insert(now)) >= RETAIN_MS
-            } else {
-                server.absent_since = None;
-                false
-            };
-            if !withdrawn {
-                if !expired {
-                    return true;
-                }
-                self.policy.retire_absent(&server.observation);
+            // An address from a hook can be a custom socket, invisible to
+            // enumeration. Retire its observation only after sustained absence.
+            let discovered = self
+                .root
+                .as_ref()
+                .is_some_and(|r| r.endpoints.contains(endpoint));
+            let expired =
+                if complete && !discovered && server.failure == Some(protocol::Failure::Absent) {
+                    now.saturating_sub(*server.absent_since.get_or_insert(now)) >= RETAIN_MS
+                } else {
+                    server.absent_since = None;
+                    false
+                };
+            if !expired {
+                return true;
             }
+            if let Some(root) = &mut self.root {
+                root.registered.remove(endpoint);
+                root.pending_peers.remove(endpoint);
+            }
+            self.policy.retire_absent(&server.observation);
             if let Some(job) =
                 self.snapshot_jobs
                     .remove(&(endpoint.clone(), server.generation, server.request))
@@ -1296,82 +860,89 @@ impl Controller {
         });
     }
     fn schedule(&mut self, now: u64, tx: &mpsc::Sender<ResultEvent>) {
-        self.reconcile_servers(now);
-        // Waiting for a newcomer must not give an unsuccessful startup an
-        // extra retry just because that other configuration has not replied.
-        let first_only = now >= self.revalidation_until
-            && !self.roots.values().any(|r| r.recently_enabled(now))
-            && self.roots.values().any(|r| r.eligibility_checked.is_none());
-        // Bounded jobs must also get a turn when earlier keys are due again.
-        let mut due = Vec::new();
-        for (key, r) in &mut self.roots {
-            // A tick can win the race with a queued retry result. Reclaim
-            // its slot before selecting ordinary work, even for other roots.
+        self.prune_servers(now);
+        if let Some(r) = self.root.as_mut() {
+            // A tick may win the race with a queued startup retry. Invalidate
+            // its result before scheduling the ordinary five-second check.
             if r.startup_retry.is_some() && now >= self.started + STARTUP_MS {
                 r.startup_retry = None;
-                if r.busy {
-                    self.root_jobs
-                        .remove(&(key.clone(), r.generation))
-                        .expect("busy retry owns a root job")
-                        .abort();
-                    r.busy = false;
+                if let Some(job) = self.root_job.take() {
+                    job.abort();
+                }
+                r.busy = false;
+                if !r.pending_peers.is_empty() {
+                    r.due = now;
+                    r.eligibility_checked = None;
                 }
             }
-            if !r.busy && r.due <= now && (!first_only || r.eligibility_checked.is_none()) {
-                due.push((key, r));
-            }
         }
-        due.sort_by_key(|(_, r)| r.due);
-        // Discovery can return a peer already observed via a different
-        // source. Share the snapshot across due jobs; each intersects it
-        // with its own registrations and newly enumerated endpoints.
-        let mut responders = None;
-        for (key, r) in due.into_iter().take(ROOT_SLOTS - self.root_jobs.len()) {
-            if r.update_check == UpdateCheck::Due {
-                r.update_check = UpdateCheck::Running;
-            }
+        if let Some(r) = self.root.as_mut().filter(|r| !r.busy && r.due <= now) {
             r.busy = true;
+            let pending = std::mem::take(&mut r.pending_peers);
             r.startup_retry = None; // A fresh poll supersedes an outstanding retry.
             r.due = now + 5000;
             self.counters.discovery_attempts += 1;
-            let (key, generation, registration, tx) = (
-                key.clone(),
-                r.generation,
-                r.registration.clone(),
-                tx.clone(),
-            );
-            let current = responders
-                .get_or_insert_with(|| {
-                    std::sync::Arc::new(
-                        self.servers
-                            .iter()
-                            .filter(|(_, server)| server.observation.current(now))
-                            .map(|(endpoint, _)| endpoint.clone())
-                            .collect::<BTreeSet<_>>(),
-                    )
-                })
-                .clone();
+            let (generation, registration, tx) = (r.generation, r.registration.clone(), tx.clone());
+            let current = self
+                .servers
+                .iter()
+                .filter(|(_, server)| server.observation.current(now))
+                .map(|(endpoint, _)| endpoint.clone())
+                .collect::<BTreeSet<_>>();
             let registered = r.registered.clone();
+            let known: BTreeMap<_, _> = self
+                .servers
+                .iter()
+                .map(|(path, s)| (path.clone(), s.socket_id))
+                .collect();
             let previous: Vec<_> = r.endpoints.iter().cloned().collect();
             let mut retry = r.retry.clone();
-            let job_key = (key.clone(), generation);
-            let legacy = r.legacy;
             let was_managed = r.managed;
             let job = tokio::spawn(async move {
-                let discovery = if legacy {
-                    Ok(vec![registration.endpoint.clone()])
-                } else {
-                    registration.running_endpoints().await
-                };
+                let discovery = registration.running_endpoints().await.map(|paths| {
+                    paths
+                        .into_iter()
+                        .map(protocol::Peer::capture)
+                        .collect::<Vec<_>>()
+                });
                 // An unsuccessful enumeration does not revoke previously known peers.
-                let discovered = discovery.as_deref().unwrap_or(&previous);
-                let peers = eligibility_peers(
+                let listed = discovery.as_deref().unwrap_or_default();
+                let addresses = listed.iter().map(|p| p.address.clone()).collect::<Vec<_>>();
+                let discovered = if discovery.is_ok() {
+                    &addresses
+                } else {
+                    &previous
+                };
+                let mut peers = eligibility_peers(
                     registered,
                     discovered,
                     &current,
                     &registration.endpoint,
                     &mut retry,
                 );
+                // Late hooks can fall outside the rotation window. Prioritize
+                // this batch without granting extra attempts or another retry.
+                if !pending.is_empty() {
+                    peers.retain(|p| !pending.contains(p));
+                    peers = pending
+                        .into_iter()
+                        .chain(peers)
+                        .take(PEER_ATTEMPTS)
+                        .collect();
+                }
+                let peers = peers
+                    .into_iter()
+                    .map(|address| {
+                        listed
+                            .iter()
+                            .find(|p| p.address == address)
+                            .cloned()
+                            .unwrap_or_else(|| protocol::Peer {
+                                identity: known[&address],
+                                address,
+                            })
+                    })
+                    .collect::<Vec<_>>();
                 let (source_change, eligibility) = match protocol::installation(&peers).await {
                     Ok(Some(protocol::Installation {
                         path,
@@ -1390,7 +961,6 @@ impl Controller {
                 };
                 let _ = tx
                     .send(ResultEvent::Root {
-                        key,
                         generation,
                         discovery,
                         source_change,
@@ -1398,7 +968,7 @@ impl Controller {
                     })
                     .await;
             });
-            self.root_jobs.insert(job_key, job.abort_handle());
+            self.root_job = Some(job.abort_handle());
         }
         self.retry_startup(now, tx);
         self.probe_versions(now);
@@ -1417,8 +987,12 @@ impl Controller {
             let (endpoint, generation, request, tx) =
                 (endpoint.clone(), s.generation, s.request, tx.clone());
             let job_key = (endpoint.clone(), generation, request);
+            let peer = protocol::Peer {
+                address: endpoint.clone(),
+                identity: s.socket_id,
+            };
             let job = tokio::spawn(async move {
-                let result = protocol::snapshot(&endpoint).await;
+                let result = protocol::snapshot(&peer).await;
                 let _ = tx
                     .send(ResultEvent::Snapshot {
                         endpoint,
@@ -1431,51 +1005,44 @@ impl Controller {
             self.snapshot_jobs.insert(job_key, job.abort_handle());
         }
     }
-    // Sleeping inside the original job would occupy one of eight slots
-    // and delay the first check of other registrations. Only use free slots
-    // after regular work, without moving the next discovery or its cursor.
+    // Retry plugin.list only, without moving the next discovery or its cursor.
     fn retry_startup(&mut self, now: u64, tx: &mpsc::Sender<ResultEvent>) {
         let deadline = self.started + STARTUP_MS;
         if now >= deadline {
             return;
         }
-        for (key, root) in &mut self.roots {
-            if self.root_jobs.len() == ROOT_SLOTS {
-                break;
-            }
-            let Some(retry) = &mut root.startup_retry else {
-                continue;
-            };
-            if root.busy || retry.due > now {
-                continue;
-            }
-            let peers = std::mem::take(&mut retry.peers);
-            root.busy = true;
-            let generation = root.generation;
-            let job_key = (key.clone(), generation);
-            let key = key.clone();
-            let tx = tx.clone();
-            let job = tokio::spawn(async move {
-                let remaining = deadline.saturating_sub(clock::now_ms());
-                let installation = if remaining == 0 {
-                    Err(protocol::Failure::Timeout)
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = tokio::time::sleep(Duration::from_millis(remaining)) => Err(protocol::Failure::Timeout),
-                        result = protocol::installation(&peers) => result,
-                    }
-                };
-                let _ = tx
-                    .send(ResultEvent::StartupRetry {
-                        key,
-                        generation,
-                        installation,
-                    })
-                    .await;
-            });
-            self.root_jobs.insert(job_key, job.abort_handle());
+        let Some(root) = &mut self.root else {
+            return;
+        };
+        let Some(retry) = &mut root.startup_retry else {
+            return;
+        };
+        if root.busy || retry.due > now {
+            return;
         }
+        let peers = std::mem::take(&mut retry.peers);
+        root.busy = true;
+        let generation = root.generation;
+        let tx = tx.clone();
+        let job = tokio::spawn(async move {
+            let remaining = deadline.saturating_sub(clock::now_ms());
+            let installation = if remaining == 0 {
+                Err(protocol::Failure::Timeout)
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep(Duration::from_millis(remaining)) => Err(protocol::Failure::Timeout),
+                    result = protocol::installation(&peers) => result,
+                }
+            };
+            let _ = tx
+                .send(ResultEvent::StartupRetry {
+                    generation,
+                    installation,
+                })
+                .await;
+        });
+        self.root_job = Some(job.abort_handle());
     }
 
     // Probe once per uninterrupted series of valid observations. These jobs
@@ -1498,8 +1065,12 @@ impl Controller {
                 continue;
             }
             let (endpoint, generation) = (endpoint.clone(), server.generation);
+            let peer = protocol::Peer {
+                address: endpoint.clone(),
+                identity: server.socket_id,
+            };
             server.version_probe = Some(self.version_jobs.spawn(async move {
-                let version = protocol::version(&endpoint).await;
+                let version = protocol::version(&peer).await;
                 (endpoint, generation, version)
             }));
         }
@@ -1508,34 +1079,46 @@ impl Controller {
         self.observe_gap(now);
         match result {
             ResultEvent::Root {
-                key,
                 generation,
                 discovery,
                 source_change,
                 eligibility,
             } => {
-                self.root_jobs.remove(&(key.clone(), generation));
-                let Some(r) = self.roots.get_mut(&key) else {
+                let Some(r) = &mut self.root else {
                     return;
                 };
                 if r.generation != generation {
                     self.counters.old_results_ignored += 1;
                     return;
                 }
+                self.root_job = None;
                 r.busy = false;
                 let mut removed = false;
                 match discovery {
                     Ok(endpoints) => {
                         r.healthy = true;
                         r.last_check = Some(now);
-                        let next = endpoints.into_iter().collect();
+                        let next = endpoints.iter().map(|p| p.address.clone()).collect();
                         removed = !r.endpoints.is_subset(&next);
                         r.endpoints = next;
                         self.last_useful = now;
-                        for e in &r.endpoints {
-                            self.servers
-                                .entry(e.clone())
-                                .or_insert_with(|| Server::new(now, self.server_epoch));
+                        for peer in endpoints {
+                            // A hook may have registered a replacement while
+                            // plugin.list was in flight. Don't undo its bind.
+                            if self.servers.get(&peer.address).is_some_and(|s| {
+                                s.socket_id != peer.identity
+                                    && s.socket_id.is_some()
+                                    && s.socket_id == protocol::SocketId::read(&peer.address).ok()
+                            }) {
+                                continue;
+                            }
+                            bind_server(
+                                &mut self.servers,
+                                &mut self.server_epoch,
+                                &peer.address,
+                                peer.identity,
+                                now,
+                            );
                         }
                     }
                     Err(_) => {
@@ -1543,15 +1126,15 @@ impl Controller {
                         self.counters.discovery_failures += 1;
                     }
                 }
-                // A failed first check ends the registration wait too. Only
-                // enabled == Some(true) can make this time positive evidence.
-                let first = r.eligibility_checked.is_none();
+                // A newly bound peer can extend the registration wait by
+                // clearing eligibility_checked. A recorded failure still
+                // rules out a second retry of the captured startup round.
+                let first = r.eligibility_checked.is_none() && r.plugin_failure.is_none();
                 r.eligibility_checked = Some(now);
                 match eligibility {
                     Ok(enabled) => {
                         if let Some((path, managed)) = source_change {
-                            let deferred = self.deferred_updates.contains_key(&path);
-                            r.record_path(path, managed, deferred, now);
+                            r.record_path(path, managed, &mut self.publication);
                         }
                         // A socket can keep answering enabled while the CLI
                         // disagrees. Only an actual transition warrants an
@@ -1578,34 +1161,40 @@ impl Controller {
                         r.enabled = None;
                         r.plugin_failure = Some(failure);
                         r.retry = retry;
+                        if !r.pending_peers.is_empty() && r.startup_retry.is_none() {
+                            r.due = now;
+                            r.eligibility_checked = None;
+                        }
                     }
                 }
-                self.scope_established = self.roots.values().all(|r| r.last_check.is_some());
                 if removed {
                     // Policy runs immediately after a result, before the next tick.
                     self.prune_servers(now);
                 }
             }
             ResultEvent::StartupRetry {
-                key,
                 generation,
                 installation,
             } => {
-                let Some(r) = self.roots.get_mut(&key) else {
+                let Some(r) = &mut self.root else {
                     return;
                 };
-                // The next regular job may already own this (key, generation).
+                // The regular job may already have superseded this retry.
                 if r.generation != generation || r.startup_retry.is_none() {
                     self.counters.old_results_ignored += 1;
                     return;
                 }
-                self.root_jobs.remove(&(key, generation));
+                self.root_job = None;
                 r.startup_retry = None;
                 r.busy = false;
                 // The reply may have waited in the channel past the deadline.
                 // A wake resets revalidation_until, not the process start time.
                 if now >= self.started + STARTUP_MS {
                     self.counters.old_results_ignored += 1;
+                    if !r.pending_peers.is_empty() {
+                        r.due = now;
+                        r.eligibility_checked = None;
+                    }
                     return;
                 }
                 r.eligibility_checked = Some(now);
@@ -1615,17 +1204,21 @@ impl Controller {
                         enabled,
                         managed,
                     })) => {
-                        let deferred = self.deferred_updates.contains_key(&path);
-                        // A deferred publication still needs verification, but
-                        // the retry itself must not trigger another discovery.
-                        r.record_path(path, managed, deferred, r.due);
+                        r.record_path(path, managed, &mut self.publication);
                         r.record_enabled(enabled, now);
                     }
                     Ok(None) => {
                         r.managed = false;
+                        self.publication = None;
                         r.record_enabled(false, now);
                     }
-                    Err(failure) => r.plugin_failure = Some(failure),
+                    Err(failure) => {
+                        r.plugin_failure = Some(failure);
+                        if !r.pending_peers.is_empty() {
+                            r.due = now;
+                            r.eligibility_checked = None;
+                        }
+                    }
                 }
             }
             ResultEvent::Snapshot {
@@ -1675,38 +1268,29 @@ impl Controller {
                     s.trigger = "poll";
                 }
             }
-            ResultEvent::Update {
-                mut tracker,
-                candidate,
-            } => {
-                // Keep a complete snapshot during the scan and while a staged
-                // switch is waiting for update.lock. Only a completed check
-                // with no switch (e.g. different bytes) consumes a notice here.
-                let scanned = std::mem::take(&mut self.updates_in_scan);
-                for (root, key) in &scanned {
-                    if tracker.take_retry(&crate::runtime::cache::installed(root))
-                        || candidate
-                            .as_ref()
-                            .is_some_and(|c| c.registration.plugin_root == *root)
-                    {
-                        continue;
-                    }
-                    self.deferred_updates.remove(root);
-                    if let Some(r) = self.roots.get_mut(key)
-                        && r.registration.plugin_root == *root
-                    {
-                        r.relinked = false;
-                    }
-                }
-                if let Some(staged) = candidate {
-                    // A new publication during the scan withdraws its claim,
-                    // even if the new notification names the same digest.
-                    let root = &staged.registration.plugin_root;
-                    if !self.deferred_updates.contains_key(root) || scanned.contains_key(root) {
-                        self.launch_staged(*staged);
-                    }
-                }
+            ResultEvent::Update { tracker, candidate } => {
                 self.source_tracker = Some(tracker);
+                match candidate {
+                    Ok(Some(candidate))
+                        if self.root.as_ref().is_some_and(|r| {
+                            r.enabled == Some(true)
+                                && r.registration.plugin_root == candidate.root
+                                && (!r.managed
+                                    || self.publication.as_ref().is_some_and(|(root, digest)| {
+                                        root == &candidate.root && digest == &candidate.digest
+                                    }))
+                        }) =>
+                    {
+                        self.restart = Some(candidate)
+                    }
+                    Err(_) => {
+                        self.update_error = Some(Issue::new(
+                            "update_failed",
+                            "Update check failed; the current monitor is still running",
+                        ))
+                    }
+                    Ok(_) => self.update_error = None,
+                }
             }
             ResultEvent::Native {
                 generation,
@@ -1845,11 +1429,11 @@ impl Controller {
         for job in std::mem::take(&mut self.snapshot_jobs).values() {
             job.abort();
         }
-        for job in std::mem::take(&mut self.root_jobs).values() {
+        if let Some(job) = self.root_job.take() {
             job.abort();
         }
         self.version_jobs.abort_all();
-        for r in self.roots.values_mut() {
+        if let Some(r) = &mut self.root {
             r.generation += 1;
             r.busy = false;
             r.healthy = false;
@@ -1982,16 +1566,18 @@ impl Controller {
     }
     fn retire_and_exit(&mut self, now: u64) -> bool {
         let complete = self.coverage(now);
-        // Acknowledging a new root commits us to one check (2 s discovery,
-        // up to eight 1 s calls). Queue order is oldest due first, with at most
-        // 128 roots and eight slots. Hooks never reset this wait or grant work.
-        if self.roots.values().any(|r| r.eligibility_checked.is_none()) {
+        // The first eligibility check may still be running at the startup deadline.
+        if self
+            .root
+            .as_ref()
+            .is_some_and(|r| r.eligibility_checked.is_none())
+        {
             return false;
         }
         if now < self.revalidation_until {
             return false;
         }
-        if !self.roots.is_empty() && !self.roots.values().any(|r| r.recently_enabled(now)) {
+        if self.root.as_ref().is_some_and(|r| !r.recently_enabled(now)) {
             return true;
         }
         if complete && self.servers.is_empty() {
@@ -2005,7 +1591,11 @@ impl Controller {
         now.saturating_sub(self.last_useful) >= 120000
     }
 
-    async fn run(mut self, owner: &Owner, backend: Box<dyn PowerBackend>) -> anyhow::Result<()> {
+    async fn run(
+        mut self,
+        owner: &Owner,
+        backend: Box<dyn PowerBackend>,
+    ) -> anyhow::Result<Option<Candidate>> {
         let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
         let (result_tx, mut results) = mpsc::channel(64);
         let mut power = backend::power_events_with_log(Some(&self.logger))?;
@@ -2037,12 +1627,10 @@ impl Controller {
                 _ = &mut listener => break,
                 Some(message) = incoming_rx.recv() => {
                     self.control(message, clock::now_ms(), &native);
-                    if self.upgrade_write.is_some() {
-                        break;
-                    }
                 }
                 Some(result) = results.recv() => {
                     self.result(result, clock::now_ms());
+                    if self.restart.is_some() { break; }
                     self.evaluate(clock::now_ms(), &native);
                 }
                 Some(event) = power.recv() => self.power_event(event, clock::now_ms(), &native),
@@ -2058,14 +1646,7 @@ impl Controller {
         let (done, wait) = tokio::sync::oneshot::channel();
         let _ = native.send(NativeCommand::Stop { done }).await;
         let _ = wait.await;
-        // The writer runs concurrently with native release. Returning sooner
-        // could tear down Tokio while the updater is still draining the socket.
-        if let Some(written) = self.upgrade_write {
-            written
-                .await
-                .map_err(|_| anyhow::anyhow!("failed to write upgrade handoff reply"))?;
-        }
-        Ok(())
+        Ok(self.restart)
     }
 }
 
@@ -2104,27 +1685,22 @@ fn backoff(errors: u32) -> u64 {
     }
 }
 
-fn initial_handoff(paths: Paths) -> Handoff {
-    Handoff::initial(paths, DesktopSession::current())
-}
-
 pub async fn serve(paths: Paths) -> anyhow::Result<()> {
     serve_with(paths, Box::new(NativeBackend)).await
 }
 /// Test injection preserves the real scheduler, parser, policy, and status transport.
 pub async fn serve_with(paths: Paths, backend: Box<dyn PowerBackend>) -> anyhow::Result<()> {
-    serve_with_handoff(initial_handoff(paths), backend).await
-}
-
-pub async fn serve_with_handoff(
-    boot: Handoff,
-    backend: Box<dyn PowerBackend>,
-) -> anyhow::Result<()> {
-    boot.validate_resume()?;
-    let Some(owner) = Owner::claim(boot.paths.clone())? else {
+    let Some(owner) = Owner::claim(paths.clone())? else {
         return Ok(());
     };
-    Controller::new(boot)?.run(&owner, backend).await
+    let replacement = Controller::new(paths.clone())?.run(&owner, backend).await?;
+    // The native worker has released its request. A hook must now see
+    // either an unowned socket or the new instance, never this listener.
+    drop(owner);
+    if let Some(candidate) = replacement {
+        candidate.start(&paths).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

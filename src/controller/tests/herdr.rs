@@ -31,8 +31,11 @@ async fn agent_observation_does_not_wait_for_ping_or_depend_on_its_result() {
     let endpoint = registration(dir.path(), "version.sock").endpoint;
     let listener = peer::listen(&endpoint);
     let mut c = controller(dir.path());
-    c.scope_established = true;
-    c.servers.insert(endpoint.clone(), Server::new(0, 0));
+    c.register(registration(dir.path(), "version.sock"), 0)
+        .unwrap();
+    c.root.as_mut().unwrap().due = u64::MAX;
+    c.root.as_mut().unwrap().healthy = true;
+    c.root.as_mut().unwrap().last_check = Some(0);
     let (tx, mut rx) = mpsc::channel(8);
     tokio::time::timeout(Duration::from_secs(5), async {
         c.schedule(0, &tx);
@@ -84,6 +87,9 @@ async fn agent_observation_does_not_wait_for_ping_or_depend_on_its_result() {
         assert!(c.servers[&endpoint].version.is_none());
 
         c.wake(4001);
+        // Wake also reschedules plugin.list on this socket. Keep discovery
+        // out of the version probe test, as at initial registration.
+        c.root.as_mut().unwrap().due = u64::MAX;
         c.schedule(4001, &tx);
         reply(receive(&listener, "agent.list").await, agents("working")).await;
         c.result(rx.recv().await.unwrap(), 4001);
@@ -110,7 +116,13 @@ async fn a_late_version_cannot_describe_a_recovered_server() {
     let endpoint = registration(dir.path(), "restart.sock").endpoint;
     let listener = peer::listen(&endpoint);
     let mut c = controller(dir.path());
-    c.servers.insert(endpoint.clone(), Server::new(0, 0));
+    bind_server(
+        &mut c.servers,
+        &mut c.server_epoch,
+        &endpoint,
+        protocol::SocketId::read(&endpoint).ok(),
+        0,
+    );
     let (tx, mut rx) = mpsc::channel(8);
     tokio::time::timeout(Duration::from_secs(5), async {
         c.schedule(0, &tx);
@@ -154,12 +166,16 @@ async fn a_queued_pong_cannot_describe_a_readded_address() {
     let listener = peer::listen(&endpoint);
     let mut c = controller(dir.path());
     let (tx, mut rx) = mpsc::channel(8);
-    let mut config = c.config.snapshot();
-    let mut configure = |c: &mut Controller, endpoints, now| {
-        config.additional_endpoints = endpoints;
-        std::fs::write(&c.paths.config, toml::to_string(&config).unwrap()).unwrap();
-        c.config.reload().unwrap();
-        c.reconcile_servers(now);
+    let configure = |c: &mut Controller, endpoints: Vec<String>, now| {
+        for e in endpoints {
+            bind_server(
+                &mut c.servers,
+                &mut c.server_epoch,
+                &e,
+                protocol::SocketId::read(&e).ok(),
+                now,
+            );
+        }
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         configure(&mut c, vec![endpoint.clone()], 0);
@@ -180,7 +196,10 @@ async fn a_queued_pong_cannot_describe_a_readded_address() {
         {
             tokio::task::yield_now().await;
         }
-        configure(&mut c, vec![], 2);
+        // Simulate a completed discovery withdrawing the alias after its
+        // pong was queued, before the next invocation reuses its address.
+        c.servers.remove(&endpoint);
+        c.server_epoch += 1;
         configure(&mut c, vec![endpoint.clone()], 3);
         c.servers
             .get_mut(&endpoint)
@@ -211,7 +230,8 @@ async fn required_method_failures_are_distinct_private_and_clear_on_recovery() {
     let endpoint = registration(dir.path(), "private.sock").endpoint;
     let listener = peer::listen(&endpoint);
     let mut c = controller(dir.path());
-    c.register_legacy(endpoint.clone(), 0).unwrap();
+    c.register(registration(dir.path(), "private.sock"), 0)
+        .unwrap();
     let (tx, mut rx) = mpsc::channel(8);
     let rejected = json!({"error":{"code":"unknown_method","message":"/private/path"}});
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -254,7 +274,12 @@ async fn required_method_failures_are_distinct_private_and_clear_on_recovery() {
             assert!(!serde_json::to_string(&status).unwrap().contains("private"));
             let issues = status.diagnostics.unwrap().issues;
             if expected.is_empty() {
-                assert!(issues.is_empty(), "{issues:?}");
+                // The test executable is not a Herdr CLI. Recovery clears
+                // both RPC issues but does not make enumeration complete.
+                assert_eq!(
+                    issues.iter().map(|i| i.code.as_str()).collect::<Vec<_>>(),
+                    ["discovery_failed"]
+                );
             }
             for &code in expected {
                 assert!(issues.iter().any(|i| i.code == code), "{issues:?}");
@@ -284,36 +309,34 @@ async fn after_wake_failed_enumeration_limits_coverage_not_direct_evidence() {
         for name in ["a", "b"] {
             let mut r = registration(dir.path(), name);
             r.herdr_bin = cli.clone();
-            r.env.insert("HERDR_CONFIG_PATH".into(), name.into());
-            r.plugin_root = dir.path().join(name).with_extension("plugin");
             peers.push((peer::listen(&r.endpoint), r.plugin_root.clone()));
             c.register(r, 0).unwrap();
         }
         let (native, mut commands) = mpsc::channel(4);
         c.power_event(backend::PowerEvent::Suspend, 1, &native);
-        // Both session-list commands will fail, but the registered servers
-        // are still reachable. Only A enables the plugin. Only B can have work.
+        // Enumeration fails. Both sessions share a single enabled registry;
+        // the invoking server confirms enablement and only B can report work.
         std::fs::remove_file(cli).unwrap();
         c.power_event(backend::PowerEvent::Resume, 2, &native);
         let (tx, mut rx) = mpsc::channel(4);
         tokio::time::timeout(Duration::from_secs(4), async {
             c.schedule(3, &tx);
-            for (i, (listener, root)) in peers.iter().enumerate() {
-                for _ in 0..2 {
+            for (i, (listener, root)) in peers.iter().enumerate().rev() {
+                for _ in 0..if i == 1 { 2 } else { 1 } {
                     let mut stream = listener.accept().await.unwrap();
                     let req: Value = peer::read(&mut stream).await.unwrap();
                     let frame = match req["method"].as_str().unwrap() {
                         "plugin.list" => json!({"result":{"type":"plugin_list","plugins":[{
-                            "plugin_id":"herdr-idle-inhibitor", "enabled":i == 0, "plugin_root":root
+                            "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":root
                         }]}}),
-                        "agent.list" => agents(if i == 1 && working { "working" } else { "idle" }),
+                        "agent.list" => agents(if i == 0 && working { "working" } else { "idle" }),
                         method => panic!("unexpected method: {method}"),
                     };
                     reply((stream, req["id"].clone()), frame).await;
                     c.result(rx.recv().await.unwrap(), 4);
                     c.evaluate(4, &native);
                 }
-                if i == 0 {
+                if i == 1 {
                     assert!(
                         commands.try_recv().is_err(),
                         "eligibility alone is insufficient"
@@ -325,7 +348,7 @@ async fn after_wake_failed_enumeration_limits_coverage_not_direct_evidence() {
         .unwrap();
         let status = c.status(4);
         let observed = status.observation;
-        assert_eq!(c.counters.discovery_failures, 2);
+        assert_eq!(c.counters.discovery_failures, 1);
         assert_eq!(c.counters.snapshot_resume, 2);
         assert_eq!(observed.servers_current, Some(2));
         assert!(!observed.complete);
@@ -346,7 +369,7 @@ async fn after_wake_failed_enumeration_limits_coverage_not_direct_evidence() {
 
 // Drive the controller's clock explicitly. Keep snapshot traffic out of
 // the fixture so each connection witnesses an enabled-state check.
-fn startup(dir: &std::path::Path) -> (Controller, String, Listener) {
+fn startup(dir: &std::path::Path) -> (Controller, Listener) {
     let mut c = controller(dir);
     let start = clock::now_ms();
     c.started = start;
@@ -354,10 +377,8 @@ fn startup(dir: &std::path::Path) -> (Controller, String, Listener) {
     c.revalidation_until = start + 5000;
     let r = registration(dir, "first.sock");
     let listener = peer::listen(&r.endpoint);
-    let key = r.root_key();
     c.register(r, start).unwrap();
-    c.roots.get_mut(&key).unwrap().legacy = true;
-    (c, key, listener)
+    (c, listener)
 }
 
 fn poll_roots(c: &mut Controller, elapsed: u64, tx: &mpsc::Sender<ResultEvent>) {
@@ -368,9 +389,153 @@ fn poll_roots(c: &mut Controller, elapsed: u64, tx: &mpsc::Sender<ResultEvent>) 
 }
 
 #[tokio::test]
+async fn a_restarted_listener_gets_a_turn_without_rearming_the_startup_retry() {
+    let dir = fixtures::tempdir();
+    let (mut c, first) = startup(dir.path());
+    let start = c.started;
+    let (tx, mut rx) = mpsc::channel(8);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        poll_roots(&mut c, 0, &tx);
+        drop(receive(&first, "plugin.list").await);
+        c.result(rx.recv().await.unwrap(), start + 100);
+        poll_roots(&mut c, 1100, &tx);
+        let request = receive(&first, "plugin.list").await;
+        let r = registration(dir.path(), "first.sock");
+        #[cfg(unix)]
+        std::fs::remove_file(&r.endpoint).unwrap();
+        #[cfg(windows)]
+        std::fs::write(&r.endpoint, format!("{}:2", std::process::id())).unwrap();
+        #[cfg(unix)]
+        let replacement = peer::listen(&r.endpoint);
+        #[cfg(unix)]
+        let next = &replacement;
+        #[cfg(windows)]
+        let next = &first;
+        c.register(r, start + 1150).unwrap();
+        drop(request);
+        c.result(rx.recv().await.unwrap(), start + 1200);
+        poll_roots(&mut c, 1200, &tx);
+        assert!(c.root.as_ref().unwrap().busy, "replacement skipped");
+        drop(receive(next, "plugin.list").await);
+        c.result(rx.recv().await.unwrap(), start + 1300);
+        poll_roots(&mut c, 2300, &tx);
+        assert!(!c.root.as_ref().unwrap().busy, "second startup retry");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_late_custom_listener_gets_a_slot_even_after_a_full_failed_round() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let start = clock::now_ms();
+    c.started = start;
+    c.last_tick = start;
+    let (tx, mut rx) = mpsc::channel(8);
+    for n in 0..16 {
+        c.register(registration(dir.path(), &format!("{n:02}")), start)
+            .unwrap();
+    }
+    poll_roots(&mut c, 0, &tx);
+    c.result(rx.recv().await.unwrap(), start + 100);
+    poll_roots(&mut c, 1100, &tx);
+    let late = registration(dir.path(), "zz");
+    let listener = peer::listen(&late.endpoint);
+    c.register(late, start + 1101).unwrap();
+    c.result(rx.recv().await.unwrap(), start + 1200);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        poll_roots(&mut c, 1200, &tx);
+        tokio::select! {
+            req = receive(&listener, "plugin.list") => drop(req),
+            _ = rx.recv() => panic!("skipped the late server"),
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn custom_hook_during_stalled_retry_survives_both_deadline_orderings() {
+    for tick_first in [true, false] {
+        let dir = fixtures::tempdir();
+        let (mut c, first) = startup(dir.path());
+        let start = c.started;
+        let (tx, mut rx) = mpsc::channel(8);
+        let b = registration(dir.path(), "custom.sock");
+        let second = peer::listen(&b.endpoint);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            poll_roots(&mut c, 0, &tx);
+            drop(receive(&first, "plugin.list").await);
+            c.result(rx.recv().await.unwrap(), start + 100);
+            poll_roots(&mut c, 1100, &tx);
+            let request = receive(&first, "plugin.list").await;
+            c.register(b, start + 1300).unwrap();
+            drop(request);
+            let late = rx.recv().await.unwrap();
+            if tick_first {
+                poll_roots(&mut c, 5000, &tx);
+            }
+            c.result(late, start + 5000);
+            if !tick_first {
+                poll_roots(&mut c, 5000, &tx);
+            }
+            assert!(!c.retire_and_exit(start + 5000), "tick first: {tick_first}");
+            reply(
+                receive(&second, "plugin.list").await,
+                json!({"result":{"type":"plugin_list","plugins":[{
+                    "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":dir.path()
+                }]}}),
+            )
+            .await;
+            c.result(rx.recv().await.unwrap(), start + 5100);
+            assert_eq!(c.eligibility(start + 5100), (true, true));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn alternating_hook_contexts_do_not_cancel_the_registry_check() {
+    let dir = fixtures::tempdir();
+    let (mut c, listener) = startup(dir.path());
+    let (tx, mut rx) = mpsc::channel(8);
+    let start = c.started;
+    let mut r = c.root.as_ref().unwrap().registration.clone();
+    for time in [0, 5000, 10000, 15000] {
+        // No sleep/wake during these ordinary five-second polls.
+        c.last_tick = start + time;
+        poll_roots(&mut c, time, &tx);
+        let request = receive(&listener, "plugin.list").await;
+        if time % 10000 == 0 {
+            r.env.insert("HERDR_CONFIG_PATH".into(), "second".into());
+        } else {
+            r.env.remove("HERDR_CONFIG_PATH");
+        }
+        c.register(r.clone(), start + time + 1).unwrap();
+        reply(
+            request,
+            json!({"result":{"type":"plugin_list","plugins":[{
+                "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":dir.path()
+            }]}}),
+        )
+        .await;
+        c.result(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("registration cancelled poll")
+                .unwrap(),
+            start + time + 10,
+        );
+        assert_eq!(c.eligibility(start + time + 11), (true, true));
+    }
+}
+
+#[tokio::test]
 async fn startup_retry_reuses_peer_order_and_preserves_the_ordinary_poll() {
     let dir = fixtures::tempdir();
-    let (mut c, key, first) = startup(dir.path());
+    let (mut c, first) = startup(dir.path());
     let start = c.started;
     let b = registration(dir.path(), "second.sock");
     let second = peer::listen(&b.endpoint);
@@ -378,13 +543,16 @@ async fn startup_retry_reuses_peer_order_and_preserves_the_ordinary_poll() {
     let (tx, mut rx) = mpsc::channel(8);
     tokio::time::timeout(Duration::from_secs(4), async {
         poll_roots(&mut c, 100, &tx);
-        for peer in [&first, &second] {
+        for peer in [&second, &first] {
             drop(receive(peer, "plugin.list").await);
         }
         c.result(rx.recv().await.unwrap(), start + 200);
         assert_eq!(c.eligibility(start + 200), (false, false));
-        assert_eq!(c.roots[&key].last_check, Some(start + 200));
-        assert!(c.root_jobs.is_empty());
+        assert_eq!(
+            c.root.as_ref().unwrap().eligibility_checked,
+            Some(start + 200)
+        );
+        assert!(c.root_job.is_none());
 
         // A later hook sorts ahead of the second peer. It must neither
         // postpone the retry nor insert another socket into the saved round.
@@ -392,15 +560,15 @@ async fn startup_retry_reuses_peer_order_and_preserves_the_ordinary_poll() {
         let unexpected = peer::listen(&late.endpoint);
         c.register(late, start + 800).unwrap();
         poll_roots(&mut c, 1199, &tx);
-        assert!(!c.roots[&key].busy);
+        assert!(!c.root.as_ref().unwrap().busy);
         poll_roots(&mut c, 1200, &tx);
-        assert!(c.roots[&key].busy, "missing startup retry");
+        assert!(c.root.as_ref().unwrap().busy, "missing startup retry");
         let second_request = tokio::select! {
             biased;
             _ = unexpected.accept() => panic!("retry contacted a later registration"),
             call = async {
-                drop(receive(&first, "plugin.list").await);
-                receive(&second, "plugin.list").await
+                drop(receive(&second, "plugin.list").await);
+                receive(&first, "plugin.list").await
             } => call,
         };
         let moved = dir.path().join("new");
@@ -412,16 +580,20 @@ async fn startup_retry_reuses_peer_order_and_preserves_the_ordinary_poll() {
             }]}}),
         )
         .await;
-        while c.roots[&key].busy {
+        while c.root.as_ref().unwrap().busy {
             c.result(rx.recv().await.unwrap(), start + 1210);
         }
         assert_eq!(c.eligibility(start + 1210), (true, true));
-        assert_eq!(c.roots[&key].registration.plugin_root, moved);
-        assert!(!c.roots[&key].relinked);
-        assert_eq!(c.roots[&key].last_check, Some(start + 200));
+        let root = c.root.as_ref().unwrap();
+        assert_eq!(root.registration.plugin_root, moved);
+        assert!(root.managed);
+        assert_eq!(
+            root.last_check, None,
+            "an unsuccessful session list must not imply coverage"
+        );
         assert_eq!(c.counters.discovery_attempts, 1);
         poll_roots(&mut c, 5099, &tx);
-        assert!(!c.roots[&key].busy);
+        assert!(!c.root.as_ref().unwrap().busy);
         poll_roots(&mut c, 5100, &tx);
         assert_eq!(c.counters.discovery_attempts, 2);
     })
@@ -430,10 +602,10 @@ async fn startup_retry_reuses_peer_order_and_preserves_the_ordinary_poll() {
 }
 
 #[tokio::test]
-async fn a_path_change_only_forces_a_local_relink() {
+async fn a_path_change_tracks_the_new_installation_and_its_source() {
     for managed in [false, true] {
         let dir = fixtures::tempdir();
-        let (mut c, key, listener) = startup(dir.path());
+        let (mut c, listener) = startup(dir.path());
         let start = c.started;
         let (tx, mut rx) = mpsc::channel(8);
         tokio::time::timeout(Duration::from_secs(4), async {
@@ -449,11 +621,11 @@ async fn a_path_change_only_forces_a_local_relink() {
                 json!({"result":{"type":"plugin_list","plugins":[plugin]}}),
             )
             .await;
-            while c.roots[&key].busy {
+            while c.root.as_ref().unwrap().busy {
                 c.result(rx.recv().await.unwrap(), start + 200);
             }
-            assert_eq!(c.roots[&key].registration.plugin_root, moved);
-            assert_eq!(c.roots[&key].relinked, !managed);
+            assert_eq!(c.root.as_ref().unwrap().registration.plugin_root, moved);
+            assert_eq!(c.root.as_ref().unwrap().managed, managed);
         })
         .await
         .unwrap();
@@ -463,7 +635,7 @@ async fn a_path_change_only_forces_a_local_relink() {
 #[tokio::test]
 async fn a_moved_disabled_installation_never_inherits_the_previous_paths_enablement() {
     let dir = fixtures::tempdir();
-    let (mut c, key, listener) = startup(dir.path());
+    let (mut c, listener) = startup(dir.path());
     let (tx, mut rx) = mpsc::channel(8);
     let moved = dir.path().join("new");
     tokio::time::timeout(Duration::from_secs(4), async {
@@ -476,122 +648,21 @@ async fn a_moved_disabled_installation_never_inherits_the_previous_paths_enablem
                 }]}}),
             )
             .await;
-            // A control request may be handled between any two results.
-            while c.roots[&key].busy {
+            while c.root.as_ref().unwrap().busy {
                 c.result(rx.recv().await.unwrap(), c.started + elapsed + 1);
-                assert!(!c.scan_eligible(&key, &moved));
             }
-            assert_eq!(c.scan_eligible(&key, path), enabled);
+            assert_eq!(c.root.as_ref().unwrap().registration.plugin_root, path);
+            assert_eq!(c.root.as_ref().unwrap().enabled, Some(enabled));
         }
     })
     .await
     .unwrap();
-}
-
-#[tokio::test]
-async fn switching_source_at_the_same_path_withdraws_a_staged_linked_build() {
-    use super::membership::scan_update;
-    use crate::runtime::cache;
-    let dir = fixtures::tempdir();
-    let (mut c, key, listener) = startup(dir.path());
-    let start = c.started;
-    let source = cache::installed(dir.path());
-    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-    std::fs::write(&source, b"different bytes").unwrap();
-    c.source_tracker = Some(SourceTracker::new(c.executable_digest.clone(), source));
-    c.executable = dir.path().join("missing-helper");
-    let (tx, mut rx) = mpsc::channel(8);
-    let mut staged = None;
-    tokio::time::timeout(Duration::from_secs(4), async {
-        for (elapsed, managed) in [(100, false), (5100, true), (10100, false)] {
-            // These are ordinary ticks, not an execution gap before the third poll.
-            c.last_tick = start + elapsed;
-            poll_roots(&mut c, elapsed, &tx);
-            let metadata = managed.then(|| json!({"kind":"github"}));
-            reply(
-                receive(&listener, "plugin.list").await,
-                json!({"result":{"type":"plugin_list","plugins":[{
-                    "plugin_id":"herdr-idle-inhibitor", "enabled":true,
-                    "plugin_root":dir.path(), "source":metadata
-                }]}}),
-            )
-            .await;
-            let now = start + elapsed + 50;
-            while c.roots[&key].busy {
-                c.result(rx.recv().await.unwrap(), now);
-            }
-            assert_eq!(c.counters.old_results_ignored, 0);
-            if let Some(earlier) = staged.take() {
-                c.result(earlier, now);
-                assert!(
-                    !c.paths.state.join("updates").exists(),
-                    "launched a stale helper"
-                );
-            }
-            let scan = scan_update(&mut c, now).await;
-            let ResultEvent::Update { candidate, tracker } = &scan else {
-                unreachable!()
-            };
-            assert_eq!(candidate.is_some(), !managed);
-            if managed {
-                assert_eq!(tracker.fingerprints_read(), 1, "re-read a GitHub build");
-                c.result(scan, now);
-            } else {
-                staged = Some(scan);
-            }
-        }
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn a_retry_finding_a_deferred_relink_preserves_the_regular_verification() {
-    for enabled in [false, true] {
-        let dir = fixtures::tempdir();
-        let (mut c, key, listener) = startup(dir.path());
-        let start = c.started;
-        let moved = dir.path().join("published");
-        // A publication can be known before any registration points to it.
-        c.defer_update(moved.clone(), "b".repeat(64), start)
-            .unwrap();
-        let (tx, mut rx) = mpsc::channel(8);
-        tokio::time::timeout(Duration::from_secs(4), async {
-            poll_roots(&mut c, 100, &tx);
-            drop(receive(&listener, "plugin.list").await);
-            c.result(rx.recv().await.unwrap(), start + 200);
-            poll_roots(&mut c, 1200, &tx);
-            let response = |enabled: bool| {
-                json!({"result":{"type":"plugin_list","plugins":[{
-                    "plugin_id":"herdr-idle-inhibitor", "enabled":enabled, "plugin_root":moved
-                }]}})
-            };
-            reply(receive(&listener, "plugin.list").await, response(enabled)).await;
-            c.result(rx.recv().await.unwrap(), start + 1210);
-            assert_eq!(c.eligibility(start + 1210), (enabled, enabled));
-            assert_eq!(c.roots[&key].registration.plugin_root, moved);
-            assert!(!c.roots[&key].eligible_for_update(&c.deferred_updates));
-            poll_roots(&mut c, 1300, &tx);
-            assert_eq!(c.counters.discovery_attempts, 1, "enabled={enabled}");
-            if !enabled {
-                assert!(c.retire_and_exit(start + 5000));
-                return;
-            }
-            poll_roots(&mut c, 5100, &tx);
-            assert_eq!(c.counters.discovery_attempts, 2);
-            reply(receive(&listener, "plugin.list").await, response(true)).await;
-            c.result(rx.recv().await.unwrap(), start + 5110);
-            assert!(c.roots[&key].eligible_for_update(&c.deferred_updates));
-        })
-        .await
-        .unwrap();
-    }
 }
 
 #[tokio::test]
 async fn an_expired_retry_cannot_block_or_finish_the_next_regular_check() {
     let dir = fixtures::tempdir();
-    let (mut c, key, listener) = startup(dir.path());
+    let (mut c, listener) = startup(dir.path());
     let start = c.started;
     let (tx, mut rx) = mpsc::channel(8);
     tokio::time::timeout(Duration::from_secs(4), async {
@@ -599,37 +670,27 @@ async fn an_expired_retry_cannot_block_or_finish_the_next_regular_check() {
         drop(receive(&listener, "plugin.list").await);
         c.result(rx.recv().await.unwrap(), start + 100);
 
-        // Another enabled installation keeps the monitor alive at five seconds.
-        let other = registration(dir.path(), "other.sock").endpoint;
-        let sibling = peer::listen(&other);
-        c.register_legacy(other, start + 200).unwrap();
-        poll_roots(&mut c, 200, &tx);
         let enabled = json!({"result":{"type":"plugin_list","plugins":[{
             "plugin_id":"herdr-idle-inhibitor", "enabled":true, "plugin_root":dir.path()
         }]}});
-        reply(receive(&sibling, "plugin.list").await, enabled.clone()).await;
-        while !c.root_jobs.is_empty() {
-            c.result(rx.recv().await.unwrap(), start + 210);
-        }
         poll_roots(&mut c, 1100, &tx);
         reply(receive(&listener, "plugin.list").await, enabled).await;
         let queued = rx.recv().await.unwrap();
         // The tick and the retry result are ready in the same select.
         poll_roots(&mut c, 5000, &tx);
-        assert!(!c.retire_and_exit(start + 5000));
-        assert_eq!(c.counters.discovery_attempts, 3);
+        assert_eq!(c.counters.discovery_attempts, 2);
         c.result(queued, start + 5000);
-        assert!(c.roots[&key].busy);
-        assert_eq!(c.roots[&key].enabled, None);
-        assert_eq!(c.root_jobs.len(), 1);
+        assert!(c.root.as_ref().unwrap().busy);
+        assert_eq!(c.root.as_ref().unwrap().enabled, None);
+        assert!(c.root_job.is_some());
         reply(
             receive(&listener, "plugin.list").await,
             json!({"result":{"type":"plugin_list","plugins":[]}}),
         )
         .await;
         c.result(rx.recv().await.unwrap(), start + 5010);
-        assert_eq!(c.roots[&key].enabled, Some(false));
-        assert!(c.root_jobs.is_empty());
+        assert_eq!(c.root.as_ref().unwrap().enabled, Some(false));
+        assert!(c.root_job.is_none());
     })
     .await
     .unwrap();
@@ -639,7 +700,7 @@ async fn an_expired_retry_cannot_block_or_finish_the_next_regular_check() {
 async fn startup_retry_cannot_repeat_extend_exit_or_accept_late_or_pre_sleep_evidence() {
     for case in ["persistent", "late", "wake", "wake-before-retry"] {
         let dir = fixtures::tempdir();
-        let (mut c, key, listener) = startup(dir.path());
+        let (mut c, listener) = startup(dir.path());
         let start = c.started;
         let (tx, mut rx) = mpsc::channel(8);
         tokio::time::timeout(Duration::from_secs(4), async {
@@ -652,19 +713,25 @@ async fn startup_retry_cannot_repeat_extend_exit_or_accept_late_or_pre_sleep_evi
                 drop(receive(&listener, "plugin.list").await);
                 c.result(rx.recv().await.unwrap(), start + 400);
                 poll_roots(&mut c, 1400, &tx);
-                assert!(!c.roots[&key].busy, "wake must not grant a startup retry");
+                assert!(
+                    !c.root.as_ref().unwrap().busy,
+                    "wake must not grant a startup retry"
+                );
                 return;
             }
             poll_roots(&mut c, 1200, &tx);
-            assert!(c.roots[&key].busy, "{case}: missing startup retry");
+            assert!(
+                c.root.as_ref().unwrap().busy,
+                "{case}: missing startup retry"
+            );
             let request = receive(&listener, "plugin.list").await;
             if case == "persistent" {
                 drop(request);
                 c.result(rx.recv().await.unwrap(), start + 1300);
-                let r = c.roots[&key].registration.clone();
+                let r = c.root.as_ref().unwrap().registration.clone();
                 c.register(r, start + 1400).unwrap();
                 poll_roots(&mut c, 2300, &tx);
-                assert!(!c.roots[&key].busy);
+                assert!(!c.root.as_ref().unwrap().busy);
                 assert!(c.retire_and_exit(start + 5000));
             } else {
                 let moved = dir.path().join("stale");
@@ -684,8 +751,11 @@ async fn startup_retry_cannot_repeat_extend_exit_or_accept_late_or_pre_sleep_evi
                     5000
                 };
                 c.result(queued, start + elapsed);
-                assert_eq!(c.roots[&key].registration.plugin_root, dir.path());
-                assert!(!c.roots[&key].busy);
+                assert_eq!(
+                    c.root.as_ref().unwrap().registration.plugin_root,
+                    dir.path()
+                );
+                assert!(!c.root.as_ref().unwrap().busy);
             }
             assert_eq!(c.eligibility(start + 5000), (false, false));
             assert_eq!(c.counters.discovery_attempts, 1);
@@ -719,7 +789,7 @@ async fn startup_negative_api_error_or_late_failure_gets_no_extra_check() {
         (None, 4000),
     ] {
         let dir = fixtures::tempdir();
-        let (mut c, key, listener) = startup(dir.path());
+        let (mut c, listener) = startup(dir.path());
         let start = c.started;
         let (tx, mut rx) = mpsc::channel(8);
         tokio::time::timeout(Duration::from_secs(4), async {
@@ -729,11 +799,11 @@ async fn startup_negative_api_error_or_late_failure_gets_no_extra_check() {
                 Some(response) => reply(call, response).await,
                 None => drop(call),
             }
-            while c.roots[&key].busy {
+            while c.root.as_ref().unwrap().busy {
                 c.result(rx.recv().await.unwrap(), start + at);
             }
             poll_roots(&mut c, at + 1000, &tx);
-            assert!(!c.roots[&key].busy);
+            assert!(!c.root.as_ref().unwrap().busy);
             assert_eq!(c.eligibility(start + at + 1000), (false, false));
             assert!(c.retire_and_exit(start + 5000));
         })

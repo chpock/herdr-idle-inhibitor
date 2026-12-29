@@ -22,6 +22,8 @@ pub fn name(endpoint: &str) -> Name<'_> {
 }
 
 pub fn listen(endpoint: &str) -> Listener {
+    #[cfg(windows)]
+    std::fs::write(endpoint, format!("{}:1", std::process::id())).unwrap();
     ListenerOptions::new()
         .name(name(endpoint))
         .create_tokio()

@@ -2,12 +2,63 @@ use super::{
     ipc::{DesktopSession, Operation, Reply, query},
     paths::Paths,
 };
-use crate::{herdr::discovery::Registration, local::private_dir};
+use crate::{
+    herdr::{
+        discovery::Registration,
+        protocol::{self, Failure, Peer},
+    },
+    local::private_dir,
+};
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use std::{
     path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
+
+async fn verify_installation(r: &Registration) -> anyhow::Result<()> {
+    let caller = Peer {
+        address: r.endpoint.clone(),
+        identity: r.socket_id,
+    };
+    let transient =
+        |e: &Failure| matches!(e, Failure::Absent | Failure::Unavailable | Failure::Timeout);
+    let mut result = protocol::installation_at(&caller).await;
+    if result.as_ref().is_err_and(transient) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        result = protocol::installation_at(&caller).await;
+    }
+    // A transport failure alone cannot authorize startup. Only then consult
+    // siblings, without giving a newly-bound caller socket a second identity.
+    // Discovery is bounded to two seconds and each plugin.list to one. Run
+    // sibling checks together so even seven silent peers cost one timeout.
+    if result.as_ref().is_err_and(transient) {
+        let mut seen = std::collections::BTreeSet::from([caller.address]);
+        let peers = r
+            .running_endpoints()
+            .await?
+            .into_iter()
+            .filter(|address| seen.insert(address.clone()))
+            .take(protocol::PEER_ATTEMPTS - 1)
+            .map(Peer::capture)
+            .collect::<Vec<_>>();
+        // Consume replies in discovery order: a fast positive must not override
+        // a preceding disable, removal, malformed response or API rejection.
+        let mut checks: FuturesOrdered<_> = peers.iter().map(protocol::installation_at).collect();
+        while let Some(reply) = checks.next().await {
+            result = reply;
+            if !result.as_ref().is_err_and(transient) {
+                break;
+            }
+        }
+    }
+    let plugin = result.map_err(|_| anyhow::anyhow!("cannot verify plugin enablement"))?;
+    anyhow::ensure!(
+        plugin.is_some_and(|p| p.enabled && p.path == r.plugin_root),
+        "plugin disabled, absent or no longer installed here"
+    );
+    Ok(())
+}
 
 pub async fn ensure(r: Registration) -> anyhow::Result<Reply> {
     r.validate()?;
@@ -15,39 +66,19 @@ pub async fn ensure(r: Registration) -> anyhow::Result<Reply> {
     let operation = Operation::RegisterAndRefresh {
         registration: r.clone(),
     };
-    // Keep live refreshes off disk. A connection first admitted during an
-    // update also needs to survive an independent exit before handoff: the
-    // updater may have to restart from a snapshot taken before this hook.
-    let mut admitted = None;
-    if super::update::pending(&paths)? {
-        match query(&paths.endpoint, operation.clone()).await {
-            Ok(reply) => {
-                let reply = accepted(reply)?;
-                if !reply.registration_added {
-                    return Ok(reply);
-                }
-                admitted = Some(reply);
-            }
-            Err(e) if matches!(e.exit, 3 | 4) => (),
-            Err(e) => anyhow::bail!("monitor activation failed: {}", e.code),
-        }
-    }
-    let Some(_activation) = super::update::activation_guard(&paths, &r).await? else {
-        if let Some(reply) = admitted {
-            return Ok(reply);
-        }
-        anyhow::bail!("Update in progress; monitoring will resume automatically");
-    };
-    // The update may have finished while queue.lock was busy. In that
-    // case register under the shared gate with the owner that survived.
+    // Hooks racing a restart wait in their own Herdr process, never in a
+    // persistent queue. The replacement is an ordinary singleton start.
+    let _gate = super::update::activation_guard(&paths).await?;
     let reply = match query(&paths.endpoint, operation.clone()).await {
         Ok(reply) => reply,
-        Err(e) if e.exit == 3 => start(&paths, operation).await?,
+        Err(e) if e.exit == 3 => {
+            // A queued hook may outlive the server or an enabled installation.
+            verify_installation(&r).await?;
+            start(&paths, operation).await?
+        }
         Err(e) => anyhow::bail!("monitor activation failed: {}", e.code),
     };
-    let reply = accepted(reply)?;
-    super::update::replay_pending(&paths).await?;
-    Ok(reply)
+    accepted(reply)
 }
 
 fn accepted(reply: Reply) -> anyhow::Result<Reply> {
@@ -87,8 +118,7 @@ async fn start(paths: &Paths, operation: Operation) -> anyhow::Result<Reply> {
     }
 }
 
-/// Ordinary startup, replacement and recovery must all leave the checkout
-/// and use the selected session, not an installer's unrelated desktop bus.
+/// Run long-lived processes outside the replaceable checkout.
 pub(super) fn detached(
     binary: &Path,
     paths: &Paths,
@@ -108,8 +138,13 @@ pub(super) fn detached(
         }
     }
     command
-        .env("HERDR_IDLE_INHIBITOR_CONFIG", &paths.config)
-        .env("HERDR_IDLE_INHIBITOR_STATE", &paths.state)
+        .env(
+            "HERDR_PLUGIN_CONFIG_DIR",
+            paths
+                .config
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing plugin config directory"))?,
+        )
         .env("XDG_CURRENT_DESKTOP", &session.desktop);
     if let Some(bus) = &session.bus {
         command.env("DBUS_SESSION_BUS_ADDRESS", bus);

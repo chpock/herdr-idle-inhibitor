@@ -6,11 +6,79 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 use tokio::io::{AsyncWriteExt, BufReader};
 
-async fn request(endpoint: &str, method: &str, params: Value) -> anyhow::Result<(String, Vec<u8>)> {
-    validate_endpoint(endpoint)?;
+pub(crate) const PEER_ATTEMPTS: usize = 8;
+
+// A custom address learned from a hook may later be bound by an unrelated
+// registry. Match the socket instance, not the plugin checkout or user ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct SocketId {
+    #[cfg(unix)]
+    file: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    marker: (u32, u128),
+}
+
+impl SocketId {
+    pub fn read(path: &str) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::symlink_metadata(path)?;
+            Ok(Self {
+                file: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+            })
+        }
+        #[cfg(windows)]
+        {
+            // Herdr writes PID:creation-time beside its named pipe.
+            use std::io::{Error, ErrorKind, Read};
+            let mut text = String::new();
+            std::fs::File::open(path)?
+                .take(64)
+                .read_to_string(&mut text)?;
+            let marker = text
+                .split_once(':')
+                .and_then(|(pid, stamp)| Some((pid.parse().ok()?, stamp.parse().ok()?)))
+                .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+            Ok(Self { marker })
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Peer {
+    pub address: String,
+    pub identity: Option<SocketId>,
+}
+impl Peer {
+    pub fn capture(address: String) -> Self {
+        Self {
+            identity: SocketId::read(&address).ok(),
+            address,
+        }
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        if Some(SocketId::read(&self.address)?) != self.identity {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        Ok(())
+    }
+}
+
+async fn request(
+    endpoint: &Peer,
+    method: &str,
+    params: Value,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    validate_endpoint(&endpoint.address)?;
     let id = uuid::Uuid::new_v4().to_string();
     tokio::time::timeout(Duration::from_secs(1), async {
-        let mut stream = local::connect(endpoint).await?;
+        endpoint.verify()?;
+        let mut stream = local::connect(&endpoint.address).await?;
+        // Connect can yield. Do not send even the first request to a
+        // replacement that appeared while the connection was being opened.
+        endpoint.verify()?;
         let mut bytes = serde_json::to_vec(&json!({"id":id, "method":method, "params":params}))?;
         bytes.push(b'\n');
         stream.write_all(&bytes).await?;
@@ -175,17 +243,17 @@ pub(super) fn parse_ping(bytes: &[u8], id: &str) -> Result<String, Failure> {
     Ok(version)
 }
 
-pub(crate) async fn version(endpoint: &str) -> Option<String> {
+pub(crate) async fn version(endpoint: &Peer) -> Option<String> {
     let (id, frame) = request(endpoint, "ping", json!({})).await.ok()?;
     parse_ping(&frame, &id).ok()
 }
 
-pub(crate) async fn snapshot(endpoint: &str) -> Result<Vec<Agent>, Failure> {
+pub(crate) async fn snapshot(endpoint: &Peer) -> Result<Vec<Agent>, Failure> {
     let (id, frame) = request(endpoint, "agent.list", json!({})).await?;
     parse_agents(&frame, &id)
 }
 
-async fn plugin_list(endpoint: &str) -> anyhow::Result<(String, Vec<u8>)> {
+async fn plugin_list(endpoint: &Peer) -> anyhow::Result<(String, Vec<u8>)> {
     request(endpoint, "plugin.list", json!({"plugin_id": PLUGIN_ID})).await
 }
 
@@ -195,7 +263,7 @@ pub(crate) struct Installation {
     pub(crate) managed: bool,
 }
 
-async fn installation_at(endpoint: &str) -> Result<Option<Installation>, Failure> {
+pub(crate) async fn installation_at(endpoint: &Peer) -> Result<Option<Installation>, Failure> {
     let (id, frame) = plugin_list(endpoint).await?;
     let plugins = parse_plugins(&frame, &id)?;
     let Some(plugin) = plugins.into_iter().find(|p| p.plugin_id == PLUGIN_ID) else {
@@ -214,7 +282,7 @@ async fn installation_at(endpoint: &str) -> Result<Option<Installation>, Failure
 
 /// The controller selects a bounded, ordered set of distinct peers. A valid
 /// empty list is authoritative; only failed or malformed replies allow fallback.
-pub(crate) async fn installation(peers: &[String]) -> Result<Option<Installation>, Failure> {
+pub(crate) async fn installation(peers: &[Peer]) -> Result<Option<Installation>, Failure> {
     let mut failure = Failure::Unavailable;
     for endpoint in peers {
         match installation_at(endpoint).await {
@@ -251,7 +319,7 @@ fn published_plugin(value: Value) -> anyhow::Result<Option<Plugin>> {
     Ok(Some(plugin))
 }
 
-pub(crate) async fn endpoint_plugin(endpoint: &str) -> anyhow::Result<Option<Plugin>> {
+pub(crate) async fn endpoint_plugin(endpoint: &Peer) -> anyhow::Result<Option<Plugin>> {
     let (id, frame) = plugin_list(endpoint).await?;
     let value: Value = serde_json::from_slice(&frame)?;
     anyhow::ensure!(value["id"] == id, "mismatched update response");
@@ -266,4 +334,34 @@ pub(crate) async fn installed_plugin(base: &Registration) -> anyhow::Result<Opti
     )
     .await?;
     published_plugin(serde_json::from_slice(&bytes)?)
+}
+
+pub(crate) enum Dispatch {
+    Accepted,
+    Rejected,
+}
+
+/// Herdr acknowledges dispatch, not the completion of the startup hook.
+pub(crate) async fn start_monitor(endpoint: &Peer) -> Result<Dispatch, &'static str> {
+    let (id, bytes) = request(
+        endpoint,
+        "plugin.action.invoke",
+        json!({
+            "plugin_id": PLUGIN_ID, "action_id": "start"
+        }),
+    )
+    .await
+    .map_err(|_| "launch unconfirmed (no dispatch reply)")?;
+    let reply: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "launch unconfirmed (invalid dispatch reply)")?;
+    if reply["id"] != id {
+        return Err("launch unconfirmed (unexpected dispatch reply)");
+    }
+    if reply.get("error").is_some() {
+        return Ok(Dispatch::Rejected);
+    }
+    if !reply["result"].is_object() {
+        return Err("launch unconfirmed (invalid dispatch reply)");
+    }
+    Ok(Dispatch::Accepted)
 }

@@ -8,7 +8,7 @@ Start with the two-line summary and open the separate **Diagnostics** window fro
 
 - `available`: whether the monitor answered, not whether sleep prevention works.
 - `observation.work` / `complete`: reported work and coverage confidence.
-- `control.paused` / `pause_persisted`: shared control and whether it was saved.
+- `control.paused` / `pause_persisted`: Pause state and whether it was saved for the selected Herdr configuration.
 - `inhibition.desired`: policy intent.
 - `inhibition.resource_owned` / `request_state` / `last_error`: native facts.
 
@@ -26,39 +26,31 @@ When the window is unavailable, use the [read-only status command](status-api.md
 
 ## Monitor unavailable
 
-Check that the plugin is enabled with `herdr plugin list`. Monitoring starts automatically at Herdr server startup and when agents are detected or their status changes. Re-enabling the plugin takes effect on the next such event; Herdr 0.9.3 does not run startup commands immediately on `enable`.
+Check that the plugin is enabled in the selected Herdr configuration with `herdr plugin list`. Monitoring starts automatically at Herdr server startup and when agents are detected or their status changes. Re-enabling the plugin takes effect on the next such event; Herdr 0.9.3 does not run startup commands immediately on `enable`.
 
-If you want to start monitoring now rather than wait for an event, use the [optional manual start](../README.md#optional-manual-start). The **Start monitoring** control is also available when the popup reports **Monitoring unavailable**. Starting leaves Pause unchanged. Use the documented action or control rather than internal underscore-prefixed commands.
+If you want to start monitoring now rather than wait for an event, use the [optional manual start](../README.md#optional-manual-start). The **Start monitoring** control is also available when the popup reports **Monitoring unavailable**. Starting does not change the saved Pause setting. Use the documented action or control rather than internal underscore-prefixed commands.
 
-If startup failed, inspect plugin command logs and `monitor.log`; Herdr's action acknowledgment confirms launch, not success. A live but unresponsive owner is an activation error, not permission to start another authority, delete a lock or kill a guessed PID.
+If startup failed, inspect plugin command logs and the selected configuration's `monitor.log`; Herdr's action acknowledgment confirms launch, not successful monitoring. A live but unresponsive owner is an activation error, not permission to start another owner, delete a lock or kill a guessed PID.
 
-A source installation also prepares automatic startup when running Herdr sessions are discoverable; a prebuilt bundle has no install-time preparation step. A monitor can exit after all installations are disabled, after established absence of running servers, or after prolonged loss of observation. A crash is not automatically supervised; the next matching event or server startup launches it again.
+Installing the plugin does not start a monitor in an existing session. Use Start for immediate monitoring.
+A monitor can exit after its Herdr configuration is disabled, after established absence of running servers, or after prolonged loss of observation.
+After a crash the next matching event or server startup launches that configuration's monitor again.
 
 ## Automatic update
 
-For compatible builds, use the [README update command](../README.md#update) without changing Pause or disabling the plugin.
-A closed Windows popup or briefly unavailable status can be normal during the switch.
+For updates, use the [README update command](../README.md#update) without changing settings or disabling the plugin. A brief gap in sleep protection or status availability is possible during the restart.
 
-For a GitHub installation, the running monitor waits for confirmation that Herdr registered the prepared build.
-If verification fails, retry the install command. Replacing the executable by hand does not switch the running monitor.
+If you are upgrading from an earlier alpha, the running monitor may reject the new executable or keep running separately. Disable the plugin **before** updating and confirm that the old monitor has stopped. After updating, enable the plugin and invoke `start` if you want monitoring immediately. The new monitor does not import the old settings file. See [Configuration](configuration.md#file-location) before relying on a previously saved Pause.
 
-**Earlier alpha builds:** This release uses version 2 of Idle Inhibitor's private update protocol.
-A running version 1 monitor cannot switch to it automatically, even if both builds say `0.1.0`.
-Installation can fail during preparation. After a linked rebuild, the new popup can report **Monitoring unavailable** while `status --json` still shows the old monitor working.
+Before retiring the existing monitor, the updater checks that the installed executable runs with `--version` and verifies its SHA-256 identity. A failure at this stage leaves the old monitor running. After preflight, it releases the native request and gives up ownership of the monitor for that Herdr configuration, then asks Herdr to invoke `start` for the installed plugin. The new monitor must register through Herdr and obtain a fresh agent poll; a Herdr action acknowledgment alone is not success.
 
-For that one-time transition, choose a time when you can interrupt sleep prevention.
-Check that Pause is saved if you rely on it. An unsaved Pause does not survive a manual restart.
-[Disable the plugin](../README.md#disable-re-enable-or-remove) in each enabled Herdr configuration and wait for the shared monitor to stop.
-Update the installations while disabled, then re-enable only the ones that were enabled before.
-Monitoring starts on the next matching event or server startup. Use [Start](../README.md#optional-manual-start) to start immediately.
+If the new monitor cannot start or become ready after the old one has stopped, inspect Herdr's plugin command logs and that configuration's `monitor.log`. The failure is logged; there is no automatic restart of the old monitor, restoration of an old executable or rollback of Herdr's installed files. Monitoring can remain unavailable until the executable is corrected or reinstalled. Then retry with:
 
-For `update_failed` or an install preparation error:
+```sh
+herdr plugin action invoke start --plugin herdr-idle-inhibitor
+```
 
-1. Inspect Herdr's plugin command log and the application's `monitor.log`.
-2. Correct the reported filesystem, execution-policy or startup error, then retry installation. A recovered monitor does not mean Herdr's file installation succeeded.
-3. If the selected replacement lacks automatic-update support, choose a compatible revision. That replacement is rejected before retiring the current monitor.
-
-Do not delete locks or terminate a PID copied from status. [How it works](behavior.md#failure-and-compatibility) explains recovery after an update failure. For rebuilding a linked checkout in place on Windows, close its popup first as described in [Development](development.md#change-and-rebuild-a-linked-checkout).
+The action operates on the Herdr configuration selected for that command. Do not delete locks or terminate a PID copied from status. For rebuilding a linked checkout in place on Windows, close its popup first as described in [Development](development.md#change-and-rebuild-a-linked-checkout).
 
 ## Configuration failures
 
@@ -66,11 +58,11 @@ Do not delete locks or terminate a PID copied from status. [How it works](behavi
 | --- | --- |
 | `invalid_config` | Correct TOML keys/types/ranges and save; changes load automatically, and new acquisition stays disabled until the startup error is corrected |
 | `config_write_or_reload_failed` | Read the reported configuration error in Diagnostics / JSON diagnostics; fix invalid edits or filesystem permissions. The last valid runtime settings remain in use |
-| `pause_not_persisted` / **PAUSE NOT SAVED** | Pause is live but restart can restore the old file; repair saving before relying on persistence |
+| `pause_not_persisted` / **PAUSE NOT SAVED** | Pause is live but restart restores the last successfully saved value; repair saving before relying on Pause persistence |
 | `config changed externally` | Wait for automatic loading, then retry the popup change; correct invalid edits first |
 | Resume fails | Fix saving first; failed persistence does not enable new acquisition |
 
-The running monitor checks configuration metadata every two seconds and loads changes automatically, without opening Settings, restarting or waiting for an agent event. Invalid files are left intact; a deleted file is recreated with the current settings, including Pause. Read-only status queries do not trigger these checks. See [editing rules](configuration.md#editing-and-persistence), including how an unsaved Pause is preserved.
+The running monitor checks configuration metadata every two seconds and loads changes automatically, without opening Settings, restarting or waiting for an agent event. Invalid files are left intact; a deleted file is recreated with the current settings, including live Pause. Read-only status queries do not trigger these checks. See [editing rules](configuration.md#editing-and-persistence), including what happens to an unsaved Pause when the monitor restarts.
 
 ## Linux setup or backend failure
 
@@ -105,12 +97,12 @@ Open **Diagnostics** to see which operation failed. `Herdr: unknown` only means 
 - **`plugin.list`:** check `herdr plugin list --plugin herdr-idle-inhibitor --json` under the relevant Herdr configuration directory.
   Even if agents are working, the monitor needs confirmation that the plugin is enabled before it can request sleep prevention.
   A new monitor can retry once after a connection failure or timeout if there is time within its first five seconds.
-  If it cannot confirm any enabled installation, it can exit. Diagnostics then shows that monitoring is unavailable instead of the last error.
+  If it cannot confirm that the plugin is enabled in this Herdr configuration, it can exit. Diagnostics then shows monitoring as unavailable instead of the last error.
   Once the server responds again, use **Start** for an immediate check or wait for the next matching Herdr event.
 
 If a request times out or receives no reply, check that the server is running and its local socket is accessible. If Herdr rejects the request or returns an invalid response, check [API compatibility](compatibility.md#herdr-and-deployment-scope). A new release number alone does not stop monitoring.
 
-Check that custom endpoints are registered or listed in [configuration](configuration.md#additional-local-endpoints). Do not expect monitoring of other users, arbitrary remote processes or tasks absent from Herdr's reports.
+If a running custom socket is absent from normal Herdr discovery, invoke the plugin action from that session so it can register. There is no manually maintained endpoint list. Do not expect monitoring of other users, arbitrary remote processes or tasks absent from Herdr's reports.
 
 An incomplete non-null working count is a **lower bound**, not the exact machine-wide total. Repeated errors do not extend an existing request's bounded retention. Failure on one server does not erase fresh work on another.
 
@@ -130,7 +122,7 @@ Use Herdr's plugin command-log listing to diagnose startup/action failures:
 herdr plugin log list --plugin herdr-idle-inhibitor
 ```
 
-The monitor's own log is `monitor.log` under the [application log directory](configuration.md#file-locations), rotated at approximately 1 MiB with one previous file, `monitor.log.1`. It records bounded transitions/startup errors, not raw agent traffic. Review any log excerpt before sharing it; errors or private diagnostics can include local environment information.
+The monitor's own log is `monitor.log` in the plugin's application data for the selected Herdr configuration. It is rotated at approximately 1 MiB with one previous file, `monitor.log.1`. It records bounded transitions/startup errors, not raw agent traffic. Review any log excerpt before sharing it; errors or private diagnostics can include local environment information.
 
 Observation reads minimal identity/status from `agent.list`; unrelated wire fields are discarded. The plugin does not read prompts or terminal output APIs, retain raw agent responses, or store activity history. Public status omits session names, endpoints, terminal IDs and filesystem paths. The Diagnostics window can show local paths and server information; inspect screenshots before publishing them.
 
