@@ -198,18 +198,31 @@ async fn bounded_output(
     }
 }
 
+// Back opens a new terminal. Pass only the name of the menu item to focus,
+// never a snapshot, a command to execute, or state shared between popups.
+fn transition_command(bin: &Path, source: View, target: View) -> tokio::process::Command {
+    let mut command = open_command(bin, target);
+    if target == View::Main && source != View::Main {
+        command
+            .arg("--env")
+            .arg(format!("IDLE_INHIBITOR_RETURN={}", source.entrypoint()));
+    }
+    command
+}
+
 pub async fn transition(target: View) -> anyhow::Result<()> {
     let bin = herdr_binary()?;
     transition_with(&bin, target, OPEN_DEADLINE).await
 }
 async fn transition_with(bin: &Path, target: View, duration: Duration) -> anyhow::Result<()> {
+    let source = View::from_env()?;
     let deadline = Instant::now() + duration;
     loop {
         if Instant::now() >= deadline {
             break;
         }
         match bounded_output(
-            open_command(bin, target),
+            transition_command(bin, source, target),
             deadline.min(Instant::now() + COMMAND_TIMEOUT),
         )
         .await
@@ -383,6 +396,29 @@ mod tests {
         }
         for bad in ["", "main", "../status", "status --other", "_ensure"] {
             assert!(bad.parse::<View>().is_err());
+        }
+    }
+
+    #[test]
+    fn only_back_supplies_a_menu_origin_to_the_new_popup() {
+        for source in [View::Settings, View::Diagnostics] {
+            for target in [View::Main, View::Settings, View::Diagnostics] {
+                let command = transition_command(Path::new("herdr"), source, target);
+                let args: Vec<_> = command
+                    .as_std()
+                    .get_args()
+                    .map(|s| s.to_str().unwrap())
+                    .collect();
+                if target == View::Main {
+                    assert_eq!(args[7], "--env");
+                    assert_eq!(
+                        args[8],
+                        format!("IDLE_INHIBITOR_RETURN={}", source.entrypoint())
+                    );
+                } else {
+                    assert!(!args.contains(&"--env"));
+                }
+            }
         }
     }
 

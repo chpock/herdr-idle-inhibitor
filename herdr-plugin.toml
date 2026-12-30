@@ -55,7 +55,7 @@ id = "status"
 title = "Idle Inhibitor"
 placement = "popup"
 width = 76
-height = 12
+height = 14
 command = ["./target/release/herdr-idle-inhibitor", "_ui"]
 
 [[panes]]

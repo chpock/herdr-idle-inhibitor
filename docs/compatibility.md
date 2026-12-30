@@ -14,7 +14,10 @@ Herdr **0.9.3** is the minimum for installation and linking. At runtime the moni
 
 The monitor checks the request ID and result type on socket replies. A failed call or an invalid reply cannot establish an empty list. A new agent status counts as unknown until the plugin understands its meaning. See [Missing or unknown work](troubleshooting.md#missing-or-unknown-work).
 
-After the first successful agent list, the monitor requests `ping` separately to display the server version in Diagnostics. If the version is unavailable, Diagnostics shows `Herdr: unknown`. The monitor checks again after an agent list failure and recovery or after waking. Monitoring and sleep prevention do not wait for the version.
+After the first successful agent list, the monitor requests `ping` separately to display the version on **Herdr servers**.
+An unavailable version appears as **Unknown**.
+The monitor checks again after an agent list failure and recovery or after waking.
+Monitoring and sleep prevention do not wait for the version.
 
 Run as the current user on the native host, with one active OS desktop session and any number of registered local Herdr servers in one configuration. Each Herdr configuration has an independent monitor and state. Remote-host control, WSL-to-Windows/container-to-host power bridges, other users' agents, and concurrent mixed-desktop/multi-seat sessions are outside this deployment scope.
 
@@ -44,7 +47,10 @@ Please report platform failures as [issues](https://github.com/chpock/herdr-idle
 
 Separate native probes exercise a power request and notification registration on Windows and a power assertion on macOS. They do not simulate sleep or verify delivery of wake events.
 
-Popup navigation between Main, Settings and Diagnostics has been exercised with the real Herdr client on Linux, including keyboard input, resizing and short-lived helper cleanup. Windows and both macOS targets have been type-checked, but these new popup transitions have not yet been exercised natively there; the earlier hosted power-API checks do not establish that behavior.
+Popup navigation between Main, Settings and Diagnostics has been exercised with the real Herdr client on Linux,
+including keyboard input, pointer clicks, tab switching, resizing and return focus.
+The interactive windows have not been exercised natively on Windows or macOS.
+Neither cross-compilation nor the hosted headless Herdr and power-API checks establish that behavior.
 
 ## What a native request means
 

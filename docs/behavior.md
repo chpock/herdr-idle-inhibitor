@@ -67,7 +67,7 @@ Windows power policy and Modern Standby on battery can defeat an ordinary reques
 | Discovery/enabled-state freshness | Ten seconds |
 | Normal release delay | Five seconds by default; configurable 0–60 seconds |
 | Existing-request observation/enabled-state retention | At most 30 seconds from the relevant last successful evidence |
-| Popup refresh | About once per second |
+| Popup refresh | About once per second; faster while waiting for the first Herdr observation |
 
 These are scheduling targets, not hard real-time guarantees. Request acquisition/release can still be in progress while policy changes. Polling cannot prevent sleep that starts before new work is observed.
 
@@ -85,7 +85,43 @@ Herdr does not supervise a crashed detached monitor. A later server startup or m
 
 ## User interface and read-only consumers
 
-The `show` action opens a compact Main popup with a plain-language work and sleep-prevention summary and one Pause/Resume control (or a deliberately selected Start when monitoring is unavailable). Settings and Diagnostics are separate popups: Settings contains immediate settings controls; the larger Diagnostics window wraps and scrolls technical records. Switching briefly replaces the old window rather than expanding it. `Esc` returns to Main from Settings or Diagnostics and closes from Main; `q` and Ctrl+C always close without reopening. Opening, closing, navigating and periodic snapshot refresh never start monitoring or change Pause. Only an explicit Start requests monitoring. Settings display acknowledged effective values, not predicted edits; manual TOML edits load automatically in the monitor's configuration checks.
+The `show` action opens Main with separate indicators for work and idle sleep prevention.
+The spinner next to the agent count on Main and Overview means at least one agent is working.
+It continues while sleep prevention is paused and disappears when no work is observed or activity is unknown.
+
+The second line shows how long prevention has been **ON**, **OFF** or **PAUSED**.
+The monitor starts the active timer on system acknowledgment, not when it first sees a working agent.
+If work resumes during the release delay, the same request stays active and its timer continues.
+Countdowns and unresolved cleanup take precedence over the elapsed time.
+The display drops seconds after five minutes and rounds down to whole minutes.
+Closing the popup does not reset the timer, but restarting the monitor does.
+Durations are neither stored on disk nor included in `status --json`.
+
+While a new monitor waits for its initial Herdr results, the popup can show **Checking Herdr**.
+This is not confirmation of sleep prevention. A failed observation is not a successful startup.
+
+Opening, closing, navigating and refreshing the popup never start monitoring or change Pause.
+When monitoring is unavailable, **Start monitoring** requires a deliberate selection or click.
+A lost connection cannot turn a highlighted Pause into a highlighted Start.
+When the available actions change, the popup discards queued clicks and edits instead of applying them to new controls.
+After an edit, **Reading settings** replaces the controls if the monitor is slow to report the effective values.
+
+Settings and Diagnostics use separate Herdr popups. Switching briefly replaces the current window.
+Use `s` or `d` to switch directly, including between these two windows.
+`Esc` returns to the corresponding row on Main, where it closes the popup on a second press.
+`q` and Ctrl+C close without reopening.
+
+The popup displays acknowledged values from the monitor, not predicted edits or generic success messages.
+If the popup loses a reply and cannot verify the requested value, a **not confirmed** warning identifies the change.
+Check the displayed state or setting before trying again.
+If the monitor reported an unsaved Pause before disconnecting, the popup retains that warning.
+The current Pause state remains unknown until the monitor answers again.
+The selected Linux method and the actual system request are separate facts.
+Diagnostics opens on **Overview**. Use Left / Right, Shift-Tab / Tab or a click to switch tabs without reopening the popup.
+**Details** shows technical issues, the settings path and notes. **Herdr servers** shows one server at a time.
+Use Up / Down or click the arrows to choose among multiple issues or servers.
+Selection follows the server address across list changes. If it disappears, the first remaining server is selected.
+No window scrolls. Compact layouts summarize information; long paths retain both ends around an ellipsis.
 
 A standalone `status --json` query also never starts monitoring, registers a session, reloads settings, or acquires/releases a request. It reads the existing monitor and returns unavailable/unknown when no compatible monitor answers. Public consumers poll; there is no watch stream, management API, HTTP endpoint, remote selector or command callback. An external program owns its own actions and must not treat uncertainty as permission to sleep. See [Status API](status-api.md).
 

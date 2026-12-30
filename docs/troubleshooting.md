@@ -4,7 +4,10 @@
 
 ## Start with separate facts
 
-Start with the two-line summary and open the separate **Diagnostics** window from the [Main popup](../README.md#2-open-status-and-settings). For a shareable machine-readable snapshot, run `status --json` using [your installation's executable path](status-api.md#finding-the-executable). Read these facts separately:
+Check the activity and sleep-prevention summary, then press `d` for **Diagnostics** from [Main](../README.md#2-open-status-and-settings) or Settings.
+Select **Details** for error codes, the settings path and notes. Use Up / Down to inspect multiple issues.
+For a shareable machine-readable snapshot, run `status --json` using [your installation's executable path](status-api.md#finding-the-executable).
+Read these facts separately:
 
 - `available`: whether the monitor answered, not whether sleep prevention works.
 - `observation.work` / `complete`: reported work and coverage confidence.
@@ -58,7 +61,7 @@ The action operates on the Herdr configuration selected for that command. Do not
 | --- | --- |
 | `invalid_config` | Correct TOML keys/types/ranges and save; changes load automatically, and new acquisition stays disabled until the startup error is corrected |
 | `config_write_or_reload_failed` | Read the reported configuration error in Diagnostics / JSON diagnostics; fix invalid edits or filesystem permissions. The last valid runtime settings remain in use |
-| `pause_not_persisted` / **PAUSE NOT SAVED** | Pause is live but restart restores the last successfully saved value; repair saving before relying on Pause persistence |
+| `pause_not_persisted` / **Pause not saved** | Pause is live but restart restores the last successfully saved value; repair saving before relying on Pause persistence |
 | `config changed externally` | Wait for automatic loading, then retry the popup change; correct invalid edits first |
 | Resume fails | Fix saving first; failed persistence does not enable new acquisition |
 
@@ -90,7 +93,9 @@ If you use GNOME/KDE, or the screen stays on even when this plugin is paused, in
 
 ## Missing or unknown work
 
-Open **Diagnostics** to see which operation failed. `Herdr: unknown` only means the server version is unavailable. Check the work and request rows separately.
+In **Diagnostics**, select **Herdr servers** to inspect each server.
+An unknown Herdr version does not mean that the agent list is missing.
+Check **Agent list** and **Last update** separately from the sleep prevention request on Overview.
 
 - **`discovery_failed`:** the monitor lacks a current session list. Check `herdr session list --json` for the expected running sessions and socket paths.
 - **`agent.list`:** check `herdr agent list` in the affected session. Only `working` counts. An unfamiliar status is neither working nor confirmed idle. `snapshot_stale` means at least one server has no trustworthy current observation.

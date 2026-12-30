@@ -218,7 +218,7 @@ These scripts neither install the plugin nor publish a release. They produce uns
 | `src/controller/` | Shared monitoring, scheduling and native-request lifecycle |
 | `src/backend/` | Idle-only Linux, macOS and Windows mechanisms |
 | `src/runtime/` | Paths, per-configuration monitor ownership, private IPC, configuration and automatic restart coordination |
-| `src/ui.rs` | Status/settings popup |
+| `src/ui.rs`, `src/ui/` | Popup input, presentation, diagnostics, theme and navigation between Herdr windows |
 | `src/status.rs`, `schemas/status-v1.json` | Strict public JSON projection and schema |
 | `tests/`, `scripts/` | Regression/integration checks and native bundle tooling |
 

@@ -134,6 +134,119 @@ fn prepare_eligible_work(c: &mut Controller, dir: &std::path::Path, now: u64) {
         .unwrap();
 }
 
+#[test]
+fn prevention_age_tracks_confirmed_intervals_without_open_popups() {
+    let dir = fixtures::tempdir();
+    let mut c = controller(dir.path());
+    let (commands, _rx) = mpsc::channel(16);
+    let age = |c: &mut Controller, now| {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        c.control(
+            Incoming {
+                request: ipc::Request {
+                    protocol_version: 1,
+                    request_id: "age".into(),
+                    operation: Operation::GetStatus { details: true },
+                },
+                reply,
+            },
+            now,
+            &commands,
+        );
+        let r = rx.try_recv().unwrap().reply;
+        assert!(r.status["inhibition"].get("prevention_age_ms").is_none());
+        r.details.unwrap().prevention_age_ms
+    };
+    prepare_eligible_work(&mut c, dir.path(), 0);
+    c.evaluate(0, &commands);
+    assert_eq!(age(&mut c, 50), None);
+    let result = |c: &mut Controller, now, state: &str, owned| {
+        c.result(
+            ResultEvent::Native {
+                generation: c.native_generation,
+                owned,
+                state: state.into(),
+                failed: false,
+                acquired: owned && !c.native.owned,
+                released: !owned,
+                lost: false,
+                issue: None,
+            },
+            now,
+        );
+        c.evaluate(now, &commands);
+    };
+    result(&mut c, 100, "pending", true);
+    assert_eq!(age(&mut c, 200), None);
+    result(&mut c, 300, "accepted", true);
+    c.servers
+        .values_mut()
+        .next()
+        .unwrap()
+        .observation
+        .commit(vec![], 400)
+        .unwrap();
+    c.evaluate(400, &commands);
+    assert_eq!(c.decision.reason, "release_grace");
+    c.servers
+        .values_mut()
+        .next()
+        .unwrap()
+        .observation
+        .commit(
+            vec![Agent {
+                terminal_id: "t".into(),
+                agent_status: "working".into(),
+            }],
+            500,
+        )
+        .unwrap();
+    c.evaluate(500, &commands);
+    assert_eq!(age(&mut c, 800), Some(500));
+    // Losing the selected method during a check does not itself release the request.
+    c.native_due = 810;
+    c.evaluate(810, &commands);
+    assert!(c.native_busy);
+    let generation = c.native_generation;
+    c.conflict = true;
+    c.evaluate(820, &commands);
+    assert_eq!(c.status(830).inhibition.request_state, "accepted");
+    assert_eq!(age(&mut c, 830), Some(530));
+    c.result(
+        ResultEvent::Native {
+            generation,
+            owned: true,
+            state: "accepted".into(),
+            failed: false,
+            acquired: false,
+            released: false,
+            lost: false,
+            issue: None,
+        },
+        850,
+    );
+    c.evaluate(850, &commands);
+    assert_eq!(c.status(860).inhibition.request_state, "releasing");
+    assert_eq!(age(&mut c, 860), None);
+    c.config.set_paused(true).unwrap();
+    c.evaluate(900, &commands);
+    result(&mut c, 950, "none", false);
+    assert_eq!(age(&mut c, 1000), Some(100));
+    let mut restarted = controller(dir.path());
+    restarted.evaluate(0, &commands);
+    assert_eq!(age(&mut restarted, 20), Some(20));
+    c.servers
+        .values_mut()
+        .next()
+        .unwrap()
+        .observation
+        .commit(vec![], 1100)
+        .unwrap();
+    c.config.set_paused(false).unwrap();
+    c.evaluate(1100, &commands);
+    assert_eq!(age(&mut c, 1500), Some(400));
+}
+
 async fn stop_worker(commands: &mpsc::Sender<NativeCommand>) {
     let (done, wait) = tokio::sync::oneshot::channel();
     commands.try_send(NativeCommand::Stop { done }).unwrap();

@@ -20,7 +20,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(actions["start"]["command"], source["startup"][0]["command"])
         self.assertEqual(actions["start"]["command"][1:], ["_ensure"])
         self.assertEqual(source["min_herdr_version"], "0.9.3")
-        expected_panes = {"status": ("Idle Inhibitor", 12), "settings": ("Idle Inhibitor Settings", 14), "diagnostics": ("Idle Inhibitor Diagnostics", 22)}
+        expected_panes = {"status": ("Idle Inhibitor", 14), "settings": ("Idle Inhibitor Settings", 14), "diagnostics": ("Idle Inhibitor Diagnostics", 22)}
         self.assertEqual({p["id"] for p in source["panes"]}, set(expected_panes))
         self.assertEqual({r["on"] for r in source["events"]}, {"pane.agent_status_changed", "pane.agent_detected", "pane.exited", "pane.closed", "workspace.created", "workspace.closed"})
         for target, (platform, filename) in TARGETS.items():

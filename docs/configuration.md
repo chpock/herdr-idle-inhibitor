@@ -50,17 +50,26 @@ Hypridle needs no plugin-side confirmation. If sleep prevention also delays disp
 
 ## Editing and persistence
 
-- Open the separate **Settings** window from Main with `s`. Left / Right adjusts the delay or Linux method and saves immediately through acknowledged operations on this configuration's monitor. Displayed values are effective settings read back from the monitor, not predictions. `Esc` returns to Main; `q` or Ctrl+C closes without returning.
+- Press `s` to open **Settings**. Use Left / Right or click the arrows beside a value.
+  The monitor saves changes immediately. The popup reads back the effective value instead of predicting it.
+  Enter and Space do not edit settings. At either delay limit, the unavailable arrow disappears and no redundant save occurs.
+  Press `d` for Diagnostics, `Esc` for Main, or `q` or Ctrl+C to close.
 - The running monitor checks the file's modification time and size every two seconds.
   If both stay the same, a manual edit can go unnoticed until a save detects the conflict.
   No popup, Herdr event or restart is needed for edits that change either value.
 - Saving through a temporary file and renaming it over `config.toml` is supported. The application records its own saves so they do not trigger a redundant reload.
-- Invalid edits keep the last valid runtime settings and show a persistent popup warning with the full error in Diagnostics / JSON diagnostics. The invalid file is not overwritten or repeatedly parsed; correct and save it to retry. With an invalid startup file, new acquisition stays disabled until the file is corrected.
+- Invalid edits keep the last valid runtime settings and show a persistent popup warning.
+  Open **Diagnostics** → **Details** for an error summary or check JSON diagnostics.
+  The invalid file is not overwritten or repeatedly parsed; correct and save it to retry.
+  With an invalid startup file, new acquisition stays disabled until the file is corrected.
 - If the file disappears, it is recreated with the current runtime settings rather than resetting preferences. Filesystem access/creation failures are reported and retried at the same two-second interval.
 - If a popup save detects a different file, it refuses to overwrite the edit.
   The next scheduled check reads the changed contents even if the modification time and size stayed the same.
   Wait for valid settings to load before retrying. Fix invalid edits first.
-- Pause applies in memory even if saving fails, with **PAUSE NOT SAVED** visible. Automatic loading does not undo that unsaved Pause while this monitor runs. A restarted monitor reads the last successfully saved `paused` value; updates do not save an unsaved Pause. Use Resume to save an unpaused state, or save `paused = true` to persist Pause.
+- Pause applies in memory even if saving fails. **Pause not saved** warns that restarting may undo it.
+  Automatic loading does not undo that unsaved Pause while this monitor runs.
+  A restarted monitor reads the last successfully saved `paused` value; updates do not save an unsaved Pause.
+  Use Resume to save an unpaused state, or save `paused = true` to persist Pause.
 
 Checks run in the existing monitor loop without an OS file-watcher service or additional thread. They are scheduling targets, not a hard real-time guarantee. `status --json` and passive popup refreshes only read monitor state; they do not trigger configuration checks or file creation.
 
@@ -71,7 +80,12 @@ No database or native ownership flag is persisted.
 
 ## Popup appearance
 
-All three popup windows inherit their background from Herdr 0.9.3: `[theme.custom] panel_bg` takes precedence over the background of `[theme] name` (Catppuccin by default). Only this background is inherited; text and highlight colors remain the plugin's own. The entire popup interior, including blank space, uses that background.
+All three windows use Herdr's panel background, including in empty space around the controls.
+`[theme.custom] panel_bg` takes precedence over `[theme] name` (Catppuccin by default).
+For RGB backgrounds the popup chooses contrasting text and highlight colors for light and dark panels.
+With terminal defaults or named ANSI colors, contrast depends on the terminal palette.
+Main and Settings also mark the selected row with `▸`.
+Diagnostics uses the same highlight colors for the active tab above a horizontal divider.
 
 Each window reads Herdr's configuration once when opened, honoring `HERDR_CONFIG_PATH` or Herdr's standard configuration location. It never writes that file or watches it. Reopen the popup after changing the Herdr theme. Missing configuration uses Herdr's default background. Read errors, invalid TOML syntax or wrong field types show an appearance-only note in Diagnostics and use terminal defaults. Unknown theme names and invalid custom colors use Herdr's own fallbacks (Catppuccin and cyan, respectively), also with a note in Diagnostics.
 

@@ -42,39 +42,72 @@ Run this in a terminal pane inside a running Herdr window:
 herdr plugin action invoke show --plugin herdr-idle-inhibitor
 ```
 
-This opens the compact **Idle Inhibitor** main window with the working-agent count and sleep-prevention status. Use **Pause sleep prevention / Resume sleep prevention** for a temporary stop. **Settings** and **Diagnostics** open separate windows sized for their contents. Switching windows briefly replaces the current popup; `Esc` returns to Main from either window, and `Esc` on Main closes it.
+The **Idle Inhibitor** window shows whether sleep prevention is active and how many agents are working.
+Click a row, or move the highlight with the arrow keys and press Enter.
+**Settings** and **Diagnostics** open separate windows. `Esc` takes you back to the corresponding menu item.
 
 ### 3. Check it while an agent works
 
 Start an agent task that Herdr reports as `working`. In the popup, check:
 
 - **3 agents working**, for example, reports current work. **At least 3 agents working** means some agent data is unavailable; **Agent activity is unknown** is not the same as no work.
-- **Idle sleep prevention is on** means this plugin wants prevention, owns its request, and the OS/desktop has acknowledged it. It is not a guarantee against every power-policy exception.
+- **Sleep prevention: ON** means the plugin wants prevention, owns its request, and the OS or desktop has acknowledged it.
+  It is not a guarantee against every power-policy exception.
+  The next line shows how long the current state has lasted or when the plugin expects to release the request.
 
-KDE can show **Sleep prevention is waiting for approval** for about five seconds. Current monitoring problems remain visible beside the controls; **Diagnostics** provides their technical details. Action failures are explained in the window where they occur. A working agent alone does not mean sleep prevention is on. If the popup does not open or prevention fails, start with [Troubleshooting](docs/troubleshooting.md).
+On KDE, **PENDING** with **Waiting for approval** can appear for about five seconds.
+Current monitoring problems remain visible beside the controls; **Diagnostics** provides their technical details.
+Action failures are explained in the window where they occur.
+A working agent alone does not mean sleep prevention is on.
+If the popup does not open or prevention fails, start with [Troubleshooting](docs/troubleshooting.md).
 
 Use Herdr normally; the background monitor follows agent work and releases its sleep-prevention request when work ends.
 
 ## Everyday use
 
-Open the same popup command whenever you want to inspect work or change settings.
+Use `show` whenever you want to inspect work or change settings.
+The bottom line shows the controls for the current window.
 
 | Key | Action |
 | --- | --- |
 | `p` | Pause / Resume sleep prevention on Main |
-| `s` / `d` | Open Settings / Diagnostics from Main |
-| Tab / Shift-Tab or Up / Down | Move focus between visible controls |
-| Enter / Space | Activate the focused control |
-| Left / Right | Adjust the focused delay or Linux sleep-prevention method in Settings |
-| PageUp / PageDown / Home / End | Scroll Diagnostics, including long messages and paths |
+| `s` / `d` | Open Settings / Diagnostics, including directly from the other window |
+| Tab / Shift-Tab or Up / Down | Move between controls on Main or in Settings |
+| Enter / Space | Activate the highlighted action on Main |
+| Left / Right | Adjust a setting or switch tabs in Diagnostics |
+| Tab / Shift-Tab | Next / previous tab in Diagnostics |
+| Up / Down | Select an issue in Details or a server in Herdr servers |
 | `Esc` | Return to Main from Settings / Diagnostics; close from Main |
 | `q` / Ctrl+C | Close the popup from anywhere |
 
-Use **Pause / Resume** for temporary stops, rather than disabling and re-enabling the plugin. **Pause** asks this plugin to release its sleep-prevention request but keeps observing agents; agents keep working. It applies to all monitored local sessions in the selected Herdr configuration. A saved Pause survives a monitor restart; if **PAUSE NOT SAVED** appears, the live Pause applies for now but the next monitor reads the last successfully saved value. It has no timeout: press `p` on Main again or choose **Resume sleep prevention** when you want prevention back. A release failure can leave a request outstanding even while paused; see [configuration errors](docs/troubleshooting.md#configuration-failures) if saving fails.
+**Pause** releases this plugin's request to prevent idle sleep. It does not stop agents or monitoring.
+It applies to all sessions in this Herdr configuration and lasts until you resume.
+Press `p` on Main or click **Resume sleep prevention** to resume.
 
-In **Settings**, **Keep sleep prevention after agents finish** chooses how long to retain sleep prevention after confirmed work ends (0–60 seconds, default 5). This is not a countdown to system sleep. On Linux, **Advanced sleep-prevention method** selects auto, Hypridle, GNOME or KDE. Use Left / Right on the selected setting. Changes take effect and are saved when acknowledged; there is no separate Save button. Failed changes keep the previous effective value, except that Pause can apply even if saving fails. Most users can keep the defaults. Manual TOML edits also load automatically; the monitor checks for changes every two seconds. See [Configuration](docs/configuration.md) for the file location and supported settings.
+If you see **Pause not saved**, Pause took effect but the next monitor will read the last saved setting.
+If **Resume failed** appears, Pause is still active.
+If releasing the request fails, the status can show an outstanding request even while paused.
+See [configuration errors](docs/troubleshooting.md#configuration-failures).
 
-Each window needs at least **50 columns × 10 child rows** to show its controls. Below that size, only `Esc`, `q` and Ctrl+C work; `Esc` still returns to Main from Settings / Diagnostics. **Diagnostics** contains technical request details, full errors, configuration and server paths, platform caveats and appearance notes. These paths can be private: inspect screenshots before sharing. Its background follows the Herdr theme when opened; see [popup appearance](docs/configuration.md#popup-appearance) for theme-change and automatic light/dark switching limits.
+In **Settings**, use Left / Right or click the `‹` and `›` arrows next to a value.
+Changes save immediately. The displayed value comes from the monitor; there is no Save button.
+
+- **Release delay** keeps preventing idle sleep for 0–60 seconds after the last agent finishes (default: 5 seconds).
+  This is not a countdown to system sleep.
+- **Linux method** selects Auto, Hypridle, GNOME or KDE. Most users can leave it on Auto.
+  Saving a choice does not guarantee the desktop accepts the request. Press `d` to investigate a warning.
+
+You can also [edit the configuration file](docs/configuration.md). The monitor checks for changes every two seconds.
+
+Each window needs at least **50 columns × 10 child rows** to show its controls.
+Below that size, only `Esc`, `q` and Ctrl+C work; `Esc` still returns to Main from Settings / Diagnostics.
+
+In **Diagnostics**, use Left / Right or click **Overview**, **Details** or **Herdr servers**.
+When multiple issues or servers are available, use Up / Down or click `↑` and `↓` to choose one.
+**Details** shows error summaries, the settings path and any platform or appearance notes.
+The windows do not scroll. Enlarge the terminal to see more detail.
+Long paths can be shortened in the middle and may contain private information. Check screenshots before sharing.
+See [popup appearance](docs/configuration.md#popup-appearance) for theme settings and limitations.
 
 ### Optional manual start
 

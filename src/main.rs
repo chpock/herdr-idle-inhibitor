@@ -204,7 +204,7 @@ mod popup_manifest_tests {
         let manifest: toml::Value = toml::from_str(include_str!("../herdr-plugin.toml")).unwrap();
         let panes = manifest["panes"].as_array().unwrap();
         assert_eq!(panes.len(), 3);
-        for (id, height) in [("status", 12), ("settings", 14), ("diagnostics", 22)] {
+        for (id, height) in [("status", 14), ("settings", 14), ("diagnostics", 22)] {
             let pane = panes.iter().find(|p| p["id"].as_str() == Some(id)).unwrap();
             assert_eq!(pane["width"].as_integer(), Some(76));
             assert_eq!(pane["height"].as_integer(), Some(height));

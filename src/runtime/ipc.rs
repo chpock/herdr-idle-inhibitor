@@ -56,6 +56,9 @@ pub struct Reply {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Details {
+    /// Continuous interval observed by this monitor. Absent on older monitors.
+    #[serde(default)]
+    pub prevention_age_ms: Option<u64>,
     pub config: crate::runtime::config::Config,
     pub config_path: String,
     pub servers: Vec<ServerRow>,

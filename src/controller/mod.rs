@@ -368,6 +368,14 @@ impl Default for Native {
         }
     }
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum PreventionInterval {
+    Active,
+    Inactive,
+    Paused,
+}
+
 pub struct Controller {
     paths: Paths,
     config: ConfigStore,
@@ -388,6 +396,7 @@ pub struct Controller {
     native_obsolete: bool,
     suspended: bool,
     started: u64,
+    prevention_since: Option<(PreventionInterval, u64)>,
     last_tick: u64,
     revalidation_until: u64,
     last_useful: u64,
@@ -437,6 +446,7 @@ impl Controller {
             native_obsolete: false,
             suspended: false,
             started: now,
+            prevention_since: None,
             last_tick: now,
             revalidation_until: now + STARTUP_MS,
             last_useful: now,
@@ -740,6 +750,9 @@ impl Controller {
             )
         });
         let details = details.then(|| Details {
+            prevention_age_ms: self
+                .prevention_since
+                .map(|(_, since)| now.saturating_sub(since)),
             config: self.config.snapshot(),
             config_path: self.paths.config.to_string_lossy().into_owned(),
             servers: self
@@ -1495,6 +1508,32 @@ impl Controller {
         // Selection can recover while idle, with no native result to clear
         // its warning. A real failed probe can have the same error code.
         self.selection_error = selected.err();
+        self.schedule_native(now, native, changing);
+        // Track the confirmed interval, not the policy's current reason. Both
+        // grace periods can end without ever releasing the same request.
+        let interval = if self.config.effective().paused {
+            Some(PreventionInterval::Paused)
+        } else if self.decision.desired
+            && self.native.owned
+            && self.native.request_state == "accepted"
+        {
+            Some(PreventionInterval::Active)
+        } else if !self.decision.desired
+            && !self.native.owned
+            && !self.native_busy
+            && self.native.request_state == "none"
+            && matches!(self.decision.reason.as_str(), "no_work" | "unknown")
+        {
+            Some(PreventionInterval::Inactive)
+        } else {
+            None
+        };
+        if self.prevention_since.map(|(state, _)| state) != interval {
+            self.prevention_since = interval.map(|state| (state, now));
+        }
+    }
+
+    fn schedule_native(&mut self, now: u64, native: &mpsc::Sender<NativeCommand>, changing: bool) {
         if self.native_busy {
             return;
         }
