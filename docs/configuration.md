@@ -16,7 +16,8 @@ herdr plugin config-dir herdr-idle-inhibitor
 
 This command can create the plugin config directory; do not use it in a check that must remain read-only. Each Herdr configuration has a separate plugin config directory, so its settings are isolated from other configurations even when they use the same checkout.
 
-The former standalone application config is not read, copied or migrated. It is left untouched. If you need old preferences, copy only supported settings into this Herdr config's `config.toml`. Runtime coordination and monitor logs are also scoped to the selected Herdr configuration; do not copy or remove active runtime files.
+Sessions that share this directory also share Pause, the release delay and the Linux method.
+The keyboard shortcut belongs in **Herdr's** `config.toml`, not this file.
 
 A missing config is initialized with defaults when the monitor starts. If it disappears while the monitor is running, the monitor recreates it with current settings, including effective Pause. Invalid startup configuration prevents acquisition until a corrected file is loaded automatically. A read-only `status --json` query never creates these directories or files.
 
@@ -30,7 +31,8 @@ release_delay_secs = 5
 backend = "auto"
 ```
 
-Missing settings receive defaults. Unknown keys, wrong types, invalid backend names and out-of-range values are rejected rather than silently ignored or clamped. `additional_endpoints` is no longer supported; it is an unknown key whether the list is empty or populated. Remove it from any older file you copy into this configuration directory.
+Missing settings receive defaults. Unknown keys, wrong types, invalid backend names and out-of-range values are rejected rather than silently ignored or clamped.
+Herdr supplies session addresses automatically; there is no server list to configure.
 
 | Setting | Accepted values | Meaning |
 | --- | --- | --- |
@@ -38,13 +40,16 @@ Missing settings receive defaults. Unknown keys, wrong types, invalid backend na
 | `release_delay_secs` | Integer 0–60; default `5` | Grace after confirmed completion of the last work |
 | `linux.backend` | `auto`, `hypridle`, `gnome`, `kde` | Linux desktop mechanism selection |
 
-The `[linux]` section is accepted on every platform, but backend selection only affects Linux. The obsolete Boolean `linux.hypridle_integration_confirmed` is still accepted in old configuration files, has no effect, and is omitted on the next save; no manual migration is required. Timing other than release delay is fixed; see [How it works](behavior.md#timing-and-recovery).
+The `[linux]` section is accepted on every platform, but backend selection only affects Linux.
+Timing other than release delay is fixed; see [How it works](behavior.md#timing-and-recovery).
 
 ## Linux backend selection
 
 `auto` uses the registered `XDG_CURRENT_DESKTOP` context to choose Hyprland/Hypridle, GNOME or KDE/Plasma. Missing or ambiguous desktop context requires an explicit supported selection in Settings/TOML.
 
-An explicit backend does **not** bypass desktop-version checks, required services or permissions. It does not select a stronger fallback. Conflicting desktop/session-bus registrations are reported instead of switching one live request between unrelated desktops.
+An explicit backend does **not** bypass desktop-version checks, required services or permissions.
+If servers in one configuration report [conflicting desktop sessions](troubleshooting.md#linux-setup-or-backend-failure),
+the monitor cannot acquire another request until restarted in a consistent environment.
 
 Hypridle needs no plugin-side confirmation. If sleep prevention also delays display-off or locking, use [Linux display troubleshooting](troubleshooting.md#linux-screen-does-not-turn-off); display-listener tuning is optional.
 

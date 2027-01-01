@@ -7,6 +7,7 @@ Use this guide to build, modify or test your own version. Ordinary users do not 
 ## Toolchain
 
 - Rust/Cargo **1.101.0**, the version used in CI. `rust-toolchain.toml` selects this version and includes rustfmt and Clippy when using rustup.
+  `Cargo.toml` declares Rust 1.99 as the package minimum; the pinned toolchain is what the documented builds use.
 - Git to obtain the repository.
 - Native linker/build tools: a C toolchain on Linux, Apple's command-line tools on macOS, or the Windows MSVC toolchain.
 - Herdr **0.9.3 or later** with a [compatible API and supported desktop/OS](compatibility.md) to run the plugin through Herdr.
@@ -41,7 +42,11 @@ On Windows, quote the absolute path, for example `"C:\Users\you\src\herdr-idle-i
 
 If the same plugin ID is currently GitHub-installed, [disable and uninstall that installation](../README.md#disable-re-enable-or-remove) first. Do this only in the Herdr configuration being changed; separate configurations own separate monitor and settings state. If replacing another linked checkout, use the [linked installation instructions](advanced-installation.md#linked-installation-maintenance).
 
-Keep the linked checkout at that path while registered. Monitoring starts automatically at Herdr server startup and on agent detection or status changes. Use the [optional manual start](../README.md#optional-manual-start) if you want it to begin immediately. Inspect the request using the [README checks](../README.md#2-open-status-and-settings); linking is not proof that sleep prevention is configured or working. If Hypridle also delays display-off/locking, see [Linux display troubleshooting](troubleshooting.md#linux-screen-does-not-turn-off); that tuning is optional.
+Keep the linked checkout at that path while registered.
+Monitoring starts automatically at server startup or on a [matching Herdr event](behavior.md#monitor-lifecycle).
+Use [Start](../README.md#optional-manual-start) for immediate monitoring.
+Check the result [in the popup](../README.md#3-check-it-while-an-agent-works).
+If Hypridle also delays locking, see [Linux display troubleshooting](troubleshooting.md#linux-screen-does-not-turn-off).
 
 ## Change and rebuild a linked checkout
 
@@ -51,7 +56,10 @@ Edit source, then rebuild the artifact referenced by the manifest:
 cargo build --release --locked --target-dir target
 ```
 
-`cargo build` without `--release` updates the debug artifact, not the installed plugin executable. The monitor checks enabled linked checkouts for changed executable contents, even if you keep the same package version. For a changed executable it checks `--version` and SHA-256 identity before stopping the old monitor, then asks Herdr to invoke `start` after the old monitor gives up ownership of the monitor for that Herdr configuration. The new process reloads saved settings and waits for registration and a fresh agent poll. It starts without the old monitor's observations, sessions or unsaved Pause. If startup/readiness fails after stop, the error is logged and there is no rollback; correct the executable and invoke the documented `start` action to retry.
+`cargo build` without `--release` updates only the debug executable.
+The monitor detects changes to the linked release executable even when the package version stays the same.
+Every enabled configuration linked to that checkout can pick up the rebuild.
+Use a separate checkout or target directory for experiments that should not affect those monitors.
 
 On Windows, close every plugin popup running from this checkout before rebuilding its `.exe` in place, including popups opened from another Herdr configuration.
 The monitor runs from a private copy, but a popup can hold the installed executable open.
@@ -70,7 +78,9 @@ cargo test --locked
 python -m unittest discover -s scripts -p "test_*.py" -v
 ```
 
-**Process tests need an isolated Herdr configuration and private runtime namespace.** Unix rendezvous uses canonical `/tmp`; changing HOME, application paths or `TMPDIR` alone does not isolate it. `tests/cli.rs` deliberately refuses a live monitor for the selected configuration. Use a disposable native CI environment, or on Linux with Bubblewrap run the Rust suite in private `/tmp` and PID namespaces:
+**Keep process tests separate from live installations.** The CLI test sets a temporary `HERDR_PLUGIN_CONFIG_DIR` and expects no existing monitor for that configuration.
+On Unix, configuration-specific sockets and locks still live under the user's shared `/tmp` directory tree.
+Changing `TMPDIR` alone does not move them. For extra isolation on Linux with Bubblewrap, run:
 
 ```sh
 bwrap --bind / / --tmpfs /tmp --dev-bind /dev /dev --proc /proc \
@@ -105,12 +115,12 @@ Cross-target type checks do not run these processes. Neither the simulated repli
 
 ### Compatibility with released Herdr
 
-The [Herdr compatibility workflow](../.github/workflows/herdr-compatibility.yml) runs daily at 03:17 UTC on Linux x86_64, even when neither project has changed.
+The [Herdr compatibility workflow](https://github.com/chpock/herdr-idle-inhibitor/actions/workflows/herdr-compatibility.yml) is scheduled daily at 03:17 UTC on Linux x86_64.
 To check all four native targets, open **Actions → Herdr compatibility → Run workflow** and select the branch to test.
 The scheduled run uses the default branch. Neither trigger changes the ordinary push and pull request checks.
 
 Each run selects the latest stable `herdrdev/herdr` release once.
-On each machine, [the test](../scripts/check_herdr.py) verifies the download, then uses `herdr plugin install` to build and install the exact workflow commit in an isolated configuration.
+On each machine, [the test](https://github.com/chpock/herdr-idle-inhibitor/blob/main/scripts/check_herdr.py) verifies the download, then uses `herdr plugin install` to build and install the exact workflow commit in an isolated configuration.
 It starts a headless Herdr server without calling the plugin's Start action, then adds a named session.
 `herdr pane report-agent` supplies controlled states in real panes. No AI service or agent account is needed.
 
@@ -122,19 +132,12 @@ This checks the Herdr integration, not automatic detection of a particular AI to
 
 ### Software SHA in process tests
 
-`Cargo.toml` optimizes **only `sha2` in the test profile** (`opt-level = 3`). This is intentional: update process tests execute Cargo's test-built application and hash real executables while detecting, verifying and starting a replacement. Removing debug symbols reduces file size but does not optimize SHA-256. Automatic detection can already consume part of the unchanged ten-second test deadline because its scan interval is five seconds; repeated unoptimized hashes add CPU work unrelated to the behavior under test.
-
-This was added after [Linux CI run 38061716775](https://github.com/chpock/herdr-idle-inhibitor/actions/runs/38061716775), on source `9e905398aaa32cc7f2b90db6f8187741f0ed481f`, failed `resident_monitor_detects_same_version_file_replacement_without_herdr_events`. The saved report showed that the previous owner had exited successfully and the replacement was responding, but no discovery/snapshot attempt had started at its last reply. Its reported uptime includes executable hashing before the scheduler starts; uptime alone is not evidence of timer starvation.
-
-Controlled Linux checks on four CPUs, without source changes or longer deadlines, established:
-
-- The ordinary parallel run passed all 14 update process tests.
-- Forcing the supported `sha2/force-soft` backend reproduced the same ten-second assertion failure **with just that test running**. Concurrent fixtures were not necessary. In this reproduction the previous monitor was still working and the updater had reached candidate verification; this was an earlier phase than the original CI failure.
-- Optimizing only the test-profile `sha2` dependency made all 14 process tests pass with forced software SHA and the ordinary parallel runner.
-
-These results establish a reproducible sensitivity to unoptimized hashing, not the original runner's CPU features or exact time distribution: those were not captured. Optimization also changes generated executable bytes/size, so the experiment does not isolate compression throughput alone. It does not establish a universal update-latency guarantee or a configuration-reload defect.
-
-The override uses [Cargo's package-specific profiles](https://doc.rust-lang.org/cargo/reference/profiles.html#overrides). Application code remains at the normal test optimization level; debug assertions, overflow checks, test deadlines, parallel execution, real SHA-256 checks and restart/Pause/fresh-observation assertions remain enabled and unchanged. Release settings are unchanged; release already optimizes this dependency. This is not a reason to skip hashes, serialize tests or increase deadlines when a future failure occurs.
+`Cargo.toml` uses a [package-specific test profile](https://doc.rust-lang.org/cargo/reference/profiles.html#overrides)
+to optimize only `sha2` (`opt-level = 3`).
+The restart tests hash real executables several times. With software SHA, unoptimized hashing can exhaust a test deadline,
+even with a single scenario running. Removing debug symbols reduces the input size but does not optimize hashing.
+The override keeps the real digest checks, normal test deadlines, application debug assertions and parallelism.
+It does not change release builds.
 
 CI retains the ordinary suite and additionally runs all Linux update process tests with `--features sha2/force-soft`. This exercises the software path even on runners with hardware SHA instructions. The feature applies only to that Cargo invocation, not to subsequent release builds or bundles. To reproduce safely on a workstation with an active monitor:
 
@@ -156,9 +159,9 @@ By default, evidence goes to `dist/test-failures/<test-name>-<unique-suffix>/`. 
 
 The report contains:
 
-- The failed wait or assertion context, endpoint/marker, last connection error, and last received status.
-- Each directly spawned process's command, PID, observed running/exit state and exit code, plus captured stdout/stderr.
-- Executable size and SHA-256, original/next installed-candidate digests, and bounded copies of fixture configuration and monitor logs.
+- The phase, endpoint and last recorded connection error or status reply, when available.
+- Commands, PIDs and observed exit states of monitor children launched through the collector, plus captured stdout/stderr.
+- Executable sizes and SHA-256 hashes for those processes, and bounded copies of fixture configuration and logs.
 - On Linux, live `/proc` CPU counters, process state, open files and file positions. These details are explicitly unavailable on macOS/Windows; portable child state, logs and executable identity still apply there.
 
 Rust reports include `context_sequence`, the recording order of each context entry. A saved connection error can predate the latest reply or the current wait; do not mistake an earlier error for the final outcome.
@@ -170,8 +173,7 @@ Use the evidence to locate the failing layer, not to guess that every failure ne
 | Child exited; stderr explains a startup/configuration error | Fix that startup failure before investigating polling |
 | Connection unavailable; no responding owner | Compare endpoint, process state and fixture paths; distinguish a missing listener from a terminated process |
 | Child running; query timed out | Inspect logs and Linux CPU/file positions for work still happening before IPC service; a large debug executable is one possible hashing cost, not proof of the cause |
-| Reply received but `predicate_satisfied` is false | Compare the actual reply/counters with the condition expected by the failing test |
-| Installed candidate `--version` or digest check fails | Compare the installed executable, expected identity and saved startup error before investigating monitor readiness |
+| Reply received but the wait failed | Compare the last reply and child exit states with the expected owner and contender counts |
 
 The collector makes no extra Herdr/monitor queries, never signals a PID obtained from status, and leaves test deadlines and polling intervals unchanged. Direct child handles are still killed/reaped during cleanup. Artifact-writing errors are reported separately and do not replace the original failure.
 
@@ -202,7 +204,9 @@ python scripts/package.py --target x86_64-unknown-linux-gnu \
 python scripts/verify_bundle.py --target x86_64-unknown-linux-gnu --output dist
 ```
 
-**The verifier also requires no running monitor in its namespace.** Its status check must return unavailable without creating application files. On Linux, if your own monitor is active, keep the output directory inside the checkout and run the verifier in the same Bubblewrap isolation shown above, replacing `cargo test --locked` with `python scripts/verify_bundle.py --target x86_64-unknown-linux-gnu --output dist`.
+The verifier queries status with temporary configuration and state directories and expects an unavailable monitor without creating application files.
+For additional Linux isolation, use the Bubblewrap command above with the output directory inside the checkout,
+replacing `cargo test --locked` with `python scripts/verify_bundle.py --target x86_64-unknown-linux-gnu --output dist`.
 
 Choose your host's target from the [bundle table](advanced-installation.md#find-the-matching-archive); Windows uses `target/release/herdr-idle-inhibitor.exe`. The packager checks version and executable format/architecture, removes build steps from the bundle manifest, and includes docs, schema, license and matching vendored source. Vendoring may require network access if dependencies are not already cached. The verifier checks archive checksum/layout, runs the executable, and checks matching source offline.
 

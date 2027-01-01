@@ -12,7 +12,10 @@ herdr-idle-inhibitor status --json
 
 A syntactically valid invocation writes one UTF-8 JSON object followed by one newline and exits. No banners, progress output, ANSI sequences, streaming, or additional stdout lines. A caller gets a snapshot, not a transaction that freezes Herdr or the OS.
 
-The query reads only the already-running monitor for the Herdr configuration selected by the caller's normal Herdr configuration rules. It does not create application directories/files, bootstrap/restart/register anything, query Herdr, validate a desktop through a new power request, or acquire/release an inhibitor. It never enumerates, aggregates or falls back to another Herdr configuration. An in-memory diagnostic read counter may advance. The command has a total two-second deadline; no retry loop that outlives it.
+The query reads only the [selected monitor](#finding-the-executable). It never searches other configurations.
+It does not create files or directories, start a monitor, register a session, query Herdr or change a sleep request.
+An in-memory diagnostic read counter may advance.
+The two-second timeout covers communication with the monitor, not path resolution or writing to stdout.
 
 There is no public `watch`, outbound command hook, HTTP endpoint, or remote address option. Internal local IPC can evolve independently as long as this public projection remains compatible.
 
@@ -20,6 +23,11 @@ There is no public `watch`, outbound command hook, HTTP endpoint, or remote addr
 
 Herdr's action command launches asynchronously and does **not** return the plugin's JSON stdout or exit code.
 Call the executable directly. The caller's normal Herdr configuration selection must match the installation being queried; the command does not need a plugin-invocation environment.
+
+The lookup uses `HERDR_PLUGIN_CONFIG_DIR` if set. Otherwise it looks under `herdr/plugins/config/herdr-idle-inhibitor`
+in `XDG_CONFIG_HOME`, falling back to `~/.config` on Unix or the roaming application data directory on Windows.
+`HERDR_CONFIG_PATH` alone selects a Herdr settings file, not a different monitor.
+To query a specific installation, set `HERDR_PLUGIN_CONFIG_DIR` to its absolute plugin settings directory, not to the executable directory.
 
 For GitHub installations, linked bundles and source checkouts, find the registered directory with:
 
@@ -85,13 +93,13 @@ An **issue** is `{ "code": "stable_machine_code", "message": "Human-readable exp
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `scope` | string | `registered_local_herdr_roots_and_endpoints` (the unchanged v1 scope label); observations are limited to the selected Herdr configuration. Never implies remote machines, other OS users, or exhaustive discovery of unregistered custom roots. |
+| `scope` | string | `registered_local_herdr_roots_and_endpoints` identifies the local sessions of the selected Herdr configuration. It excludes other users, remote hosts and custom sockets that Herdr cannot list and that have not registered. |
 | `work` | `working`, `none`, or `unknown` | Defined below; never infer it from inhibitor ownership. |
 | `complete` | boolean | Discovery within the selected Herdr configuration is current/successful, all relevant running endpoints have current valid snapshots, and no unclassified/unknown agent status remains. Completeness is relative to the declared scope. |
 | `working_agents_observed` | nonnegative integer or null | Deduplicated fresh `working` terminals. With incomplete observation it is a lower bound, not an exact machine-wide total. Null when the monitor is unavailable. |
-| `servers_tracked` | nonnegative integer or null | Endpoints under active observation, including bounded disconnected/uncertain retention; confirmed stopped/retired endpoints are excluded. Not a count of workspaces, attached clients, or proven live processes. |
+| `servers_tracked` | nonnegative integer or null | All endpoints still under observation, including unreachable ones. Not a count of proven live processes. |
 | `servers_current` | nonnegative integer or null | Endpoints with current successful snapshots. |
-| `servers_unknown` | nonnegative integer or null | Endpoints without a trustworthy current observation; may include a disconnected endpoint before bounded retirement. |
+| `servers_unknown` | nonnegative integer or null | Tracked endpoints without a current successful snapshot. A listed but unresponsive server can remain here indefinitely. |
 | `unknown_agents_observed` | nonnegative integer or null | Unknown/unrecognized status values within otherwise valid current snapshots. It does not guess the number of agents on an inaccessible server. |
 | `oldest_snapshot_age_ms` | nonnegative integer or null | Age of the oldest retained successful snapshot among relevant endpoints, including a stale one. Null if none exists. Uses suspend-aware elapsed time, not wall time. |
 
@@ -101,7 +109,10 @@ Work rules:
 2. Zero working observations **and** complete observation -> `none`.
 3. Otherwise -> `unknown`.
 
-A complete empty discovered set can establish `none` while the monitor is waiting to exit. An uninitialized monitor with no completed scope-discovery round, a newly registered root awaiting verification, or failed/stale discovery cannot: they remain incomplete and, without fresh positive evidence, `unknown`. A retained native request during an error does not make work `working`. Unknown, unavailable, partial observation, Pause, and a failed power request must never collapse into the same `false` boolean.
+A complete empty set can establish `none` while the monitor is waiting to exit.
+Before successful session discovery, or if discovery fails or goes stale, observation is incomplete.
+Without fresh evidence of work, the result is then `unknown`.
+A retained native request during an error does not make work `working`.
 
 ### Inhibition
 
@@ -136,7 +147,14 @@ Examples of valid distinctions:
 
 `agent_list_*` and `plugin_list_*` issues distinguish a rejected request (`rejected`), a malformed or mismatched reply (`invalid`), and a missing reply (`unavailable` or `timeout`). `snapshot_stale` still summarizes missing observations. A failed version lookup does not add an issue or count as a failed observation. See [troubleshooting](troubleshooting.md#missing-or-unknown-work).
 
-Counter meanings are operational: `snapshot_*` origins count launched reads; `snapshot_valid` counts validated current-generation snapshots committed to observation; `snapshot_failed` counts read/validation failures; `old_results_ignored` counts discarded stale-generation results rather than committed snapshots. `hints_coalesced` counts hints absorbed without a separate scheduled read. `native_acquires` counts successful ownership acquisition (including a KDE pending cookie), `native_releases` counts relinquished owned resources, and `native_failures` counts failed adapter operations, not a policy refusal to acquire without work/setup. A terminated process cannot increment counters; its last counter values are not proof of native cleanup.
+- `snapshot_initial`, `snapshot_poll`, `snapshot_hook` and `snapshot_resume` count launched reads by origin.
+  `snapshot_valid` counts snapshots accepted for the current server generation; `snapshot_failed` counts read or validation failures.
+  `old_results_ignored` counts results discarded after the monitored state changed.
+- `hints_coalesced` counts servers already busy or queued for a hook refresh when a hint arrives.
+  One hint can increment it several times. A busy server gets an immediate follow-up read.
+- `native_acquires` counts successful acquisitions (including a pending KDE cookie), `native_releases` counts relinquished resources,
+  and `native_failures` counts failed adapter operations, not policy decisions against acquisition.
+  The final counters cannot prove cleanup after a process exits.
 
 A read may age the returned observation view but cannot use that read as a trigger for Herdr I/O or a policy action. `snapshot_seq`/evaluation metadata and native facts refer to the monitor's last evaluation; diagnostic query counts can advance independently. Scheduled timers, not public readers, perform deadline transitions.
 

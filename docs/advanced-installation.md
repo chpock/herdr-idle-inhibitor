@@ -54,7 +54,8 @@ There are no Linux or Windows arm64 bundles.
 
    On Windows, use a quoted absolute path such as `"C:\Users\you\Plugins\herdr-idle-inhibitor"`.
 
-6. Monitoring starts automatically at the next agent detection or status change, or when a Herdr server starts. Linking a bundle into an already-running session does not run startup hooks immediately. If you want monitoring to begin now, the [manual start command](../README.md#optional-manual-start) is optional and preserves Pause.
+6. Monitoring starts automatically at server startup or on a [matching Herdr event](behavior.md#monitor-lifecycle).
+   Linking does not run startup hooks immediately. For an immediate launch, use [Start](../README.md#optional-manual-start).
 7. Inspect status and the native request using the [README checks](../README.md#2-open-status-and-settings).
 
 Herdr uses the executable supplied in the bundle; `plugin link` does not build it. Keep the linked directory while the plugin is registered, preserving its executable layout and generated manifest. Windows bundle entrypoints explicitly name the `.exe`.
@@ -75,13 +76,19 @@ herdr plugin install chpock/herdr-idle-inhibitor --ref <branch-tag-or-commit>
 
 Herdr builds that revision with its source manifest. It still needs the native source-build toolchain described in the [README requirements](../README.md#requirements). A changed installed executable follows the ordinary per-configuration restart described in [update behavior](behavior.md#automatic-updates); selecting an older revision does not restore a previous running monitor.
 
+On Herdr 0.9.5, `herdr plugin update herdr-idle-inhibitor` follows the recorded GitHub ref and skips unchanged commits.
+To rebuild the same revision, repeat `plugin install` with the same `--ref`.
+Herdr 0.9.3 does not have a separate `plugin update` command.
+
 ## Linked installation maintenance
 
 A linked directory is the installation, not a temporary input that Herdr copies elsewhere. There is only one registration for this plugin ID within each Herdr configuration directory. `plugin install` cannot replace a linked installation with a GitHub checkout.
 
 ### Update a linked bundle
 
-Extract the replacement bundle into a persistent directory and link that directory with `--enabled`, as above. When the installed executable changes, the monitor verifies its `--version` and SHA-256 identity, releases its native request and gives up ownership of this Herdr configuration's monitor, then asks Herdr to invoke `start`. The new process reloads saved settings for that Herdr configuration and waits for its registration and a fresh agent poll. It starts without the old process's runtime state or an unsaved Pause; a failed launch after the old monitor stops is logged and is not rolled back.
+Extract the replacement bundle into a new persistent directory and link that directory with `--enabled`, as above.
+If the executable changes, the monitor asks Herdr to start the new build after checking it and releasing the old request.
+Only saved settings survive the restart. Check the popup afterwards; a failed start does not trigger a rollback.
 
 Do not overwrite a running Windows popup's executable in place; close that popup first, or use a new directory.
 
@@ -95,4 +102,6 @@ For a linked source checkout, follow [the rebuild instructions](development.md#c
 herdr plugin unlink herdr-idle-inhibitor
 ```
 
-You can then remove the linked directory or install another type normally. On Windows, close any open **Idle Inhibitor** window before deleting the directory so its installed `.exe` can be removed. Unlinking one Herdr configuration does not stop an independent monitor in another configuration.
+Unlinking affects only the selected Herdr configuration. You can now install another copy there.
+**Delete the directory only when every configuration that used it has unlinked it or switched to another path.**
+On Windows, close any Idle Inhibitor windows using that executable before deleting it.

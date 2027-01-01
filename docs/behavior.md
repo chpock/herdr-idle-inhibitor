@@ -8,7 +8,10 @@ The [README](../README.md#everyday-use) covers popup controls and daily use. Thi
 
 Each enabled Herdr configuration has its own background monitor. Its default and named sessions share one monitor, settings and Pause. Separate Herdr configurations have independent monitors, settings, Pause and native requests, even if they use the same plugin checkout.
 
-The monitor uses `herdr session list --json` to find running default and named sessions. It checks them again after a session restarts or the monitor updates. A session with a custom socket that Herdr cannot list must invoke the plugin again after a monitor restart.
+The monitor uses `herdr session list --json` to find running default and named sessions.
+It checks them again after a session restarts or the monitor updates.
+For an unlisted custom socket, run [Start](../README.md#optional-manual-start) from that session after a monitor restart,
+or wait for a matching event there. Opening the popup does not register the session.
 
 Give each custom socket its own address. Do not set `HERDR_SOCKET_PATH` to another configuration's default or named session address, even while that session is stopped. Herdr can report the same server in both configurations, so both monitors may count its agents.
 
@@ -18,13 +21,32 @@ The plugin observes Herdr's reports, not CPU activity, terminal text or agent-sp
 
 While the plugin is enabled, Herdr starts its monitor at server startup and on agent detection or status changes. Pane exit/closure and workspace creation/closure also trigger registration and refresh. These hooks use the same idempotent startup operation: an existing monitor for this configuration is reused rather than duplicated.
 
-In Herdr 0.9.3, `enable` changes whether the plugin is enabled but does not run startup hooks immediately. After re-enabling, the next matching event or server startup starts monitoring automatically. The [manual start command](../README.md#optional-manual-start) is optional; use it if you want an immediate launch without waiting for an event. Starting the monitor does not change its saved Pause setting.
+Installing or enabling a plugin in a running session does not itself trigger a startup hook.
+Use [Start](../README.md#optional-manual-start) for immediate monitoring instead of waiting for the next matching event.
+Starting the monitor does not change saved Pause.
 
-Disabling the plugin in one Herdr configuration releases that monitor's sleep-prevention request and stops that monitor. It does not stop or keep alive a monitor belonging to another configuration. For temporary stops, use Pause: it releases the request while continuing to observe sessions in the selected configuration.
+If the local connection reports that the monitor is unavailable, the launching command checks that Herdr has this installation enabled at the expected path.
+A timeout waiting for a monitor reply does not authorize a second launch.
+If the calling server is unreachable, it retries once after one second, then checks up to seven other discovered servers in parallel.
+Replies are considered in discovery order. Only connection failures and timeouts permit this fallback.
+A rejection, malformed reply, missing plugin, disabled plugin or different installation path cannot authorize startup.
+During regular monitoring, a failed or malformed check can be retried against another server;
+a valid reply showing removal or disablement is decisive.
+
+When a monitor confirms that its plugin is disabled or removed, it attempts to release its sleep request and exits.
+A connection failure is not confirmation of removal. Independent monitors in other configurations are unaffected.
+For a temporary stop, Pause withdraws the request while continuing to observe sessions.
 
 ## What counts as work
 
-Only the literal Herdr agent status `working` counts. `blocked`, `idle` and `done` do not justify a request. Unknown status values, failed reads and inaccessible servers remain uncertainty, not invented work or an empty agent list. Duplicate projections of the same terminal on one server count once.
+Only the literal Herdr agent status `working` counts. `blocked`, `idle` and `done` do not justify a request.
+Unknown status values, failed reads and inaccessible servers do not establish either work or an empty list.
+Repeated entries for the same terminal on one server count once if their statuses agree.
+Conflicting statuses invalidate that server's entire snapshot.
+
+An endpoint leaves the tracked set after 30 seconds of sustained absence:
+discovery must be current, the endpoint must be missing from the list, and the connection must report it absent.
+Other errors reset that timer. Tracking a server does not by itself keep a sleep request active.
 
 The public work state is:
 
@@ -59,9 +81,9 @@ Windows power policy and Modern Standby on battery can defeat an ordinary reques
 
 | Operation | Interval / limit |
 | --- | --- |
-| Agent snapshots | Every two seconds, plus coalesced event-triggered refreshes |
+| Agent snapshots | Every two seconds after success, plus coalesced event-triggered refreshes; after failures retry after one, two, then five seconds |
 | Server discovery and plugin enabled-state checks | Every five seconds |
-| Installed-executable update checks | Every five seconds for eligible installations; recheck contents once a minute even when metadata matches |
+| Installed-executable update checks | Every five seconds for linked builds or a confirmed GitHub installation awaiting activation; recheck contents once a minute even when metadata matches |
 | Configuration metadata checks | Every two seconds; read/parse only when changed; recreate a missing file |
 | Agent observation freshness | Six seconds; explicit read failure marks uncertainty immediately |
 | Discovery/enabled-state freshness | Ten seconds |
@@ -70,6 +92,8 @@ Windows power policy and Modern Standby on battery can defeat an ordinary reques
 | Popup refresh | About once per second; faster while waiting for the first Herdr observation |
 
 These are scheduling targets, not hard real-time guarantees. Request acquisition/release can still be in progress while policy changes. Polling cannot prevent sleep that starts before new work is observed.
+The monitor runs up to eight agent reads concurrently. It can track more servers, but slow replies may delay later reads.
+It also checks at most eight servers per round to verify that the plugin is enabled.
 
 When a monitor starts, its enabled-state checks and session discovery are limited to the Herdr configuration that launched it. It cannot use an enabled plugin in another configuration as permission to request sleep prevention.
 
@@ -110,6 +134,9 @@ Settings and Diagnostics use separate Herdr popups. Switching briefly replaces t
 Use `s` or `d` to switch directly, including between these two windows.
 `Esc` returns to the corresponding row on Main, where it closes the popup on a second press.
 `q` and Ctrl+C close without reopening.
+On Main and Settings, Tab / Shift-Tab or Up / Down move the selection. Enter or Space activates a Main action.
+In Settings, use Left / Right or click an arrow to change a value.
+The controls need at least 50 columns and 10 rows inside the popup. Below that, only `Esc`, `q` and Ctrl+C work.
 
 The popup displays acknowledged values from the monitor, not predicted edits or generic success messages.
 If the popup loses a reply and cannot verify the requested value, a **not confirmed** warning identifies the change.
@@ -131,13 +158,24 @@ Use the [ordinary update command](../README.md#update), or [rebuild a linked che
 
 ### Installation and process restart
 
-Each Herdr configuration has one monitor. Before retiring it, the updater checks that the installed executable runs with `--version` and verifies the SHA-256 identity of the installed executable. A preflight failure leaves the current monitor running.
+The plugin does not fetch new versions. It detects an installation change made by Herdr or a rebuild of a linked executable.
+For a GitHub installation, a helper started during the build waits up to 30 seconds for Herdr to register the prepared revision
+and for the installed executable to match the build's SHA-256 digest.
+It notifies the current monitor of the verified directory and digest. This does not start a monitor or authorize a disabled installation.
+A changed file alone is enough to trigger checks for a linked checkout, but not for a GitHub installation.
 
-After the checks pass, the current monitor releases its native request and the monitor lock for this Herdr configuration. It then asks Herdr to invoke the installed plugin's `start` action and waits for confirmation before exiting. It does not launch the replacement directly. Herdr supplies the installed executable, actual endpoint and launch environment.
+Before retiring, the monitor checks that the installed executable and its private copy run with `--version` and match the expected digest.
+It rechecks the enabled installation and the server that will run `start`.
+If these checks fail, the existing monitor does not stop for the update.
 
-The new monitor reads the saved configuration for that Herdr configuration, registers through Herdr and uses normal session discovery there. The updater waits for the expected executable to register and complete a fresh agent poll before treating the restart as ready. A Herdr action acknowledgment alone does not prove registration or successful monitoring.
+After the checks pass, the monitor waits for its native release attempt to finish, then gives up its monitor lock.
+It asks Herdr to invoke the installed plugin's `start` action once. Herdr supplies the endpoint and launch environment.
+The retiring monitor waits up to ten seconds after dispatch for a monitor running the expected build from the expected directory,
+with the calling server registered and a current agent snapshot from that server.
+An acknowledgment alone does not establish readiness. A lost reply can still be followed by a successful readiness check.
 
-The new process starts fresh rather than continuing the old monitor's in-memory state. It does not retain old registrations, discovered sessions, observations, desktop environment, native ownership or an unsaved Pause. It reads `paused` from the ordinary configuration file; only the last successfully saved value survives. No server address or registration is stored for a future monitor. A session that normal discovery cannot enumerate must invoke the plugin again after a restart.
+The new process rediscovers sessions, reads `paused` from `config.toml` and evaluates fresh observations.
+An unsaved Pause is lost. No server list or activity snapshot is saved for the next monitor.
 
 Sleep prevention can lapse between the two requests. If startup or readiness fails after the old monitor releases ownership, it logs the failure and exits. It does not relaunch the previous monitor, restore a previous executable or roll back Herdr's installed files. Correct or reinstall the executable, then use the `start` action to retry:
 

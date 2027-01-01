@@ -2,7 +2,18 @@
 
 [Home](../README.md) · [Configuration](configuration.md) · [Compatibility](compatibility.md) · [Status API](status-api.md)
 
-## Start with separate facts
+## Read the popup first
+
+| What you see | What to check |
+| --- | --- |
+| **At least 2 agents working** | Two are confirmed, but some data is missing. Check [Herdr servers](#missing-or-unknown-work). |
+| **Agent activity is unknown** | No work is confirmed and the count is incomplete. This is different from **No agents working**. |
+| **ON** with a countdown | The plugin is waiting out the release delay or briefly keeping a request after losing data. The countdown is not a scheduled sleep time. |
+| **OFF** or **PAUSED** | Check the agent count separately. Resume with `p` on Main if you paused prevention. |
+| **PENDING** | Read the second line: the monitor may still be checking Herdr, waiting for desktop approval or switching off. |
+| **DECLINED** or **FAILED** | Check **Details** for the reason. On KDE check whether you blocked the request. |
+| **HELD** or a cleanup warning while paused | The request has not cleared yet. Check the desktop's active requests before assuming sleep is possible. |
+| **UNKNOWN** | The monitor or the system request could not be verified. Check the message underneath. |
 
 Check the activity and sleep-prevention summary, then press `d` for **Diagnostics** from [Main](../README.md#2-open-status-and-settings) or Settings.
 Select **Details** for error codes, the settings path and notes. Use Up / Down to inspect multiple issues.
@@ -20,6 +31,8 @@ Exit 0 can include partial observation, Pause or a backend failure. Exit 3 means
 ## Popup does not open
 
 The `show` action asks Herdr to open the plugin's status/settings popup. An attached Herdr UI and an available popup slot are required.
+If you see a size warning instead of the menu, enlarge the terminal. The popup needs at least 50 × 10 cells inside its border.
+If only the shortcut fails, verify the binding in Herdr's config with `herdr config check`, then run `herdr server reload-config`.
 
 Inspect Herdr's own error output in the action log. The plugin reports a subprocess exit status or launch error; it does not assume that every rejection means another popup is open. For `ui_busy`, close the other popup and retry. If no UI is attached, attach one before invoking the action.
 
@@ -43,9 +56,11 @@ After a crash the next matching event or server startup launches that configurat
 
 For updates, use the [README update command](../README.md#update) without changing settings or disabling the plugin. A brief gap in sleep protection or status availability is possible during the restart.
 
-If you are upgrading from an earlier alpha, the running monitor may reject the new executable or keep running separately. Disable the plugin **before** updating and confirm that the old monitor has stopped. After updating, enable the plugin and invoke `start` if you want monitoring immediately. The new monitor does not import the old settings file. See [Configuration](configuration.md#file-location) before relying on a previously saved Pause.
-
-Before retiring the existing monitor, the updater checks that the installed executable runs with `--version` and verifies its SHA-256 identity. A failure at this stage leaves the old monitor running. After preflight, it releases the native request and gives up ownership of the monitor for that Herdr configuration, then asks Herdr to invoke `start` for the installed plugin. The new monitor must register through Herdr and obtain a fresh agent poll; a Herdr action acknowledgment alone is not success.
+If the old monitor is still running after an update, check **Details** for `update_failed` and inspect the [logs](#logs-and-privacy).
+The plugin waits for Herdr to register the exact build before switching a GitHub installation.
+If registration could not be verified, repeat the install command. Simply replacing the executable does not confirm installation.
+On Windows the popup may close during an update. If Herdr reports a busy executable, close popups using that installation and retry.
+See [restart checks](behavior.md#installation-and-process-restart) for the difference between installed and linked builds.
 
 If the new monitor cannot start or become ready after the old one has stopped, inspect Herdr's plugin command logs and that configuration's `monitor.log`. The failure is logged; there is no automatic restart of the old monitor, restoration of an old executable or rollback of Herdr's installed files. Monitoring can remain unavailable until the executable is corrected or reinstalled. Then retry with:
 
@@ -71,11 +86,16 @@ The running monitor checks configuration metadata every two seconds and loads ch
 
 - **`unsupported_profile`:** check [supported exact versions](compatibility.md#platforms), desktop context and selected backend. An explicit selection cannot bypass the version guard.
 - **`backend_unavailable` / native failure:** check that the required logind/session-bus/desktop service is running and accessible to your normal user. Do not use sudo or substitute a broader sleep lock.
-- **`desktop_context_conflict`:** registrations belong to different desktop/bus contexts. One active desktop session is supported; multiple Herdr servers within it are fine.
+- **`desktop_context_conflict`:** the monitor received conflicting desktop or session bus information.
+  It tries to release its request and cannot acquire another until it restarts.
+  Make sure all servers sharing this configuration run in the same desktop session and use the same bus.
+  [Disable the plugin](../README.md#disable-re-enable-or-remove), wait for the monitor to stop, then re-enable it.
+  Use [Start](../README.md#optional-manual-start) for immediate monitoring. Start alone reuses the existing monitor and cannot clear the conflict.
 - **KDE `pending`:** the native activation delay is real; accepted status requires desktop confirmation.
 - **KDE `suppressed`:** the user disabled that request through KDE. Allow it intentionally if wanted; the plugin does not override suppression.
 
-On Hyprland, `systemd-inhibit --list` should show `herdr-idle-inhibitor`, reason `Herdr agents are working`, and **idle / block** while its request is held. The application does not invoke that diagnostic command itself. Do not confuse another application's inhibitor with this one.
+On Hyprland, `systemd-inhibit --list` should show `herdr-idle-inhibitor`, reason `Herdr agents are working`, and **idle / block** while its request is held.
+Match the PID to `monitor.pid` in [status](status-api.md#finding-the-executable) to distinguish configurations.
 
 ## Linux screen does not turn off
 
@@ -107,7 +127,8 @@ Check **Agent list** and **Last update** separately from the sleep prevention re
 
 If a request times out or receives no reply, check that the server is running and its local socket is accessible. If Herdr rejects the request or returns an invalid response, check [API compatibility](compatibility.md#herdr-and-deployment-scope). A new release number alone does not stop monitoring.
 
-If a running custom socket is absent from normal Herdr discovery, invoke the plugin action from that session so it can register. There is no manually maintained endpoint list. Do not expect monitoring of other users, arbitrary remote processes or tasks absent from Herdr's reports.
+If a custom socket is absent from normal discovery, invoke [Start](../README.md#optional-manual-start) from that session to register it.
+Opening the status window does not register a server.
 
 An incomplete non-null working count is a **lower bound**, not the exact machine-wide total. Repeated errors do not extend an existing request's bounded retention. Failure on one server does not erase fresh work on another.
 
@@ -127,7 +148,12 @@ Use Herdr's plugin command-log listing to diagnose startup/action failures:
 herdr plugin log list --plugin herdr-idle-inhibitor
 ```
 
-The monitor's own log is `monitor.log` in the plugin's application data for the selected Herdr configuration. It is rotated at approximately 1 MiB with one previous file, `monitor.log.1`. It records bounded transitions/startup errors, not raw agent traffic. Review any log excerpt before sharing it; errors or private diagnostics can include local environment information.
+Look for `monitor.log` under the Herdr state directory, in `plugins/herdr-idle-inhibitor/<configuration-id>/`.
+The state directory defaults to `~/.local/state/herdr` on Linux and macOS or `%LOCALAPPDATA%\herdr` on Windows.
+If set, `XDG_STATE_HOME` takes precedence: look under `herdr` there.
+Each configuration has a separate 32-character directory name derived from its resolved plugin settings path.
+The log rotates at approximately 1 MiB with one previous file, `monitor.log.1`.
+It records transitions and startup errors, not raw agent traffic. Review excerpts for private information before sharing them.
 
 Observation reads minimal identity/status from `agent.list`; unrelated wire fields are discarded. The plugin does not read prompts or terminal output APIs, retain raw agent responses, or store activity history. Public status omits session names, endpoints, terminal IDs and filesystem paths. The Diagnostics window can show local paths and server information; inspect screenshots before publishing them.
 

@@ -12,6 +12,11 @@ Herdr **0.9.3** is the minimum for installation and linking. At runtime the moni
 | `plugin.list` | Plugin ID, enabled state and installation directory |
 | `agent.list` | Terminal ID and agent status |
 
+
+The plugin also checks that `plugin_root` is an absolute path.
+For a GitHub update, the installer additionally checks `source.resolved_commit` and, when reinstalling the same revision in place,
+uses `source.installed_unix_ms` to distinguish a new installation from an existing one.
+See [update checks](behavior.md#installation-and-process-restart).
 The monitor checks the request ID and result type on socket replies. A failed call or an invalid reply cannot establish an empty list. A new agent status counts as unknown until the plugin understands its meaning. See [Missing or unknown work](troubleshooting.md#missing-or-unknown-work).
 
 After the first successful agent list, the monitor requests `ping` separately to display the version on **Herdr servers**.
@@ -41,7 +46,10 @@ There are no Linux/Windows arm64 artifacts. Both macOS architectures are native 
 Local workstation checks were performed on Linux.
 [Hosted checks](https://github.com/chpock/herdr-idle-inhibitor/actions/workflows/ci.yml) use Ubuntu 26.04, Windows Server 2025, macOS 26 on Intel and macOS 27 on Apple Silicon.
 macOS 13 and Windows 10 are runtime targets, not those hosted execution environments.
-**Physical idle-sleep, display/lock, lid and hardware resume behavior, installed-Herdr lifecycle and clean-machine security prompts have not been certified.**
+The [Herdr compatibility check](development.md#compatibility-with-released-herdr) separately installs the plugin in a real headless Herdr,
+checks automatic startup and agent changes across two sessions, then disables and re-enables the plugin.
+The [restart tests](development.md#run-checks-safely) use real monitors with simulated Herdr responses on all four targets.
+Neither check certifies an end-to-end update with an installed Herdr, physical sleep, display locking, lid behavior, hardware resume or OS security prompts.
 GNOME/KDE checks use isolated D-Bus interfaces rather than physical desktops.
 Please report platform failures as [issues](https://github.com/chpock/herdr-idle-inhibitor/issues).
 

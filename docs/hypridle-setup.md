@@ -14,7 +14,8 @@ This optional guide is for [Linux display-off troubleshooting](troubleshooting.m
 4. For idle-suspend/hibernate listeners, leave `ignore_inhibit` false (its default) or set it explicitly to false. Do not add a suspend command where none exists.
 5. Keep each existing timeout, command and resume action unchanged. If one listener mixes display-off/locking with suspend, separate its policy intentionally before applying the override; do not indiscriminately allow the mixed action to ignore inhibition.
 6. Apply the configuration using your own normal Hypridle/service workflow. This plugin does not perform reloads or restarts for you.
-No plugin setting or confirmation is needed afterwards. Existing `hypridle_integration_confirmed` values in old plugin configuration files are accepted but ignored; they no longer control acquisition.
+
+No plugin setting needs to change afterwards.
 
 ### Illustrative existing-listener edits
 
@@ -57,6 +58,8 @@ While a locally observed Herdr agent is working:
 
 - Inspect `status --json` (or the Diagnostics window when available) for `working` evidence, desired inhibition, resource ownership, and native request state. `accepted` is not proof of every desktop configuration.
 - `systemd-inhibit --list` should show application `herdr-idle-inhibitor`, a fixed non-sensitive reason, and **idle / block**, not a strong sleep lock.
+  Match its PID to `monitor.pid` in the [status response](status-api.md#finding-the-executable).
+  Another Herdr configuration can hold an identically labelled request even while this one is paused.
 - After the optional listener changes, display-off and session locking should follow those listeners even while the idle request is held. Idle suspend should still honor the request.
 - Pause should remove this application's request without erasing working-agent observations. Resume should restore it only with current positive evidence.
 - When work ends, the application withdraws its request after the configured release delay; it does not issue `systemctl suspend` or any other suspend command. What happens next belongs to Hypridle's existing configuration.
