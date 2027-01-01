@@ -46,6 +46,19 @@ The **Idle Inhibitor** window shows whether sleep prevention is active and how m
 Click a row, or move the highlight with the arrow keys and press Enter.
 **Settings** and **Diagnostics** open separate windows. `Esc` takes you back to the corresponding menu item.
 
+**Optional keyboard shortcut:** Add this block to Herdr's `config.toml` (not the plugin's settings file):
+
+```toml
+[[keys.command]]
+key = "prefix+i"
+type = "plugin_action"
+command = "herdr-idle-inhibitor.show"
+description = "Idle Inhibitor: status and settings"
+```
+
+Run `herdr server reload-config` to apply the change.
+Press your Herdr prefix (`Ctrl+B` by default), release it, then press `i` to open the same window.
+
 ### 3. Check it while an agent works
 
 Start an agent task that Herdr reports as `working`. In the popup, check:
