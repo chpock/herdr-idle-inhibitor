@@ -217,8 +217,9 @@ class CompatibilityCheck:
         if expected != "UNKNOWN":
             allowed.add(f"☕ {expected}!\n")
         if result not in allowed:
-            raise RuntimeError(f"{session or 'default'}: expected {expected}, got {result!r}")
-        print(f"{session or 'default'} indicator={result.strip()}")
+            raise RuntimeError(f"{session or 'default'}: expected {expected}, got {result!a}")
+        # Windows runners can use CP1252 for stdout. Validate the UTF-8 icon above, log only the state.
+        print(f"{session or 'default'} indicator={result.removeprefix('☕ ').strip()}")
 
     def exercise(self):
         self.start_session("", 0)
