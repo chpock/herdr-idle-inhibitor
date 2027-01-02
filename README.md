@@ -18,6 +18,9 @@ It never puts the computer to sleep itself.
   If work resumes during the delay, the same request stays active.
 - **See whether protection actually started.** The popup shows agent activity separately from the system's response.
   For example, you can tell whether KDE is still processing the request or has declined it.
+- **See protection status at a glance.** An optional [tab bar indicator](#optional-tab-bar-indicator) shows whether sleep prevention
+  is active, paused or off without opening the popup.
+  It also flags warnings and tells you when the current state can't be confirmed.
 - **Recover from missed events.** The plugin rechecks Herdr every two seconds during normal operation.
   If it loses contact and can't confirm any work, the popup shows **Agent activity is unknown** instead of reporting zero agents.
   It can keep the request for up to 30 seconds from the last confirmed work while it retries.
