@@ -6,6 +6,7 @@ use herdr_idle_inhibitor::{
         paths::Paths,
     },
     status::Status,
+    ui::indicator,
 };
 use std::{
     io::{self, Write},
@@ -21,9 +22,18 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Status {
-        #[arg(long, required = true)]
+        #[arg(
+            long,
+            required_unless_present = "indicator",
+            conflicts_with = "indicator"
+        )]
         json: bool,
+        /// Print one tab-bar label for the calling Herdr server.
+        #[arg(long)]
+        indicator: bool,
     },
+    #[command(name = "_indicator", hide = true)]
+    Indicator,
     #[command(name = "_ensure", hide = true)]
     Ensure,
     #[command(name = "_serve", hide = true)]
@@ -48,7 +58,7 @@ enum Commands {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Commands::Status { .. } = cli.command {
+    if let Commands::Status { json: true, .. } = cli.command {
         let result = match Paths::get() {
             Ok(paths) => ipc::query(&paths.endpoint, Operation::GetStatus { details: false }).await,
             Err(_) => Err(ipc::QueryError {
@@ -99,7 +109,8 @@ async fn main() -> ExitCode {
             marker,
             commit,
         } => herdr_idle_inhibitor::runtime::update::watch_publication(root, marker, commit).await,
-        Commands::Status { .. } => unreachable!(),
+        Commands::Status { .. } => print_label(indicator::dispatch().await),
+        Commands::Indicator => print_label(indicator::sample().await),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -112,6 +123,16 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn print_label(label: Option<String>) -> anyhow::Result<()> {
+    // Herdr drops the segment on nonzero exit. A failed poll is a valid label.
+    writeln!(
+        io::stdout().lock(),
+        "{}",
+        label.as_deref().unwrap_or("☕ UNKNOWN")
+    )?;
+    Ok(())
 }
 async fn open() -> anyhow::Result<()> {
     let bin = herdr_idle_inhibitor::ui::popup::herdr_binary()?;

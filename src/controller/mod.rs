@@ -420,6 +420,24 @@ pub struct Controller {
     update_error: Option<Issue>,
 }
 impl Controller {
+    fn install_launcher(&mut self) {
+        // The first registration already has an IPC deadline. A blocked
+        // filesystem must not hold up serving it or shutting down the owner.
+        let mut logger = self.logger.clone();
+        let worker = std::thread::Builder::new()
+            .name("indicator-install".into())
+            .spawn(move || {
+                if let Err(error) = crate::runtime::launcher::publish() {
+                    logger.transition(&crate::diagnostics::sanitize(&format!(
+                        "indicator_install_failed: {error:#}"
+                    )));
+                }
+            });
+        if worker.is_err() {
+            self.logger.transition("indicator_install_worker_failed");
+        }
+    }
+
     fn new(paths: Paths) -> anyhow::Result<Self> {
         let session = DesktopSession::current();
         let now = clock::now_ms();
@@ -760,6 +778,7 @@ impl Controller {
                 .iter()
                 .map(|(e, s)| ServerRow {
                     endpoint: e.clone(),
+                    socket_id: s.socket_id,
                     version: s.version.clone(),
                     current: s.observation.current(now),
                     age_ms: s.observation.snapshot_at.map(|t| now.saturating_sub(t)),
@@ -1710,14 +1729,27 @@ fn backoff(errors: u32) -> u64 {
 }
 
 pub async fn serve(paths: Paths) -> anyhow::Result<()> {
-    serve_with(paths, Box::new(NativeBackend)).await
+    serve_monitor(paths, Box::new(NativeBackend), true).await
 }
 /// Test injection preserves the real scheduler, parser, policy, and status transport.
 pub async fn serve_with(paths: Paths, backend: Box<dyn PowerBackend>) -> anyhow::Result<()> {
+    serve_monitor(paths, backend, false).await
+}
+
+async fn serve_monitor(
+    paths: Paths,
+    backend: Box<dyn PowerBackend>,
+    install_launcher: bool,
+) -> anyhow::Result<()> {
     let Some(owner) = Owner::claim(paths.clone())? else {
         return Ok(());
     };
-    let replacement = Controller::new(paths.clone())?.run(&owner, backend).await?;
+    let mut controller = Controller::new(paths.clone())?;
+    // Injected controllers have no installed executable or Herdr state root.
+    if install_launcher {
+        controller.install_launcher();
+    }
+    let replacement = controller.run(&owner, backend).await?;
     // The native worker has released its request. A hook must now see
     // either an unowned socket or the new instance, never this listener.
     drop(owner);

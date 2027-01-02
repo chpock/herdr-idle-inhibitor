@@ -67,6 +67,17 @@ Herdr builds GitHub installations in a separate directory.
 
 An unchanged installed executable digest does not need a restart. See [automatic-update behavior](behavior.md#automatic-updates) and [update troubleshooting](troubleshooting.md#automatic-update).
 
+## Tab bar launcher compatibility
+
+The copy in Herdr's `bin` directory can outlive the installation that created it.
+It resolves the enabled plugin through `plugin.list` on every poll and runs the installed executable with `_indicator`.
+Keep that command, its single UTF-8 output line and the `target/release` layout compatible across plugin versions.
+The installed executable, not the shared copy, speaks the monitor's private protocol.
+
+Increase `LAUNCHER_REVISION` only for changes that must reach existing launchers, such as a change in how Herdr supplies the socket.
+Do not increase it just because the plugin version, popup or monitor changes.
+Test with independent configurations sharing one state directory, including an older monitor starting after a newer one.
+
 ## Run checks safely
 
 These are the normal source checks:

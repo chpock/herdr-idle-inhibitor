@@ -128,7 +128,7 @@ fn herdr_config_dir() -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn herdr_state_dir() -> PathBuf {
+pub(crate) fn herdr_state_dir() -> PathBuf {
     if let Ok(dir) = env::var("XDG_STATE_HOME") {
         return PathBuf::from(dir).join(herdr_app_dir_name());
     }
@@ -141,7 +141,7 @@ fn herdr_state_dir() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn herdr_state_dir() -> PathBuf {
+pub(crate) fn herdr_state_dir() -> PathBuf {
     if let Ok(dir) = env::var("XDG_STATE_HOME") {
         return PathBuf::from(dir).join(herdr_app_dir_name());
     }

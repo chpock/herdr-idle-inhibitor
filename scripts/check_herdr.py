@@ -199,16 +199,42 @@ class CompatibilityCheck:
                 print("disabled: monitor unavailable")
                 return
 
+    def indicator(self, session, expected):
+        if expected == "OFF":
+            # A fresh idle snapshot can precede the native release acknowledgment.
+            for status in samples("idle without a held request", self.status):
+                if (status and status["inhibition"]["resource_owned"] is False
+                        and status["inhibition"]["request_state"] == "none"):
+                    break
+        server = json.loads(self.cli("status", "server", "--json", session=session))
+        launcher = self.home / "state" / "herdr" / "bin" / self.binary.name
+        for ready in samples("tab command installation", launcher.is_file):
+            if ready:
+                break
+        env = dict(os.environ, HERDR_BIN_PATH=str(self.herdr), HERDR_SOCKET_PATH=server["socket"])
+        result = subprocess.check_output([launcher, "status", "--indicator"], env=env, encoding="utf-8", timeout=5)
+        allowed = {f"☕ {expected}\n"}
+        if expected != "UNKNOWN":
+            allowed.add(f"☕ {expected}!\n")
+        if result not in allowed:
+            raise RuntimeError(f"{session or 'default'}: expected {expected}, got {result!r}")
+        print(f"{session or 'default'} indicator={result.strip()}")
+
     def exercise(self):
         self.start_session("", 0)
+        self.indicator("", "OFF")
         self.report("", "working", 1, first=True)
         self.start_session("work", 1)
         self.report("work", "working", 2, first=True)
         self.report("", "idle", 1)
         self.report("work", "blocked", 0)
+        # No work and no outstanding request: stable on headless runners too.
+        self.indicator("work", "OFF")
         previous = self.instance
         self.disable()
         self.check_servers()
+        self.indicator("", "UNKNOWN")
+        self.indicator("work", "UNKNOWN")
         self.cli("plugin", "enable", PLUGIN)
         # A future Herdr might start plugins on enable. Either way the next
         # agent event must run its own hook and yield fresh data, without Start.
@@ -219,6 +245,8 @@ class CompatibilityCheck:
         self.report("", "working", 1)
         if self.instance == previous:
             raise RuntimeError("The disabled monitor survived re-enabling")
+        self.report("", "idle", 0)
+        self.indicator("", "OFF")
 
     def stop_session(self, session, server):
         if server.poll() is None:

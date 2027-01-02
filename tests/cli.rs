@@ -106,6 +106,16 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
             .env("HERDR_PLUGIN_CONFIG_DIR", &plugin_config);
         c
     };
+    for args in [vec!["status"], vec!["status", "--json", "--indicator"]] {
+        assert_eq!(
+            command().args(args).output().unwrap().status.code(),
+            Some(2)
+        );
+    }
+    let indicator = command().args(["status", "--indicator"]).output().unwrap();
+    assert!(indicator.status.success(), "{indicator:?}");
+    assert_eq!(indicator.stdout, "☕ UNKNOWN\n".as_bytes());
+    assert!(indicator.stderr.is_empty());
     let before = command().args(["status", "--json"]).output().unwrap();
     diagnostics.record("initial_status", serde_json::json!({"exit":before.status.code(), "stdout":String::from_utf8_lossy(&before.stdout), "stderr":String::from_utf8_lossy(&before.stderr)}));
     assert_eq!(
@@ -151,6 +161,17 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
         std::fs::create_dir(&plugin_config).unwrap();
         std::fs::set_permissions(&plugin_config, std::fs::Permissions::from_mode(0o750)).unwrap();
     }
+    // Simulate another registry holding the shared publication lock. The
+    // winning monitor must still serve requests before we release it.
+    let bin = state_home.join("herdr/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let publication = std::fs::File::create(bin.join(".herdr-idle-inhibitor.lock")).unwrap();
+    publication.lock().unwrap();
     #[cfg(unix)]
     let mut exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
     for _ in 0..4 {
@@ -194,6 +215,25 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
         startup.is_ok(),
         "expected one responding child and three exits within 5 seconds",
     );
+    let launcher = bin.join(herdr_idle_inhibitor::runtime::cache::FILENAME);
+    assert!(!launcher.try_exists().unwrap());
+    drop(publication);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !launcher.try_exists().unwrap() {
+            #[cfg(unix)]
+            let _ = tokio::time::timeout(Duration::from_millis(20), exits.recv()).await;
+            #[cfg(windows)]
+            wait_for_contender_exit(diagnostics.children_mut());
+        }
+    })
+    .await
+    .expect("launcher was not published");
+    assert_eq!(
+        herdr_idle_inhibitor::runtime::cache::fingerprint(&launcher).unwrap(),
+        herdr_idle_inhibitor::runtime::cache::fingerprint(Path::new(binary)).unwrap(),
+        "the elected monitor must install a copy of the ordinary executable"
+    );
+    let installed_at = launcher.metadata().unwrap().modified().unwrap();
     for _ in 0..100 {
         let output = command().args(["status", "--json"]).output().unwrap();
         diagnostics.record("standalone_status", serde_json::json!({"exit":output.status.code(),"stdout":String::from_utf8_lossy(&output.stdout),"stderr":String::from_utf8_lossy(&output.stderr)}));
@@ -213,6 +253,18 @@ async fn actual_status_is_read_only_and_concurrent_processes_have_one_owner() {
             assert_eq!(counters[key], 0, "status induced {key}");
         }
     }
+    let missing = Command::new(&launcher)
+        .env_remove("HERDR_SOCKET_PATH")
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["status", "--indicator"])
+        .output()
+        .unwrap();
+    assert!(missing.status.success());
+    assert_eq!(missing.stdout, "☕ UNKNOWN\n".as_bytes());
+    assert_eq!(
+        launcher.metadata().unwrap().modified().unwrap(),
+        installed_at
+    );
     diagnostics.record(
         "phase",
         serde_json::json!("verify passive SHOW, explicit START and shared Pause"),

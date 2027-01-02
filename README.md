@@ -102,6 +102,24 @@ Closing the popup leaves monitoring running.
 If you see **Pause not saved**, Pause works now but may not survive a restart.
 See [configuration errors](docs/troubleshooting.md#configuration-failures) or [edit the settings file](docs/configuration.md).
 
+### Optional tab bar indicator
+
+To see `☕ ON`, `☕ OFF` or `☕ PAUSED` without opening the popup, add this to **Herdr's** `config.toml` on Linux or macOS:
+
+```toml
+[ui]
+tab_bar_right = [
+  { type = "command", command = "~/.local/state/herdr/bin/herdr-idle-inhibitor status --indicator", interval_seconds = 5, timeout_seconds = 3 },
+]
+```
+
+If `[ui]` already exists, reuse it. If you already have `tab_bar_right`, append only the `{ ... }` entry.
+Run `herdr server reload-config`. The command becomes available when the monitor first starts.
+For [Windows or a custom state directory](docs/status-api.md#tab-bar-indicator), use the corresponding path instead.
+
+The indicator samples the same state as the popup every five seconds. `!` means there's an additional warning.
+`☕ UNKNOWN` means the current state couldn't be confirmed. Open **Diagnostics** to investigate.
+
 ### Optional manual start
 
 If the monitor is unavailable, select **Start monitoring** in the popup or run:
@@ -143,6 +161,8 @@ Disabling normally stops monitoring within about five seconds. Re-enabling resto
 Use [Start](#optional-manual-start) if you need it immediately.
 Before removal, disable the plugin and let the monitor stop. On Windows, close any open Idle Inhibitor windows too.
 Herdr keeps your settings. If you added the shortcut, remove its `[[keys.command]]` block separately.
+If you enabled the indicator, remove its entry from `tab_bar_right` and reload Herdr's configuration.
+Only [remove the shared command](docs/status-api.md#tab-bar-indicator) after removing the last installation.
 
 ## Learn more
 

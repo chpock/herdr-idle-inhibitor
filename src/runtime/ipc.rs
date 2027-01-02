@@ -93,6 +93,9 @@ impl From<&Registration> for DesktopSession {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerRow {
     pub endpoint: String,
+    /// An address can be reused before the next discovery pass.
+    #[serde(default)]
+    pub socket_id: Option<crate::herdr::protocol::SocketId>,
     pub version: Option<String>,
     pub current: bool,
     pub age_ms: Option<u64>,

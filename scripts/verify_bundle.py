@@ -45,6 +45,15 @@ def main():
         result = subprocess.run([str(bundle / "target/release" / binary), "status", "--json"], env=environment, capture_output=True, text=True, timeout=10)
         status = json.loads(result.stdout)
         assert result.returncode == 3 and status["available"] is False and status["observation"]["working_agents_observed"] is None, (result.returncode, result.stdout, result.stderr)
+        executable = bundle / "target/release" / binary
+        # Check the optimized, stripped copy that users actually install.
+        import re
+        records = executable.read_bytes().split(b"@HERDR_IDLE_INHIBITOR_LAUNCHER_REVISION=")[1:]
+        assert records and all(re.match(rb"[0-9]{1,10}\x00", r) for r in records)
+        assert len({r.split(b"\x00", 1)[0] for r in records}) == 1
+        indicator = subprocess.run([str(executable), "status", "--indicator"], env=environment,
+                                   capture_output=True, encoding="utf-8", check=True, timeout=10)
+        assert indicator.stdout == "☕ UNKNOWN\n", indicator
         assert not list(home.iterdir())
         with tarfile.open(bundle / "matching-source.tar.gz") as handle:
             handle.extractall(root, filter="data")

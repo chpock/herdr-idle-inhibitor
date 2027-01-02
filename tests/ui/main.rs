@@ -659,6 +659,7 @@ fn servers(endpoints: &[&str]) -> Popup {
         .iter()
         .map(|endpoint| ServerRow {
             endpoint: (*endpoint).into(),
+            socket_id: None,
             current: true,
             age_ms: Some(1600),
             version: Some("0.9.5".into()),

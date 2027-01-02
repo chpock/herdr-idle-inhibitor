@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+#[path = "integration/indicator.rs"]
+mod indicator;
 use herdr_idle_inhibitor::runtime::{
     ipc::{self, Operation},
     paths::Paths,

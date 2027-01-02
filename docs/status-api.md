@@ -19,6 +19,38 @@ The two-second timeout covers communication with the monitor, not path resolutio
 
 There is no public `watch`, outbound command hook, HTTP endpoint, or remote address option. Internal local IPC can evolve independently as long as this public projection remains compatible.
 
+## Tab bar indicator
+
+`status --indicator` is a display command for [Herdr's tab bar](../README.md#optional-tab-bar-indicator), not JSON.
+Use one output mode at a time. On Windows with the default state directory, use this block in Herdr's `config.toml`:
+
+```toml
+[ui]
+tab_bar_right = [
+  { type = "command", command = '""%LOCALAPPDATA%\herdr\bin\herdr-idle-inhibitor.exe" status --indicator"', interval_seconds = 5, timeout_seconds = 3 },
+]
+```
+
+If you already have `ui.tab_bar_right`, append just the command entry. Run `herdr server reload-config`.
+With `XDG_STATE_HOME` set, use the executable under `herdr/bin` in that directory instead.
+Quote paths containing spaces for the shell that Herdr uses (`/bin/sh` or `cmd.exe`).
+
+Each poll uses `HERDR_SOCKET_PATH` to ask that server for the enabled plugin via `plugin.list`.
+The installed version reads the monitor once and checks that it tracks that same server instance.
+The command never starts monitoring, queries agents or changes settings.
+Default and named sessions share the configuration's status. For custom socket paths, the shell environment must select the right configuration.
+
+The label uses the popup's `ON`, `OFF`, `PAUSED`, `PENDING`, `DECLINED`, `FAILED`, `HELD` or `UNKNOWN` state.
+An extra warning such as an unsaved pause adds `!`.
+If a poll fails, the command prints `☕ UNKNOWN` and exits successfully instead of repeating the previous result.
+Herdr can hide the segment if it cannot start the command or stops it before it prints a result.
+
+When a monitor starts, it installs the shared command if missing or updates an older launcher revision.
+Ordinary plugin upgrades don't require changing the tab entry. Disabling or removing one installation does not remove the command.
+After removing the last installation you can delete the shared executable yourself.
+To repair a damaged copy, first verify that the file belongs to this plugin, move it aside and restart the monitor.
+Check [the monitor log](troubleshooting.md) if installation fails. Monitoring does not depend on the indicator.
+
 ## Finding the executable
 
 Herdr's action command launches asynchronously and does **not** return the plugin's JSON stdout or exit code.

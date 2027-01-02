@@ -1,6 +1,7 @@
 //! Popup input and monitor interaction. Rendering and pointer hit testing share one layout.
 mod background;
 mod diagnostics;
+pub mod indicator;
 pub mod popup;
 mod render;
 mod summary;
@@ -24,6 +25,13 @@ use crossterm::{
 };
 pub use render::draw;
 use std::{io, time::Duration};
+
+/// Formats the shared prevention state and any independent monitor warning.
+pub fn indicator_label(status: &Status) -> String {
+    let prevention = summary::classify_prevention(status, None, 0);
+    let warning = summary::has_additional_warning(status, prevention.token);
+    format!("☕ {}{}", prevention.token, if warning { "!" } else { "" })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -683,6 +691,7 @@ mod input_tests {
             servers: ["/b.sock", "/a.sock"]
                 .map(|endpoint| crate::runtime::ipc::ServerRow {
                     endpoint: endpoint.into(),
+                    socket_id: None,
                     current: true,
                     age_ms: None,
                     version: None,
@@ -798,5 +807,164 @@ mod input_tests {
                 assert_eq!(events.len(), if keep { 2 } else { 0 });
             }
         }
+    }
+}
+#[cfg(test)]
+mod indicator_tests {
+    use super::indicator_label;
+    use crate::status::{Control as StatusControl, Diagnostics, Issue, Status};
+
+    fn add_issue(status: &mut Status, issue: Issue) {
+        status
+            .diagnostics
+            .get_or_insert_with(|| Diagnostics {
+                issues: Vec::new(),
+                known_limitations: Vec::new(),
+                counters: Default::default(),
+            })
+            .issues
+            .push(issue);
+    }
+
+    fn live_status() -> Status {
+        let mut status = Status::unavailable("monitor_unavailable", "Monitor unavailable");
+        status.available = true;
+        status.error = None;
+        status.control = Some(StatusControl {
+            paused: false,
+            pause_persisted: true,
+        });
+        status.observation.complete = true;
+        status.inhibition.desired = Some(false);
+        status.inhibition.resource_owned = Some(false);
+        status.inhibition.request_state = "none".into();
+        status
+    }
+
+    #[test]
+    fn formats_each_shared_prevention_token() {
+        let mut status = live_status();
+        assert_eq!(indicator_label(&status), "☕ OFF");
+
+        status.control.as_mut().unwrap().paused = true;
+        assert_eq!(indicator_label(&status), "☕ PAUSED");
+        status.control.as_mut().unwrap().paused = false;
+
+        status.inhibition.request_state = "pending".into();
+        assert_eq!(indicator_label(&status), "☕ PENDING");
+        status.inhibition.request_state = "suppressed".into();
+        assert_eq!(indicator_label(&status), "☕ DECLINED");
+        status.inhibition.request_state = "failed".into();
+        assert_eq!(indicator_label(&status), "☕ FAILED");
+
+        status.inhibition.request_state = "none".into();
+        status.inhibition.resource_owned = Some(true);
+        assert_eq!(indicator_label(&status), "☕ HELD");
+        status.inhibition.request_state = "accepted".into();
+        status.inhibition.desired = Some(true);
+        assert_eq!(indicator_label(&status), "☕ ON");
+
+        status.inhibition.request_state = "unknown".into();
+        status.inhibition.resource_owned = None;
+        assert_eq!(indicator_label(&status), "☕ UNKNOWN");
+        status.available = false;
+        assert_eq!(indicator_label(&status), "☕ UNKNOWN");
+    }
+
+    #[test]
+    fn marks_incomplete_observation_and_unsaved_pause_without_repeating_unknown() {
+        let mut status = live_status();
+        status.observation.complete = false;
+        assert_eq!(indicator_label(&status), "☕ OFF!");
+
+        status.inhibition.request_state = "unknown".into();
+        status.inhibition.resource_owned = None;
+        assert_eq!(indicator_label(&status), "☕ UNKNOWN");
+
+        status.control.as_mut().unwrap().pause_persisted = false;
+        assert_eq!(indicator_label(&status), "☕ UNKNOWN!");
+    }
+
+    #[test]
+    fn incomplete_observation_is_additional_to_held_failed_and_declined() {
+        let mut status = live_status();
+        status.observation.complete = false;
+
+        status.inhibition.resource_owned = Some(true);
+        assert_eq!(indicator_label(&status), "☕ HELD!");
+        status.inhibition.resource_owned = Some(false);
+        status.inhibition.request_state = "failed".into();
+        assert_eq!(indicator_label(&status), "☕ FAILED!");
+        status.inhibition.request_state = "suppressed".into();
+        assert_eq!(indicator_label(&status), "☕ DECLINED!");
+    }
+
+    #[test]
+    fn native_failure_and_decline_are_not_signaled_twice() {
+        let mut status = live_status();
+        status.inhibition.request_state = "failed".into();
+        let failure = Issue::new("backend_failed", "Request failed");
+        status.inhibition.last_error = Some(failure.clone());
+        add_issue(&mut status, failure);
+        assert_eq!(indicator_label(&status), "☕ FAILED");
+        add_issue(
+            &mut status,
+            Issue::new("invalid_config", "Configuration could not be read"),
+        );
+        assert_eq!(indicator_label(&status), "☕ FAILED!");
+        let mut status = live_status();
+        status.inhibition.request_state = "suppressed".into();
+        let decline = Issue::new("desktop_suppressed", "Request declined");
+        status.inhibition.last_error = Some(decline.clone());
+        add_issue(&mut status, decline);
+        assert_eq!(indicator_label(&status), "☕ DECLINED");
+    }
+
+    #[test]
+    fn marks_held_pause_and_independent_monitor_issues() {
+        let mut status = live_status();
+        status.control.as_mut().unwrap().paused = true;
+        status.inhibition.resource_owned = Some(true);
+        assert_eq!(indicator_label(&status), "☕ PAUSED!");
+        status.inhibition.resource_owned = None;
+        assert_eq!(indicator_label(&status), "☕ PAUSED!");
+        status.inhibition.resource_owned = Some(false);
+        assert_eq!(indicator_label(&status), "☕ PAUSED");
+        status.inhibition.request_state = "none".into();
+        add_issue(
+            &mut status,
+            Issue::new("invalid_config", "Configuration could not be read"),
+        );
+        assert_eq!(indicator_label(&status), "☕ PAUSED!");
+        add_issue(&mut status, Issue::new("future_warning", "Unknown issue"));
+        assert_eq!(indicator_label(&status), "☕ PAUSED!");
+        status.error = Some(Issue::new("monitor_warning", "Independent monitor issue"));
+        assert_eq!(indicator_label(&status), "☕ PAUSED!");
+    }
+
+    #[test]
+    fn unavailable_status_is_always_unknown_without_a_warning_suffix() {
+        let mut status = Status::unavailable("monitor_unavailable", "Monitor unavailable");
+        status.control = Some(StatusControl {
+            paused: true,
+            pause_persisted: false,
+        });
+        add_issue(&mut status, Issue::new("future_warning", "Unknown issue"));
+        assert_eq!(indicator_label(&status), "☕ UNKNOWN");
+    }
+
+    #[test]
+    fn unknown_token_does_not_repeat_incomplete_diagnostics() {
+        let mut status = live_status();
+        status.observation.complete = false;
+        status.inhibition.request_state = "unknown".into();
+        status.inhibition.resource_owned = None;
+        add_issue(
+            &mut status,
+            Issue::new("snapshot_stale", "An observation is stale"),
+        );
+        assert_eq!(indicator_label(&status), "☕ UNKNOWN");
+        add_issue(&mut status, Issue::new("future_warning", "Unknown issue"));
+        assert_eq!(indicator_label(&status), "☕ UNKNOWN!");
     }
 }
