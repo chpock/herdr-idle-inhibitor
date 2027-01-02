@@ -332,7 +332,7 @@ impl Popup {
             None
         };
         if let Some(problem) = problem {
-            // Both diagnostic tabs keep a short summary above the footer.
+            // Diagnostic tabs keep a short summary above the footer.
             rows.push(if self.view == View::Diagnostics {
                 problem
                     .split_once('.')
@@ -340,6 +340,20 @@ impl Popup {
             } else {
                 problem
             });
+        }
+        if let Some(rows_shown) = self.details.as_ref().and_then(|d| d.agents.as_ref()) {
+            let clipped = self.status.observation.working_agents_observed.unwrap_or(0)
+                > rows_shown.len() as u64;
+            if clipped || (!self.status.observation.complete && !rows_shown.is_empty()) {
+                rows.retain(|s| *s != "Monitoring incomplete");
+                if rows.len() < 3 {
+                    rows.push("Agent list incomplete");
+                } else {
+                    // With all three warning rows occupied the first is always
+                    // an unsaved Pause. Keep both facts in the same 50-column view.
+                    rows[0] = "Pause not saved. Agent list incomplete.";
+                }
+            }
         }
         rows
     }

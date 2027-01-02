@@ -117,6 +117,7 @@ async fn delayed_hook_must_not_replace_the_new_socket_owner() {
     *discovery = Ok(vec![protocol::Peer {
         address: live.endpoint.clone(),
         identity: old_identity,
+        session: String::new(),
     }]);
     c.result(queued, 2);
     assert_eq!(c.servers[&live.endpoint].socket_id, live.socket_id);
@@ -187,6 +188,7 @@ async fn queued_snapshot_cannot_cross_withdrawal_and_readdition_of_the_same_addr
         result: Ok(vec![Agent {
             terminal_id: "gone".into(),
             agent_status: "working".into(),
+            labels: Default::default(),
         }]),
     };
     c.result(discover(vec![]), 1);
@@ -445,6 +447,7 @@ fn a_short_sleep_keeps_the_remaining_recheck_window_but_not_permission_to_inhibi
                 vec![Agent {
                     terminal_id: "t".into(),
                     agent_status: "working".into(),
+                    labels: Default::default(),
                 }],
                 6100,
             )
@@ -495,6 +498,7 @@ fn disable_cancels_grace_even_if_the_native_release_is_still_pending() {
             vec![Agent {
                 terminal_id: "a".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             }],
             0,
         )
@@ -550,6 +554,7 @@ fn ordinary_row_expiry_preserves_the_earned_delay() {
         Ok(vec![Agent {
             terminal_id: "a".into(),
             agent_status: "working".into(),
+            labels: Default::default(),
         }])
     };
     c.result(snapshot(&a.endpoint, working()), 0);

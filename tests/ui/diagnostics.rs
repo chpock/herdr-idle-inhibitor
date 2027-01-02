@@ -58,6 +58,7 @@ fn compact_details_keep_path_and_clickable_issues_with_three_warnings() {
     p.details.as_mut().unwrap().config_path = "/home/test/config.toml".into();
     p.fail("Cannot open Main", Effect::Navigate(View::Main));
     press(&mut p, KeyCode::Right);
+    press(&mut p, KeyCode::Right);
     for (label, expected) in [
         ("↓", "invalid_config"),
         ("↑", "update_failed"),
@@ -133,7 +134,7 @@ fn overview_matches_the_sleep_request_and_separates_technical_details() {
     let text = screen(&p, 73, 20, "note");
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
     for item in [
-        "Overview Details",
+        "Overview Working agents (3) Details",
         "Herdr servers (2)",
         "Sleep prevention",
         "Status Active",
@@ -193,10 +194,14 @@ fn tabs_share_the_main_highlight_and_switch_without_a_frame() {
         let main = render(&live());
         let selected = main.content.iter().find(|c| c.symbol() == "▸").unwrap();
         for (key, active) in [
-            (KeyCode::Char('i'), "Overview"),
-            (KeyCode::Right, "Details"),
-            (KeyCode::Tab, "Herdr servers"),
+            (KeyCode::Right, "Working"),
+            (KeyCode::Tab, "Details"),
+            (KeyCode::Right, "Servers"),
             (KeyCode::Right, "Overview"),
+            (KeyCode::BackTab, "Servers"),
+            (KeyCode::Left, "Details"),
+            (KeyCode::BackTab, "Working"),
+            (KeyCode::Left, "Overview"),
         ] {
             press(&mut p, key);
             let text = screen(&p, 50, 10, "");
@@ -214,7 +219,7 @@ fn tabs_share_the_main_highlight_and_switch_without_a_frame() {
                 "{text}"
             );
             let b = render(&p);
-            for title in ["Overview", "Details", "Herdr servers"] {
+            for title in ["Overview", "Working", "Details", "Servers"] {
                 let cell = &b[(line.find(title).unwrap() as u16, 1)];
                 assert_eq!(cell.bg == selected.bg, active == title, "{text}");
                 if active == title {
@@ -232,6 +237,83 @@ fn tabs_share_the_main_highlight_and_switch_without_a_frame() {
             "Selector must not inherit the divider color"
         );
     }
+}
+
+#[test]
+fn tab_positions_survive_server_count_changes_and_compact_at_50_columns() {
+    let one = screen(&servers(&["/one.sock"]), 73, 20, "");
+    let two = screen(&servers(&["/one.sock", "/two.sock"]), 73, 20, "");
+    let one_tabs = one.lines().nth(1).unwrap();
+    let two_tabs = two.lines().nth(1).unwrap();
+    for title in ["Overview", "Working agents", "Details", "Herdr servers"] {
+        assert_eq!(one_tabs.find(title), two_tabs.find(title), "{one}\n{two}");
+    }
+    assert!(one_tabs.contains("Herdr servers (1)"), "{one}");
+    assert!(two_tabs.contains("Herdr servers (2)"), "{two}");
+
+    let compact = screen(&servers(&["/one.sock", "/two.sock"]), 50, 10, "");
+    let compact_tabs = compact.lines().nth(1).unwrap();
+    assert!(
+        compact_tabs.contains("Servers (2)") && !compact_tabs.contains("Herdr"),
+        "{compact}"
+    );
+}
+
+#[test]
+fn working_tab_counts_observed_agents_without_opening_the_cards() {
+    for (width, name, server) in [
+        (50, "Working", "Servers (2)"),
+        (72, "Working agents", "Herdr servers (2)"),
+        (74, "Working agents", "Herdr servers (2)"),
+    ] {
+        let mut p = servers(&["/one", "/two"]);
+        let mut positions = None;
+        for (count, complete, label) in [
+            (0, true, "0"),
+            (3, true, "3"),
+            (123, false, "123+"),
+            (123456, true, if width == 50 { "999+" } else { "9999+" }),
+            (0, false, "?"),
+        ] {
+            p.status.observation.complete = complete;
+            p.status.observation.working_agents_observed = Some(count);
+            let text = screen(&p, width, 20, "");
+            let tabs = text.lines().nth(1).unwrap();
+            assert!(tabs.contains(&format!("{name} ({label})")), "{tabs}");
+            let starts = [name, "Details", server].map(|s| tabs.find(s).unwrap());
+            assert_eq!(*positions.get_or_insert(starts), starts);
+        }
+        p.unavailable("monitor_unavailable");
+        assert!(screen(&p, width, 20, "").contains(&format!("{name} (?)")));
+    }
+}
+
+#[test]
+fn clicking_a_non_adjacent_tab_selects_it_directly() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let mut p = servers(&["/one.sock"]);
+    let text = screen(&p, 50, 10, "");
+    let (row, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("Servers"))
+        .unwrap();
+    let column = ratatui::text::Span::raw(line.split_once("Servers").unwrap().0).width();
+    assert!(matches!(
+        p.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: column as u16,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+            50,
+            10,
+            ""
+        ),
+        Effect::None
+    ));
+    assert!(screen(&p, 50, 10, "").contains("/one.sock"));
 }
 
 #[test]
@@ -471,6 +553,7 @@ fn details_deduplicate_identical_issues_and_keep_distinct_messages_available() {
         Issue::new("same_code", "first message"),
         Issue::new("same_code", "different message"),
     ];
+    press(&mut p, KeyCode::Right);
     press(&mut p, KeyCode::Right);
     let first = screen(&p, 73, 20, "");
     assert_eq!(first.matches("native_code").count(), 1, "{first}");

@@ -447,6 +447,7 @@ async fn wake_with_unreachable_peer(prior_work: bool) {
         vec![Agent {
             terminal_id: "old".into(),
             agent_status: "working".into(),
+            labels: Default::default(),
         }]
     } else {
         vec![]
@@ -469,6 +470,7 @@ async fn wake_with_unreachable_peer(prior_work: bool) {
         result: Ok(vec![Agent {
             terminal_id: "t".into(),
             agent_status: "working".into(),
+            labels: Default::default(),
         }]),
     };
     c.result(snapshot(0), 0);
@@ -603,6 +605,7 @@ fn a_reconnected_sleep_snapshot_must_be_applied_after_an_execution_gap() {
             vec![Agent {
                 terminal_id: "new".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             }],
             10002,
         )
@@ -681,6 +684,7 @@ fn sleep_event_before_delayed_execution_gap_must_stay_withdrawn() {
                 result: Ok(vec![Agent {
                     terminal_id: "new".into(),
                     agent_status: "working".into(),
+                    labels: Default::default(),
                 }]),
             },
             10004,
@@ -723,6 +727,7 @@ fn only_an_execution_gap_beyond_the_threshold_retires_history() {
             vec![Agent {
                 terminal_id: "old".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             }],
             0,
         )
@@ -768,6 +773,7 @@ async fn registered_endpoints_survive_empty_discovery_in_the_live_monitor() {
             vec![Agent {
                 terminal_id: "b".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             }],
             2,
         )
@@ -854,6 +860,7 @@ async fn queued_pre_gap_results_are_invalidated_before_tick() {
             result: Ok(vec![Agent {
                 terminal_id: "t".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             }]),
         },
         40000,
@@ -924,6 +931,7 @@ fn simultaneous_snapshot_replies_keep_grace_after_each_evaluation() {
             vec![Agent {
                 terminal_id: "t".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             }]
         };
         c.result(snapshot(&endpoints[0], working()), 0);

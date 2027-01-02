@@ -155,7 +155,11 @@ Each configuration has a separate 32-character directory name derived from its r
 The log rotates at approximately 1 MiB with one previous file, `monitor.log.1`.
 It records transitions and startup errors, not raw agent traffic. Review excerpts for private information before sharing them.
 
-Observation reads minimal identity/status from `agent.list`; unrelated wire fields are discarded. The plugin does not read prompts or terminal output APIs, retain raw agent responses, or store activity history. Public status omits session names, endpoints, terminal IDs and filesystem paths. The Diagnostics window can show local paths and server information; inspect screenshots before publishing them.
+The monitor keeps display information for working agents in memory, including terminal titles and directory names.
+It does not read prompts or terminal output APIs, retain raw agent responses or store activity history.
+Public status omits titles, session names, endpoints, terminal IDs and filesystem paths.
+Check Diagnostics screenshots before sharing them: a terminal title can contain task text,
+and the popup can show project names, local paths and server information.
 
 ## Reporting an issue
 

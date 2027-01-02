@@ -113,18 +113,24 @@ impl Registration {
             .running_endpoints()
             .await?
             .into_iter()
-            .map(Peer::capture)
+            .map(|(address, session)| Peer {
+                session,
+                ..Peer::capture(address)
+            })
             .collect())
     }
 
-    pub(super) async fn running_endpoints(&self) -> anyhow::Result<Vec<String>> {
+    pub(super) async fn running_endpoints(&self) -> anyhow::Result<Vec<(String, String)>> {
         let bytes =
             bounded_command(&self.herdr_bin, &["session", "list", "--json"], &self.env).await?;
         let Object(list): Object<Sessions> = serde_json::from_slice(&bytes)?;
         let mut running = Vec::new();
         for Object(session) in list.sessions {
             if session.running {
-                running.push(normalize_endpoint(&session.socket_path)?);
+                running.push((
+                    normalize_endpoint(&session.socket_path)?,
+                    crate::model::clean_label(&session.name),
+                ));
             } else {
                 // A malformed entry invalidates the whole discovery, even if stopped.
                 validate_endpoint(&session.socket_path)?;
@@ -136,8 +142,7 @@ impl Registration {
 
 #[derive(Deserialize)]
 struct Session {
-    #[serde(rename = "name")]
-    _name: String,
+    name: String,
     running: bool,
     socket_path: String,
 }

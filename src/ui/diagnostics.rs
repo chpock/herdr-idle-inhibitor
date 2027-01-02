@@ -1,4 +1,5 @@
 use super::Popup;
+mod agent_card;
 use crate::{runtime::ipc::ServerRow, status::Issue};
 use crossterm::event::KeyCode;
 use ratatui::{
@@ -10,6 +11,7 @@ use ratatui::{
 pub(super) enum Page {
     #[default]
     Overview,
+    Agents,
     Details,
     Servers,
 }
@@ -17,9 +19,19 @@ pub(super) enum Page {
 impl Page {
     pub(super) fn next(self) -> Self {
         match self {
-            Self::Overview => Self::Details,
+            Self::Overview => Self::Agents,
+            Self::Agents => Self::Details,
             Self::Details => Self::Servers,
             Self::Servers => Self::Overview,
+        }
+    }
+
+    pub(super) fn previous(self) -> Self {
+        match self {
+            Self::Overview => Self::Servers,
+            Self::Agents => Self::Overview,
+            Self::Details => Self::Agents,
+            Self::Servers => Self::Details,
         }
     }
 }
@@ -27,6 +39,7 @@ impl Page {
 #[derive(Default)]
 pub struct DiagnosticState {
     pub(super) page: Page,
+    pub(super) agents: super::agents::Agents,
     // A refresh may insert a server before the selected one. Likewise,
     // different active errors can share a code but not a message.
     endpoint: Option<String>,
@@ -70,6 +83,34 @@ impl Popup {
             .map(|i| (i.code.clone(), i.message.clone()));
     }
 
+    pub(super) fn viewing_agents(&self) -> bool {
+        self.view == super::View::Diagnostics && self.diagnostic.page == Page::Agents
+    }
+
+    pub(super) fn agent_rows(&self) -> &[crate::runtime::ipc::AgentRow] {
+        self.details
+            .as_ref()
+            .and_then(|d| d.agents.as_deref())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn poll_locations(&mut self) {
+        if self.viewing_agents() && !self.agent_rows().is_empty() {
+            self.diagnostic.agents.poll();
+        }
+    }
+
+    pub(super) fn select_diagnostic_page(&mut self, page: Page) {
+        if self.diagnostic.page == Page::Agents && page != Page::Agents {
+            self.diagnostic.agents.leave();
+            if let Some(details) = &mut self.details {
+                details.agents = None;
+            }
+        }
+        self.diagnostic.page = page;
+        self.reconcile_diagnostic_selection();
+    }
+
     pub(super) fn diagnostic_key(&mut self, code: KeyCode) {
         use KeyCode::*;
         use Page::*;
@@ -81,8 +122,11 @@ impl Popup {
             }
         };
         match (self.diagnostic.page, code) {
-            (page, Right | Tab) => self.diagnostic.page = page.next(),
-            (page, Left | BackTab) => self.diagnostic.page = page.next().next(),
+            (page, Right | Tab) => return self.select_diagnostic_page(page.next()),
+            (page, Left | BackTab) => return self.select_diagnostic_page(page.previous()),
+            (Agents, Up | Down) if self.agent_rows().len() > 1 => {
+                self.diagnostic.agents.step(code == Down);
+            }
             (Servers, Up | Down) if self.servers().len() > 1 => {
                 let next = step(self.server_index(), self.servers().len());
                 self.diagnostic.endpoint = Some(self.servers()[next].endpoint.clone());
@@ -99,23 +143,26 @@ impl Popup {
         self.reconcile_diagnostic_selection();
     }
 
-    pub(super) fn server_tab(&self) -> String {
-        match self.status.observation.servers_tracked {
-            Some(n) => format!("Herdr servers ({n})"),
-            None => "Herdr servers".into(),
+    pub(super) fn working_count(&self) -> String {
+        let observation = &self.status.observation;
+        match observation.working_agents_observed {
+            Some(n) if observation.complete => n.to_string(),
+            Some(n) if n > 0 => format!("{n}+"),
+            _ => "?".into(),
         }
     }
 
     pub(super) fn selector(&self) -> Option<String> {
         let (label, index, count) = match self.diagnostic.page {
             Page::Overview => return None,
-            Page::Servers => ("Server", self.server_index(), self.servers().len()),
+            Page::Agents => ("", self.diagnostic.agents.index(), self.agent_rows().len()),
+            Page::Servers => ("Server ", self.server_index(), self.servers().len()),
             Page::Details => {
                 let issues = self.issues();
-                ("Issue", self.issue_index(&issues), issues.len())
+                ("Issue ", self.issue_index(&issues), issues.len())
             }
         };
-        (count > 1).then(|| format!("{label} {} of {count}", index + 1))
+        (count > 1).then(|| format!("{label}{} of {count}", index + 1))
     }
 
     // Compare only what the arrows can select across a blocking status read.
@@ -123,6 +170,8 @@ impl Popup {
     pub(super) fn diagnostic_choices(&self) -> Vec<(String, String)> {
         match self.diagnostic.page {
             Page::Overview => Vec::new(),
+            Page::Agents if self.agent_rows().len() < 2 => Vec::new(),
+            Page::Agents => self.diagnostic.agents.choices(),
             Page::Servers => self
                 .servers()
                 .iter()
@@ -574,6 +623,7 @@ pub(super) fn rows(
     };
     match popup.diagnostic.page {
         Page::Overview => card.overview(popup, spinner, color),
+        Page::Agents => card.agent(popup),
         Page::Details => card.details(popup, appearance),
         Page::Servers => card.server(popup),
     }

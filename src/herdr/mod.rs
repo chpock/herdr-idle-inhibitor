@@ -13,6 +13,7 @@ pub(crate) async fn verify_start(r: &discovery::Registration) -> anyhow::Result<
     let caller = Peer {
         address: r.endpoint.clone(),
         identity: r.socket_id,
+        session: String::new(),
     };
     let transient =
         |e: &Failure| matches!(e, Failure::Absent | Failure::Unavailable | Failure::Timeout);
@@ -31,6 +32,7 @@ pub(crate) async fn verify_start(r: &discovery::Registration) -> anyhow::Result<
             .running_endpoints()
             .await?
             .into_iter()
+            .map(|(address, _)| address)
             .filter(|address| seen.insert(address.clone()))
             .take(protocol::PEER_ATTEMPTS - 1)
             .map(Peer::capture)

@@ -6,6 +6,7 @@ fn server(status: &str, now: u64) -> ServerObservation {
         vec![Agent {
             terminal_id: "t1".into(),
             agent_status: status.into(),
+            labels: Default::default(),
         }],
         now,
     )
@@ -76,6 +77,7 @@ fn release_deadline_does_not_slide_and_new_work_cancels_it() {
         vec![Agent {
             terminal_id: "t1".into(),
             agent_status: "working".into(),
+            labels: Default::default(),
         }],
         7000,
     )
@@ -136,6 +138,7 @@ fn conflicting_projection_is_atomic_and_valid_duplicate_counts_once() {
     let a = Agent {
         terminal_id: "t".into(),
         agent_status: "working".into(),
+        labels: Default::default(),
     };
     s.commit(vec![a.clone(), a.clone()], 1).unwrap();
     assert_eq!(
@@ -190,10 +193,12 @@ fn expired_unknown_in_same_server_cannot_hide_confirmed_last_work_end() {
             Agent {
                 terminal_id: "a".into(),
                 agent_status: status.into(),
+                labels: Default::default(),
             },
             Agent {
                 terminal_id: "b".into(),
                 agent_status: "unknown".into(),
+                labels: Default::default(),
             },
         ]
     };
@@ -203,10 +208,12 @@ fn expired_unknown_in_same_server_cannot_hide_confirmed_last_work_end() {
             Agent {
                 terminal_id: "a".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             },
             Agent {
                 terminal_id: "b".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             },
         ],
         0,
@@ -259,6 +266,7 @@ fn new_work_cancels_the_previous_end_even_in_the_same_millisecond() {
             vec![Agent {
                 terminal_id: "t1".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             }],
             1000,
         )

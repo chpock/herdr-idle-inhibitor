@@ -501,10 +501,15 @@ async fn newer_herdr_capture_observes_work_and_releases_after_completion() {
 
 async fn replay_capture(ping: &str, agents: &str, expected: usize) {
     let result = |text| serde_json::from_str::<serde_json::Value>(text).unwrap()["result"].take();
+    let mut sample = result(agents);
+    for row in sample["agents"].as_array_mut().unwrap() {
+        row["terminal_title_stripped"] = "Private task".into();
+        row["cwd"] = "/private/location/backend".into();
+    }
     let captured = Arc::new(Capture {
         ping: result(ping),
         ping_requests: AtomicUsize::new(0),
-        agents: result(agents),
+        agents: sample,
     });
     let version = captured.ping["version"].as_str().unwrap().to_owned();
     let dir = fixtures::tempdir();
@@ -610,6 +615,21 @@ async fn replay_capture(ping: &str, agents: &str, expected: usize) {
     assert_eq!(fake.acquires.load(Ordering::SeqCst), 1);
     assert_eq!(fake.releases.load(Ordering::SeqCst), 1);
     assert_eq!(paused["observation"]["working_agents_observed"], expected);
+    let cards = ipc::query(&paths.endpoint, Operation::GetAgents)
+        .await
+        .unwrap();
+    assert_eq!(
+        cards.status["observation"]["working_agents_observed"],
+        expected
+    );
+    assert!(!cards.status.to_string().contains("Private task"));
+    let rows = cards.details.unwrap().agents.unwrap();
+    assert_eq!(rows.len(), expected);
+    for row in rows {
+        assert_eq!(row.labels.title, "Private task");
+        assert_eq!(row.labels.directory, "backend");
+        assert_eq!(row.session, "redacted");
+    }
 
     let invalid = "release_delay_secs = 999\n";
     std::fs::write(&paths.config, invalid).unwrap();
@@ -627,6 +647,12 @@ async fn replay_capture(ping: &str, agents: &str, expected: usize) {
         .details
         .unwrap();
     assert_eq!(details.servers.len(), 1);
+    assert!(details.agents.is_none());
+    assert!(
+        !serde_json::to_string(&details)
+            .unwrap()
+            .contains("Private task")
+    );
     assert_eq!(
         details.servers[0].version.as_deref(),
         Some(version.as_str())

@@ -39,6 +39,8 @@ fn live() -> Popup {
     Popup {
         status,
         details: Some(Details {
+            supports_agents: true,
+            agents: None,
             prevention_age_ms: Some(0),
             config: Config::default(),
             config_path: "private-config".into(),
@@ -644,7 +646,9 @@ fn operational_problems_are_shared_and_never_hidden_by_toasts_or_cosmetic_notes(
 fn diagnostic_details(p: &mut Popup, width: u16, height: u16, appearance: &str) -> String {
     p.view = View::Diagnostics;
     assert!(matches!(press(p, KeyCode::Right), Effect::None));
+    assert!(matches!(press(p, KeyCode::Right), Effect::None));
     let text = screen(p, width, height, appearance);
+    assert!(matches!(press(p, KeyCode::Left), Effect::None));
     assert!(matches!(press(p, KeyCode::Left), Effect::None));
     text
 }
@@ -668,6 +672,7 @@ fn servers(endpoints: &[&str]) -> Popup {
     p
 }
 
+mod agents;
 mod diagnostics;
 
 #[test]
@@ -1396,10 +1401,14 @@ fn pointer_uses_the_rendered_targets_and_respects_offline_and_tiny_mode() {
         p.view = View::Diagnostics;
         assert!(matches!(click(&mut p, "Details", w, h), Effect::None));
         assert!(screen(&p, w, h, "").contains("private-config"));
-        assert!(matches!(click(&mut p, "Herdr servers", w, h), Effect::None));
+        let server_tab = if w < 72 { "Servers" } else { "Herdr servers" };
+        assert!(matches!(click(&mut p, server_tab, w, h), Effect::None));
         assert!(screen(&p, w, h, "").contains("No servers"));
         assert!(matches!(click(&mut p, "Overview", w, h), Effect::None));
         assert!(screen(&p, w, h, "").contains("agents working"));
+        assert!(matches!(click(&mut p, "Working", w, h), Effect::None));
+        press(&mut p, KeyCode::Right);
+        assert!(screen(&p, w, h, "").contains("private-config"));
         p.view = View::Main;
         p.unavailable("monitor_unavailable");
         assert!(matches!(

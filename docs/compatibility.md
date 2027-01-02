@@ -12,6 +12,10 @@ Herdr **0.9.3** is the minimum for installation and linking. At runtime the moni
 | `plugin.list` | Plugin ID, enabled state and installation directory |
 | `agent.list` | Terminal ID and agent status |
 
+**Diagnostics → Working agents** uses optional agent type, terminal title, working directory and workspace/tab identifiers from `agent.list`.
+Only the popup requests `session.snapshot` for workspace and tab names.
+It shows the name as Herdr provides it and uses the number only when no usable name is available.
+Missing display fields or an unavailable snapshot do not prevent monitoring.
 
 The plugin also checks that `plugin_root` is an absolute path.
 For a GitHub update, the installer additionally checks `source.resolved_commit` and, when reinstalling the same revision in place,

@@ -13,6 +13,8 @@ It never puts the computer to sleep itself.
 - **Manage all your sessions together.** The default and named sessions in one Herdr configuration share a single monitor.
   If one task finishes while another is still running, the request stays active.
   One popup shows the combined count and lets you pause sleep prevention for all those sessions at once.
+- **Find the agent that's still working.** Open **Diagnostics → Working agents** to identify the agent by its terminal title
+  and working directory name, and see which Herdr session, workspace and tab it's running in.
 - **Leave sleep decisions to your computer.** An agent waiting for approval (`blocked`) doesn't count as working.
   When work stops, the plugin withdraws its request instead of issuing a sleep command.
   If work resumes during the delay, the same request stays active.
@@ -99,7 +101,7 @@ Closing the popup leaves monitoring running.
 | --- | --- |
 | `p` · Pause / Resume | Let the computer sleep normally without stopping agents or losing sight of their activity. Pause applies to all sessions sharing this Herdr configuration and is saved across restarts. |
 | `s` · Settings | Set **Release delay** from 0 to 60 seconds or choose a **Linux method** (normally Auto). Use Left / Right or click the arrows. Changes save immediately. |
-| `d` · Diagnostics | Switch between **Overview**, **Details** and **Herdr servers** with Left / Right or a click. Use Up / Down to select an issue or server. |
+| `d` · Diagnostics | Switch between **Overview**, **Working agents**, **Details** and **Herdr servers** with Left / Right or a click. Use Up / Down to select an agent, issue or server. |
 | `Esc` / `q` | `Esc` goes back or closes the main window. `q` closes any window. |
 
 If you see **Pause not saved**, Pause works now but may not survive a restart.

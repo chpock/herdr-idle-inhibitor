@@ -10,7 +10,7 @@ use crate::{
     policy::{Decision, Policy},
     runtime::{
         config::ConfigStore,
-        ipc::{DesktopSession, Details, Incoming, Operation, Outgoing, Reply, ServerRow},
+        ipc::{AgentRow, DesktopSession, Details, Incoming, Operation, Outgoing, Reply, ServerRow},
         paths::Paths,
         singleton::Owner,
         update::{Candidate, SourceTracker},
@@ -175,6 +175,7 @@ fn bind_server(
 
 struct Server {
     socket_id: Option<protocol::SocketId>,
+    session: String,
     observation: ServerObservation,
     generation: u64,
     request: u64,
@@ -192,6 +193,7 @@ impl Server {
     fn new(now: u64, generation: u64) -> Self {
         Self {
             socket_id: None,
+            session: String::new(),
             observation: ServerObservation::default(),
             generation,
             request: 0,
@@ -707,11 +709,37 @@ impl Controller {
         }
         Ok(added)
     }
+    fn agent_rows(&self, now: u64) -> Vec<AgentRow> {
+        let mut rows = Vec::new();
+        // Use the same server order, freshness and deduplicated IDs as the status
+        // in this reply. Retention after a failed poll is not observed work.
+        for (server, s) in self.servers.values().enumerate() {
+            if !s.observation.current(now) {
+                continue;
+            }
+            for (id, state) in &s.observation.agents {
+                if state == "working" && id.len() <= 1024 {
+                    rows.push(AgentRow {
+                        server,
+                        session: s.session.clone(),
+                        terminal_id: id.clone(),
+                        labels: s.observation.labels.get(id).cloned().unwrap_or_default(),
+                    });
+                    if rows.len() == 4096 {
+                        return rows;
+                    }
+                }
+            }
+        }
+        rows
+    }
+
     fn control(&mut self, incoming: Incoming, now: u64, native: &mpsc::Sender<NativeCommand>) {
         let mut details = false;
+        let agents = matches!(incoming.request.operation, Operation::GetAgents);
         let readonly = matches!(
             incoming.request.operation,
-            Operation::GetStatus { .. } | Operation::CheckStart { .. }
+            Operation::GetStatus { .. } | Operation::GetAgents | Operation::CheckStart { .. }
         );
         if !readonly {
             self.observe_gap(now);
@@ -720,6 +748,11 @@ impl Controller {
             Operation::GetStatus { details: d } => {
                 self.counters.status_reads += 1;
                 details = d;
+                Ok(())
+            }
+            Operation::GetAgents => {
+                self.counters.status_reads += 1;
+                details = true;
                 Ok(())
             }
             Operation::RegisterAndRefresh { registration } => {
@@ -768,6 +801,8 @@ impl Controller {
             )
         });
         let details = details.then(|| Details {
+            supports_agents: true,
+            agents: agents.then(|| self.agent_rows(now)),
             prevention_age_ms: self
                 .prevention_since
                 .map(|(_, since)| now.saturating_sub(since)),
@@ -831,6 +866,7 @@ impl Controller {
             .into_iter()
             .map(|address| protocol::Peer {
                 identity: self.servers[&address].socket_id,
+                session: String::new(),
                 address,
             })
             .collect();
@@ -956,6 +992,7 @@ impl Controller {
                             .cloned()
                             .unwrap_or_else(|| protocol::Peer {
                                 identity: known[&address],
+                                session: String::new(),
                                 address,
                             })
                     })
@@ -1007,6 +1044,7 @@ impl Controller {
             let peer = protocol::Peer {
                 address: endpoint.clone(),
                 identity: s.socket_id,
+                session: String::new(),
             };
             let job = tokio::spawn(async move {
                 let result = protocol::snapshot(&peer).await;
@@ -1085,6 +1123,7 @@ impl Controller {
             let peer = protocol::Peer {
                 address: endpoint.clone(),
                 identity: server.socket_id,
+                session: String::new(),
             };
             server.version_probe = Some(self.version_jobs.spawn(async move {
                 let version = protocol::version(&peer).await;
@@ -1136,6 +1175,7 @@ impl Controller {
                                 peer.identity,
                                 now,
                             );
+                            self.servers.get_mut(&peer.address).unwrap().session = peer.session;
                         }
                     }
                     Err(_) => {

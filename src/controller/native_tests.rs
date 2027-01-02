@@ -128,6 +128,7 @@ fn prepare_eligible_work(c: &mut Controller, dir: &std::path::Path, now: u64) {
             vec![Agent {
                 terminal_id: "t".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             }],
             now,
         )
@@ -197,6 +198,7 @@ fn prevention_age_tracks_confirmed_intervals_without_open_popups() {
             vec![Agent {
                 terminal_id: "t".into(),
                 agent_status: "working".into(),
+                labels: Default::default(),
             }],
             500,
         )

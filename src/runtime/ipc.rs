@@ -23,6 +23,8 @@ pub enum Operation {
         #[serde(default)]
         details: bool,
     },
+    /// Only the Agents tab needs terminal metadata.
+    GetAgents,
     RegisterAndRefresh {
         registration: Registration,
     },
@@ -62,6 +64,19 @@ pub struct Details {
     pub config: crate::runtime::config::Config,
     pub config_path: String,
     pub servers: Vec<ServerRow>,
+    #[serde(default)]
+    pub supports_agents: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<AgentRow>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRow {
+    /// Index into this reply's servers, not a persistent server identity.
+    pub server: usize,
+    pub session: String,
+    pub terminal_id: String,
+    pub labels: crate::model::AgentLabels,
 }
 
 /// The monitor has a desktop session even before it knows any Herdr servers.
@@ -206,12 +221,69 @@ pub(super) async fn serve_request(
     let Outgoing { reply } = rx
         .await
         .map_err(|_| std::io::Error::other("owner stopped"))?;
-    let mut bytes =
-        serde_json::to_vec(&reply).map_err(|_| std::io::Error::other("reply serialization"))?;
-    if bytes.len() > 1024 * 1024 {
-        return Err(std::io::Error::other("reply limit exceeded"));
-    }
+    let mut bytes = encode(reply)?;
     bytes.push(b'\n');
     s.write_all(&bytes).await?;
     Ok(())
+}
+
+fn encode(mut reply: Reply) -> std::io::Result<Vec<u8>> {
+    let serialize = |reply: &Reply| {
+        serde_json::to_vec(reply).map_err(|_| std::io::Error::other("reply serialization"))
+    };
+    let mut bytes = serialize(&reply)?;
+    // The observation total remains authoritative. The UI reports incomplete
+    // cards when fewer rows fit, rather than losing the entire status reply.
+    while bytes.len() > 1024 * 1024 {
+        let Some(rows) = reply
+            .details
+            .as_mut()
+            .and_then(|d| d.agents.as_mut())
+            .filter(|r| !r.is_empty())
+        else {
+            break;
+        };
+        rows.truncate(rows.len() / 2);
+        bytes = serialize(&reply)?;
+    }
+    if bytes.len() > 1024 * 1024 {
+        return Err(std::io::Error::other("reply limit exceeded"));
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn oversized_cards_preserve_status_and_fit_the_private_frame() {
+    let row = AgentRow {
+        server: 0,
+        session: "default".into(),
+        terminal_id: "terminal".into(),
+        labels: crate::model::AgentLabels {
+            title: "\"".repeat(512),
+            ..Default::default()
+        },
+    };
+    let reply = Reply {
+        protocol_version: 1,
+        request_id: "test".into(),
+        error: None,
+        status: serde_json::json!({"observation":{"working_agents_observed":1024}}),
+        details: Some(Details {
+            supports_agents: true,
+            agents: Some(vec![row; 1024]),
+            servers: vec![],
+            config: Default::default(),
+            config_path: String::new(),
+            prevention_age_ms: None,
+        }),
+    };
+    assert!(serde_json::to_vec(&reply).unwrap().len() > 1024 * 1024);
+    let bytes = encode(reply).unwrap();
+    assert!(bytes.len() <= 1024 * 1024);
+    let decoded: Reply = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        decoded.status["observation"]["working_agents_observed"],
+        1024
+    );
+    assert!((1..1024).contains(&decoded.details.unwrap().agents.unwrap().len()));
 }

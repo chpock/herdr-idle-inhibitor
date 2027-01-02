@@ -9,6 +9,10 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 use tokio::io::{AsyncWriteExt, BufReader};
 
+#[path = "protocol/locations.rs"]
+mod locations_impl;
+pub(crate) use locations_impl::{Locations, locations};
+
 pub(crate) const PEER_ATTEMPTS: usize = 8;
 
 async fn request(

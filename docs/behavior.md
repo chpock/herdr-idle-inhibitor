@@ -145,9 +145,23 @@ If the monitor reported an unsaved Pause before disconnecting, the popup retains
 The current Pause state remains unknown until the monitor answers again.
 The selected Linux method and the actual system request are separate facts.
 Diagnostics opens on **Overview**. Use Left / Right, Shift-Tab / Tab or a click to switch tabs without reopening the popup.
+**Working agents** lists only confirmed working agents, even during Pause.
+The tab shows the observed count, `3+` for at least three agents when monitoring is incomplete, or `?` when activity is unknown.
+In narrow windows the tab names shorten to **Working** and **Servers**.
+The current session comes first, followed by other sessions by name.
+If there is no useful terminal title, look for the agent type and directory name instead.
+Selection follows the same terminal when other agents start or stop. If it finishes, the next remaining agent is selected,
+or the previous one if there is no next agent.
+
+The popup looks up workspace and tab names once per visited session while **Working agents** is open.
+Leave and reopen the tab to refresh renamed workspaces or retry unavailable labels.
+This lookup does not affect sleep prevention. Missing or stale observations do not count as confirmed work.
+When the list is incomplete, the cards may not cover all working agents.
+
 **Details** shows technical issues, the settings path and notes. **Herdr servers** shows one server at a time.
-Use Up / Down or click the arrows to choose among multiple issues or servers.
-Selection follows the server address across list changes. If it disappears, the first remaining server is selected.
+Use Up / Down or click the arrows to choose among multiple agents, issues or servers.
+Agent selection stops at the first and last agents instead of wrapping around.
+On **Herdr servers**, selection follows the server address across list changes. If it disappears, the first remaining server is selected.
 No window scrolls. Compact layouts summarize information; long paths retain both ends around an ellipsis.
 
 A standalone `status --json` query also never starts monitoring, registers a session, reloads settings, or acquires/releases a request. It reads the existing monitor and returns unavailable/unknown when no compatible monitor answers. Public consumers poll; there is no watch stream, management API, HTTP endpoint, remote selector or command callback. An external program owns its own actions and must not treat uncertainty as permission to sleep. See [Status API](status-api.md).

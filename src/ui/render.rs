@@ -195,15 +195,12 @@ fn footer(view: View, editable: bool, page: Page, selectable: bool, width: u16) 
         View::Diagnostics => {
             add("←→", "Switch tab", Right);
             if selectable {
-                add(
-                    "↑↓",
-                    if page == Page::Servers {
-                        "Server"
-                    } else {
-                        "Issue"
-                    },
-                    Down,
-                );
+                let label = match page {
+                    Page::Agents => "Agent",
+                    Page::Servers => "Server",
+                    _ => "Issue",
+                };
+                add("↑↓", label, Down);
             }
         }
     }
@@ -237,27 +234,65 @@ struct Selector {
     left: u16,
     right: u16,
     y: u16,
+    padded: bool,
 }
 impl Selector {
-    fn new(label: Option<String>, width: u16, height: u16) -> Option<Self> {
+    fn new(label: Option<String>, page: Page, width: u16, height: u16) -> Option<Self> {
         let label = label?;
+        let padded = page == Page::Agents && height >= 14;
         let span = label.len() as u16 + 6;
         let left = (width - span) / 2;
         Some(Self {
             label,
             left,
             right: left + span - 1,
-            y: if height >= 14 { 3 } else { 2 },
+            y: if height < 14 {
+                DIVIDER
+            } else {
+                DIVIDER + 1 + u16::from(padded)
+            },
+            padded,
         })
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hit {
+    Key(Option<Control>, KeyCode),
+    Tab(Page),
+}
+
 impl Popup {
-    fn tabs(&self) -> [(u16, Page, String); 3] {
+    fn tabs(&self, width: u16) -> [(u16, Page, String); 4] {
+        // Fixed slots keep the pointer targets stable as either count changes.
+        let compact = width < 72;
+        let mut working = self.working_count();
+        let mut servers = self
+            .status
+            .observation
+            .servers_tracked
+            .map(|n| n.to_string());
+        // Never clip a large count into a smaller, apparently exact number.
+        let limit = if compact { 4 } else { 5 };
+        for count in std::iter::once(&mut working).chain(servers.iter_mut()) {
+            if count.len() > limit {
+                *count = format!("{}+", "9".repeat(limit - 1));
+            }
+        }
+        let suffix = servers.map(|n| format!(" ({n})")).unwrap_or_default();
+        if compact {
+            return [
+                (PAD, Page::Overview, "Overview".into()),
+                (11, Page::Agents, format!("Working ({working})")),
+                (26, Page::Details, "Details".into()),
+                (34, Page::Servers, format!("Servers{suffix}")),
+            ];
+        }
         [
             (PAD, Page::Overview, " Overview ".into()),
-            (PAD + 12, Page::Details, " Details ".into()),
-            (PAD + 23, Page::Servers, format!(" {} ", self.server_tab())),
+            (14, Page::Agents, format!(" Working agents ({working}) ")),
+            (38, Page::Details, " Details ".into()),
+            (48, Page::Servers, format!(" Herdr servers{suffix} ")),
         ]
     }
 
@@ -271,13 +306,7 @@ impl Popup {
         )
     }
 
-    pub(super) fn hit(
-        &self,
-        width: u16,
-        height: u16,
-        x: u16,
-        y: u16,
-    ) -> Option<(Option<Control>, KeyCode)> {
+    pub(super) fn hit(&self, width: u16, height: u16, x: u16, y: u16) -> Option<Hit> {
         use KeyCode::*;
         if y == height - 1 {
             for h in self.hints(width) {
@@ -289,7 +318,7 @@ impl Popup {
                         Right | Down if x > h.x + 1 => return None,
                         other => other,
                     };
-                    return Some((None, key));
+                    return Some(Hit::Key(None, key));
                 }
             }
         }
@@ -298,34 +327,30 @@ impl Popup {
         }
         match self.view {
             View::Diagnostics => {
-                let key = if y == TAB_ROW {
-                    let (_, target, _) = self.tabs().into_iter().find(|(start, _, label)| {
-                        (*start..*start + label.len() as u16).contains(&x)
-                    })?;
-                    let page = self.diagnostic.page;
-                    if target == page {
-                        return None;
-                    }
-                    if target == page.next() { Right } else { Left }
+                if y == TAB_ROW {
+                    let (_, target, _) =
+                        self.tabs(width).into_iter().find(|(start, _, label)| {
+                            (*start..*start + label.len() as u16).contains(&x)
+                        })?;
+                    return (target != self.diagnostic.page).then_some(Hit::Tab(target));
+                }
+                let selector = Selector::new(self.selector(), self.diagnostic.page, width, height)?;
+                if y != selector.y {
+                    return None;
+                }
+                let key = if x.abs_diff(selector.left) <= 1 {
+                    Up
+                } else if x.abs_diff(selector.right) <= 1 {
+                    Down
                 } else {
-                    let selector = Selector::new(self.selector(), width, height)?;
-                    if y != selector.y {
-                        return None;
-                    }
-                    if x.abs_diff(selector.left) <= 1 {
-                        Up
-                    } else if x.abs_diff(selector.right) <= 1 {
-                        Down
-                    } else {
-                        return None;
-                    }
+                    return None;
                 };
-                Some((None, key))
+                Some(Hit::Key(None, key))
             }
             View::Main => {
                 let index = y.checked_sub(main_menu_top(height))?;
                 let control = *self.controls().get(usize::from(index))?;
-                Some((Some(control), Enter))
+                Some(Hit::Key(Some(control), Enter))
             }
             View::Settings if self.status.available && self.details.is_some() => {
                 let control = *self
@@ -341,7 +366,7 @@ impl Popup {
                 } else {
                     Null
                 };
-                Some((Some(control), key))
+                Some(Hit::Key(Some(control), key))
             }
             _ => None,
         }
@@ -603,7 +628,7 @@ impl Panel {
         warnings: &[&str],
         spinner: Span<'static>,
     ) {
-        for (x, page, title) in p.tabs() {
+        for (x, page, title) in p.tabs(self.width) {
             let style = if page == p.diagnostic.page {
                 self.colors.selected
             } else {
@@ -630,7 +655,9 @@ impl Panel {
                 .centered(),
             );
         }
-        if let Some(selector) = Selector::new(p.selector(), self.width, self.height) {
+        if let Some(selector) =
+            Selector::new(p.selector(), p.diagnostic.page, self.width, self.height)
+        {
             let arrow = |s| Span::raw(s).fg(self.colors.accent).bold();
             let line = Line::from(vec![
                 arrow("↑"),
@@ -647,9 +674,11 @@ impl Panel {
                 ),
             );
             start = selector.y + 1;
-        }
-        // Leave room for the full overview even with both countdowns.
-        if end - start >= 14 {
+            if selector.padded || end - start >= 14 {
+                start += 1;
+            }
+        } else if end - start >= 14 {
+            // Leave room for the full overview even with both countdowns.
             start += 1;
         }
         let rows = super::diagnostics::rows(

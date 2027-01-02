@@ -1,4 +1,5 @@
 //! Popup input and monitor interaction. Rendering and pointer hit testing share one layout.
+mod agents;
 mod background;
 mod diagnostics;
 pub mod indicator;
@@ -139,6 +140,15 @@ pub fn can_handle_key(width: u16, height: u16, key: &KeyEvent) -> bool {
 }
 
 impl Popup {
+    fn read_operation(&self) -> Operation {
+        // Older monitors reject unknown operations instead of replying with a capability error.
+        if self.viewing_agents() && self.details.as_ref().is_some_and(|d| d.supports_agents) {
+            Operation::GetAgents
+        } else {
+            Operation::GetStatus { details: true }
+        }
+    }
+
     fn controls(&self) -> &'static [Control] {
         use Control::*;
         match self.view {
@@ -196,6 +206,11 @@ impl Popup {
         self.status = Status::from_wire(reply.status)?;
         self.details = reply.details;
         if self.view == View::Diagnostics {
+            if self.viewing_agents()
+                && let Some(details) = &mut self.details
+            {
+                self.diagnostic.agents.update(details);
+            }
             self.reconcile_diagnostic_selection();
         }
         if self.operation_failure.as_ref().is_some_and(|failure| {
@@ -345,18 +360,26 @@ impl Popup {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return Effect::None;
         }
-        let Some((focus, key)) = self.hit(width, height, mouse.column, mouse.row) else {
+        let Some(hit) = self.hit(width, height, mouse.column, mouse.row) else {
             return Effect::None;
         };
-        if let Some(control) = focus {
-            self.focus = control;
+        match hit {
+            render::Hit::Tab(page) => {
+                self.select_diagnostic_page(page);
+                Effect::None
+            }
+            render::Hit::Key(focus, key) => {
+                if let Some(control) = focus {
+                    self.focus = control;
+                }
+                self.handle_key(
+                    KeyEvent::new(key, KeyModifiers::NONE),
+                    width,
+                    height,
+                    appearance,
+                )
+            }
         }
-        self.handle_key(
-            KeyEvent::new(key, KeyModifiers::NONE),
-            width,
-            height,
-            appearance,
-        )
     }
 
     fn pause(&self) -> Effect {
@@ -485,17 +508,26 @@ fn buffered_shortcut(
             && previous.is_some_and(|old| old.0 == size)
             && usable(size.width, size.height)
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && let Some((_, code)) = popup.hit(size.width, size.height, mouse.column, mouse.row)
+            && let Some(hit) = popup.hit(size.width, size.height, mouse.column, mouse.row)
         {
-            match code {
-                KeyCode::Left | KeyCode::Right if shortcut.is_none() => popup.diagnostic_key(code),
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    shortcut.get_or_insert(event);
+            match hit {
+                render::Hit::Tab(page) if shortcut.is_none() => {
+                    popup.select_diagnostic_page(page);
                 }
-                _ => (),
+                render::Hit::Key(_, code) => match code {
+                    KeyCode::Left | KeyCode::Right if shortcut.is_none() => {
+                        popup.diagnostic_key(code);
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        shortcut.get_or_insert(event);
+                    }
+                    _ => (),
+                },
+                render::Hit::Tab(_) => (),
             }
             continue;
         }
+
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
         {
@@ -550,10 +582,7 @@ pub async fn run() -> anyhow::Result<()> {
             break;
         }
         if tokio::time::Instant::now() >= refresh {
-            let mut read = std::pin::pin!(ipc::query(
-                &paths.endpoint,
-                Operation::GetStatus { details: true }
-            ));
+            let mut read = std::pin::pin!(ipc::query(&paths.endpoint, popup.read_operation()));
             let response =
                 if view == View::Settings && popup.status.available && popup.details.is_none() {
                     // Avoid flashing a loading screen between fast consecutive edits.
@@ -580,6 +609,9 @@ pub async fn run() -> anyhow::Result<()> {
             {
                 *targets = Targets::StaleSelection;
             }
+            if opening && view == View::Diagnostics {
+                popup.diagnostic.agents.init_session();
+            }
             if opening
                 && let Ok(value) = std::env::var("IDLE_INHIBITOR_RETURN")
                 && let Ok(origin) = value.parse()
@@ -596,6 +628,7 @@ pub async fn run() -> anyhow::Result<()> {
         let shortcut = buffered_shortcut(&mut popup, displayed.as_ref(), &targets, || {
             event::poll(Duration::ZERO)?.then(event::read).transpose()
         })?;
+        popup.poll_locations();
         terminal.draw(|f| {
             render::draw_at(
                 f,
@@ -685,6 +718,8 @@ mod input_tests {
             ..Popup::default()
         };
         popup.details = Some(crate::runtime::ipc::Details {
+            supports_agents: true,
+            agents: None,
             prevention_age_ms: None,
             config: Default::default(),
             config_path: String::new(),
@@ -699,7 +734,10 @@ mod input_tests {
                 .into(),
         });
         popup.diagnostic_key(KeyCode::Left);
-        assert!(matches!(popup.hit(74, 20, 45, 3), Some((_, KeyCode::Down))));
+        assert!(matches!(
+            popup.hit(74, 20, 45, 3),
+            Some(render::Hit::Key(None, KeyCode::Down))
+        ));
         for (column, row, keep) in [(5, 1, true), (68, 19, true), (54, 19, true), (45, 3, false)] {
             popup.diagnostic.page = diagnostics::Page::Servers;
             let click = Event::Mouse(MouseEvent {
@@ -725,7 +763,7 @@ mod input_tests {
                 buffered_shortcut(&mut popup, Some(&prior), &current, || Ok(events.next()))
                     .unwrap();
             if second == KeyCode::Tab {
-                assert_eq!(popup.diagnostic.page, diagnostics::Page::Details);
+                assert_eq!(popup.diagnostic.page, diagnostics::Page::Agents);
             } else {
                 assert_eq!(result, Some(key(KeyCode::Esc)));
             }

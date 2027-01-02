@@ -87,11 +87,14 @@ impl SocketId {
 pub(crate) struct Peer {
     pub address: String,
     pub identity: Option<SocketId>,
+    /// Display hint from session.list only; never used for routing or identity.
+    pub session: String,
 }
 impl Peer {
     pub(crate) fn capture(address: String) -> Self {
         Self {
             identity: SocketId::read(&address).ok(),
+            session: String::new(),
             address,
         }
     }
